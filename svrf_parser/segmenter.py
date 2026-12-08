@@ -9,11 +9,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from .boolean_geometry import and_head_after
+from .command_dictionary import OP_STARTS, STMT_STARTS, match_tokens
+from .expression_heads import TRIE as _EXPRESSION_HEADS
 from .keywords import _CONNECT_OPTIONS
-from .name_syntax import NAME_PART_TYPES as _NAME_PART_TYPES, name_from_span, name_part_value, scan_name_end
+from .name_syntax import NAME_PART_TYPES as _NAME_PART_TYPES, name_from_span, name_part_value, scan_name_end, spelled_name
 from .statement_cst import PropertyBlockHeader, RuleCheckHeader, StatementCst, StatementHead
 from .statement_schema import STATEMENT_SCHEMA_REGISTRY
 from .tokens import Token, TokenType
+from .trace_property import extent as trace_extent
+from .rule_groups import extent as group_extent
+from . import rule_selection
 
 TT = TokenType
 
@@ -69,14 +75,18 @@ class StatementUnit:
 class StatementSegmenter:
     """Centralized statement start/boundary logic over a token stream."""
 
-    def __init__(self, tokens, config: SegmenterConfig):
+    def __init__(self, tokens, config: SegmenterConfig, source_text=""):
         self.tokens = tokens
         self.length = len(tokens)
         self.config = config
+        self.source_text = source_text
         self._slice_cache = {}
         self._unit_cache = {}
         self._cst_cache = {}
         self._clause_cst_cache = {}
+        self._clause_builder = None
+        self._head_index = -1
+        self._head_match = None
 
     @staticmethod
     def _cache_key(start_idx, mode, stop_symbols=None, stop_preprocessors=None):
@@ -102,6 +112,32 @@ class StatementSegmenter:
         if idx >= self.length:
             return None
         return self.tokens[idx]
+
+    def expression_head(self, idx):
+        """Match the longest operator head and return its physical end, without consuming anything."""
+        if idx == self._head_index:
+            return self._head_match
+        i = idx
+        branch = _EXPRESSION_HEADS
+        found = (None, (), idx)
+        while i < self.length and self.tokens[i].type == TT.IDENT:
+            branch = branch.get(self.tokens[i].value)
+            if branch is None:
+                break
+            i += 1
+            if None in branch:
+                kind, words = branch[None]
+                found = kind, words, i
+                if len(branch) == 1:
+                    break
+            if i < self.length and self.tokens[i].type == TT.NEWLINE:
+                i = self.next_non_newline_index(i)
+                token = self._token_at(i)
+                if (token.type != TT.IDENT or token.value not in branch
+                        or self.starts_assignment_at(i) or self.starts_rule_check_at(i, "top")):
+                    break
+        self._head_index, self._head_match = idx, found
+        return found
 
     def previous_non_newline_index(self, idx):
         while idx >= 0 and self.tokens[idx].type == TT.NEWLINE:
@@ -130,7 +166,15 @@ class StatementSegmenter:
         if next_idx >= self.length:
             return False
         nxt = self.tokens[next_idx]
-        return self.can_start_expression_token(nxt) and not self.starts_line_statement_at(next_idx)
+        if not self.can_start_expression_token(nxt):
+            return False
+        if not self.starts_line_statement_at(next_idx):
+            return True
+        if (nxt.type == TT.IDENT and nxt.value in OP_STARTS
+                and not self.starts_assignment_at(next_idx) and not self.starts_rule_check_at(next_idx, "top")):
+            hit = match_tokens(self.tokens, next_idx)
+            return bool(hit and hit[0].route == "operation")
+        return False
 
     def continues_indented_expression_across_newline(
         self,
@@ -186,6 +230,10 @@ class StatementSegmenter:
             return False
         next_idx = self.next_non_newline_index(idx + 1)
         operand = self._token_at(next_idx)
+        if token.value == "NOT" and operand.type == TT.IDENT and operand.value == "CONNECTED":
+            after = self._token_at(self.next_non_newline_index(next_idx + 1))
+            if after.type == TT.SYMBOL and after.value in {":", "::"}:
+                return True
         if token.value == "DFM" and operand.type == TT.IDENT and operand.value != "SPEC":
             return True
         if token.value == "RECTANGLE" and operand.type == TT.IDENT and operand.value == "ENCLOSURE":
@@ -217,27 +265,39 @@ class StatementSegmenter:
 
     def continues_copy_input(self, newline_idx):
         i = self.next_non_newline_index(newline_idx + 1)
-        t = self._token_at(i)
         if self.starts_line_statement_at(i) or self.starts_operation_at(i):
             return False
+        end = self._simple_input_end(i)
+        return end is not None and not self.infix_after_input(end)
+
+    def starts_infix_line(self, i):
+        end = self._simple_input_end(i)
+        return end is not None and self._token_at(end-1).type != TT.NEWLINE and self.infix_after_input(end)
+
+    def _simple_input_end(self, i):
         end = self.scan_name_end(i)
         if end is None:
+            t = self._token_at(i)
             if t.type != TT.SYMBOL or t.value != "(":
-                return False
+                return None
             depth = 1
             end = i + 1
             while depth:
                 token = self._token_at(end)
                 if token.type in (TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT):
-                    return False
+                    return None
                 if token.type == TT.SYMBOL:
                     if token.value in {"{", "}"}:
-                        return False
+                        return None
                     depth += (token.value == "(") - (token.value == ")")
                 end += 1
+        return end
+
+    def infix_after_input(self, end):
         following = self._token_at(end)
-        return not (following.type == TT.IDENT and
-                    (following.value in self.config.expression_operator_words or following.value == "NOT"))
+        return following.type == TT.IDENT and (
+            following.value in self.config.expression_operator_words or following.value in {"NOT", "NET"}
+        )
 
     def property_header_newline_action(self, newline_idx, stop_preprocessors=None):
         stop_preprocessors = set(stop_preprocessors or ())
@@ -313,7 +373,7 @@ class StatementSegmenter:
             token = self.tokens[end]
             if token.type == TT.SYMBOL and token.value == "{":
                 return RuleCheckHeader(
-                    name=self._name_from_span(idx, end),
+                    name=spelled_name(self.tokens, idx, end, self._name_from_span(idx, end)),
                     body_start=self.next_non_newline_index(end + 1),
                 )
         # A compact label can span several tokens, but never a gap between its parts.
@@ -329,6 +389,7 @@ class StatementSegmenter:
         if idx >= self.length:
             return None
 
+        start = idx
         first = self._token_at(idx)
         if first.type == TT.STRING:
             next_idx = self.next_non_newline_index(idx + 1)
@@ -336,7 +397,7 @@ class StatementSegmenter:
             if token.type != TT.SYMBOL or token.value != "{":
                 return None
             body_start = self.next_non_newline_index(next_idx + 1)
-            return RuleCheckHeader(name=first.value, body_start=body_start)
+            return RuleCheckHeader(name=spelled_name(self.tokens, start, next_idx, first.value), body_start=body_start)
 
         part = name_part_value(first)
         if part is None:
@@ -372,7 +433,7 @@ class StatementSegmenter:
         if token.type != TT.SYMBOL or token.value != "{":
             return None
         body_start = self.next_non_newline_index(idx + 1)
-        return RuleCheckHeader(name="".join(parts), body_start=body_start)
+        return RuleCheckHeader(name=spelled_name(self.tokens, start, idx, "".join(parts)), body_start=body_start)
 
     def scan_property_block_header(self, idx, stop_preprocessors=None):
         stop_preprocessors = set(stop_preprocessors or ())
@@ -512,6 +573,56 @@ class StatementSegmenter:
             return True
         return self.looks_like_same_line_top_directive_at(idx)
 
+    def layer_name_tail(self, start):
+        """Include a dangling separator, but not a new declaration after it."""
+        i = start
+        while True:
+            sep = self.next_non_newline_index(i + 1)
+            if self._token_at(sep).type != TT.SYMBOL or self.tokens[sep].value not in {":", "::"}:
+                return i + 1
+            i = self.next_non_newline_index(sep + 1)
+            if self._token_at(i).type not in _NAME_PART_TYPES:
+                return sep + 1
+            if i != sep + 1:
+                following = self._token_at(i + 1)
+                if (self.starts_assignment_at(i) or self.starts_rule_check_at(i, "top") or
+                        following.type in _NAME_PART_TYPES and self.starts_line_statement_at(i)
+                        and not (following.type == TT.IDENT and following.value in _CONNECT_OPTIONS)):
+                    return sep + 1
+
+    def layer_list_end(self, i, *, connect_options, fixed_count=0):
+        count = 0
+        while True:
+            j = self.next_non_newline_index(i)
+            if fixed_count and count >= fixed_count and j != i:
+                return j
+            t = self._token_at(j)
+            if t.type not in _NAME_PART_TYPES:
+                if (t.type in {TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT} or j != i or
+                        t.type == TT.SYMBOL and t.value in {"(", "[", "{", ")", "]", "}"}):
+                    return j
+                i = j+1  # Include malformed punctuation in this statement's recovery span.
+                continue
+            tail = self.layer_name_tail(j)
+            if self.tokens[tail - 1].type != TT.SYMBOL:
+                after = self._token_at(self.next_non_newline_index(tail))
+                if (after.type == TT.SYMBOL and after.value in {"=", "{"} or
+                        self.starts_rule_check_at(j, "top")):
+                    return j
+            option = connect_options and t.type == TT.IDENT and tail == j+1 and t.value in _CONNECT_OPTIONS
+            if not option:
+                if tail == j+1 and (self.starts_same_line_statement_at(j, "top") or self.starts_operation_at(j)
+                                    or j != i and self.starts_line_statement_at(j)):
+                    return j
+                # A new line can start a separate infix expression. BY belongs
+                # to the connectivity grammar, not to that lookahead.
+                nxt = self._token_at(tail)
+                if j != i and nxt.type == TT.IDENT and not (connect_options and nxt.value in _CONNECT_OPTIONS) and (
+                        nxt.value in self.config.infix_words or nxt.value in {"NOT", "NET"}):
+                    return j
+            i = tail
+            count += 1
+
     def statement_slice(self, start_idx, mode, stop_symbols=None, stop_preprocessors=None):
         cache_key = self._cache_key(start_idx, mode, stop_symbols, stop_preprocessors)
         cached = self._slice_cache.get(cache_key)
@@ -521,7 +632,34 @@ class StatementSegmenter:
         stop_preprocessors = cache_key[3]
         idx = start_idx
         head_kind, head_value = self._classify_head(start_idx, mode)
-        connectivity = head_kind == "statement_head" and head_value in {"CONNECT", "SCONNECT"}
+        if mode in {"top","macro"} and head_value in {"DFM","DRC","ERC"}:
+            hit = match_tokens(self.tokens,start_idx)
+            if hit and hit[0].name in rule_selection.CHECK_SELECTIONS:
+                result = StatementSlice(start_idx, rule_selection.extent(self, hit[0].name, hit[1]))
+                self._slice_cache[cache_key] = result
+                return result
+        if mode in {"top","macro"} and head_kind == "statement_head" and head_value == "GROUP":
+            result = StatementSlice(start_idx, group_extent(self, start_idx+1))
+            self._slice_cache[cache_key] = result
+            return result
+        if head_kind == "statement_head" and head_value == "TRACE" and self._token_at(start_idx+1).value == "PROPERTY":
+            result = StatementSlice(start_idx, trace_extent(self, start_idx+2))
+            self._slice_cache[cache_key] = result
+            return result
+        if mode in {"top", "macro"} and head_kind in {"directive", "statement_head"} and head_value == "ATTACH":
+            result = StatementSlice(start_idx, self.layer_list_end(start_idx+1, connect_options=False, fixed_count=2))
+            self._slice_cache[cache_key] = result
+            return result
+        if mode == "top" and head_kind == "statement_head" and head_value in {"CONNECT", "SCONNECT"}:
+            result = StatementSlice(start_idx, self.layer_list_end(start_idx+1, connect_options=True))
+            self._slice_cache[cache_key] = result
+            return result
+        if mode in {"top", "macro"} and head_kind in {"directive", "statement_head"} and head_value == "LABEL":
+            hit = match_tokens(self.tokens, start_idx)
+            if hit and hit[0].name == "LABEL ORDER":
+                result = StatementSlice(start_idx, self.layer_list_end(hit[1], connect_options=False))
+                self._slice_cache[cache_key] = result
+                return result
         consumed = False
         suppress_same_line_break = False
         paren_depth = 0
@@ -536,17 +674,6 @@ class StatementSegmenter:
 
             if consumed and depth_zero:
                 if token.type == TT.NEWLINE:
-                    if connectivity:
-                        following = self.next_non_newline_index(idx + 1)
-                        nxt = self._token_at(following)
-                        prev = self.tokens[idx - 1]
-                        continues = ((nxt.type == TT.IDENT and nxt.value in _CONNECT_OPTIONS) or
-                                     (prev.type == TT.IDENT and prev.value in _CONNECT_OPTIONS and nxt.type in _NAME_PART_TYPES))
-                        idx = following
-                        if continues and not self.starts_line_statement_at(idx):
-                            suppress_same_line_break = True
-                            continue
-                        break
                     if head_kind == "directive" and self.continues_directive_across_newline(idx):
                         idx = self.next_non_newline_index(idx + 1)
                         suppress_same_line_break = True
@@ -606,6 +733,8 @@ class StatementSegmenter:
                 nxt = self.next_non_newline_token(idx + 1)
                 if nxt is not None and nxt.type == TT.IDENT and nxt.value == "PROPERTY":
                     return ("property_block", "PROPERTY")
+            if mode != "property" and token.value in self.config.comparison_symbols and and_head_after(self, idx) is not None:
+                return ("expression", token.value)
             if self.can_start_expression_token(token):
                 return ("expression", token.value)
             return ("unknown", str(token.raw))
@@ -624,7 +753,11 @@ class StatementSegmenter:
                 return ("statement_head", token.value)
             if mode == "top" and token.value in self.config.top_level_line_heads:
                 return ("statement_head", token.value)
+            if mode == "macro" and token.value == "GROUP":
+                return ("statement_head", token.value)
             if mode in {"macro", "property"} and token.value == "IF":
+                return ("statement_head", token.value)
+            if mode in {"macro", "rule"} and token.value == "INCLUDE" and next_token.raw != "{":
                 return ("statement_head", token.value)
             if mode in {"rule", "macro", "property"} and token.value in self.config.rule_body_same_line_starters:
                 return ("statement_head", token.value)
@@ -642,10 +775,15 @@ class StatementSegmenter:
             return False
         token = self.tokens[start]
         if not self.can_start_expression_token(token):
-            return False
+            return (token.type == TT.SYMBOL and token.value in self.config.comparison_symbols
+                    and and_head_after(self, start) is not None)
         if self.starts_assignment_at(start) or self.starts_rule_check_at(start, "top"):
             return False
 
+        if token.type == TT.IDENT and token.value in OP_STARTS:
+            hit = match_tokens(self.tokens, start)
+            if hit and hit[0].route == "operation":
+                return True
         saw_operator = False
         idx = start
         while idx < end:
@@ -741,6 +879,12 @@ class StatementSegmenter:
                 next_token = self.tokens[next_idx]
                 if next_token.type != TT.IDENT or next_token.value not in self.config.directive_secondary_words:
                     break
+                if next_idx != end and next_token.value in STMT_STARTS:
+                    following = match_tokens(self.tokens, next_idx)
+                    if following and following[0].kind == "statement":
+                        current = match_tokens(self.tokens, idx)
+                        if not current or current[1] <= next_idx:
+                            break
                 words.append(next_token.value)
                 end = next_idx + 1
                 next_idx = self.next_non_newline_index(end)
@@ -750,21 +894,26 @@ class StatementSegmenter:
         token = self._token_at(end_idx)
         if token.type == TT.EOF:
             return ("eof", None)
+        if token.type == TT.RULE_COMMENT:
+            return ("rule_comment", None)
         if token.type == TT.PREPROCESSOR and token.value in stop_preprocessors:
             return ("stop_preprocessor", token.value)
         if token.type == TT.SYMBOL and token.value in stop_symbols:
             return ("stop_symbol", token.value)
         if token.type == TT.SYMBOL and token.value in {"}", "]", ")"}:
             return ("closing_delimiter", token.value)
-        if self.starts_same_line_statement_at(end_idx, mode) or self.starts_line_statement_at(end_idx):
+        if (self.starts_same_line_statement_at(end_idx, mode) or self.starts_line_statement_at(end_idx)
+                or self.starts_operation_at(end_idx)):
             value = token.value if token.type in (TT.IDENT, TT.PREPROCESSOR, TT.SYMBOL) else None
             return ("next_statement", value)
         return ("unknown", token.value if hasattr(token, "value") else None)
 
-    def recovery_span(self, statement, consumed_end, stop_symbols, stop_preprocessors):
-        """A family can own a continuation beyond the initial statement estimate."""
-        end = self.next_non_newline_index(consumed_end)
-        if end <= statement.end:
+    def recovery_span(self, statement, consumed_end, stop_symbols, stop_preprocessors, limit=None):
+        """Honor confirmed continuation tokens and hard boundaries in malformed groups."""
+        end = max(statement.end, self.next_non_newline_index(consumed_end))
+        if limit is not None:
+            end = min(end, limit)
+        if end == statement.end:
             return statement
         kind, value = self._classify_boundary(end, statement.mode, stop_symbols, stop_preprocessors)
         return replace(statement, end=end, boundary_kind=kind, boundary_value=value, continued_across_newline=True)
@@ -914,9 +1063,13 @@ class StatementSegmenter:
             return None
         return self.statement_cst_from_unit(statement_unit)
 
-    def statement_clause_cst(self, start_idx, mode, stop_symbols=None, stop_preprocessors=None):
-        from .cst_builder import build_statement_clause_cst
+    def _build_clauses(self, statement):
+        if self._clause_builder is None:
+            from .cst_builder import ClauseCstBuilder
+            self._clause_builder = ClauseCstBuilder(self.tokens, self.source_text)
+        return self._clause_builder.build(statement)
 
+    def statement_clause_cst(self, start_idx, mode, stop_symbols=None, stop_preprocessors=None):
         cache_key = self._cache_key(start_idx, mode, stop_symbols, stop_preprocessors)
         cached = self._clause_cst_cache.get(cache_key)
         if cached is not None:
@@ -929,13 +1082,11 @@ class StatementSegmenter:
         )
         if statement_cst is None:
             return None
-        clause_cst = build_statement_clause_cst(self.tokens, statement_cst)
+        clause_cst = self._build_clauses(statement_cst)
         self._clause_cst_cache[cache_key] = clause_cst
         return clause_cst
 
     def next_statement_clause_cst(self, idx, mode, stop_symbols=None, stop_preprocessors=None):
-        from .cst_builder import build_statement_clause_cst
-
         statement_cst = self.next_statement_cst(
             idx,
             mode,
@@ -944,4 +1095,4 @@ class StatementSegmenter:
         )
         if statement_cst is None:
             return None
-        return build_statement_clause_cst(self.tokens, statement_cst)
+        return self._build_clauses(statement_cst)

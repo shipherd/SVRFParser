@@ -104,7 +104,10 @@ class TypedModifierTests(unittest.TestCase):
         expression = ast.BinaryOp(op="=", left=ast.LayerRef(name="P"), right=ast.NumberLiteral(value=1))
         node = ast.DRCOp(op="DFM PROPERTY", operands=[ast.LayerRef(name="A")], modifiers=[expression])
         self.assertEqual("DFM PROPERTY A [P = 1]", SvrfPrinter().emit(node))
-        self.assertTrue(node.structurally_equal(parse(SvrfPrinter().emit(node), strict=True).statements[0]))
+        canonical = parse(SvrfPrinter().emit(node), strict=True).statements[0]
+        expected = ast.DfmPropertyDefinition(ast.StringLiteral("P"), ast.NumberLiteral(1), False, [], False, None)
+        self.assertTrue(expected.structurally_equal(canonical.modifiers[0]))
+        self.assertTrue(canonical.structurally_equal(parse(SvrfPrinter().emit(canonical), strict=True).statements[0]))
 
 
 class SharedOperationContractTests(unittest.TestCase):
@@ -125,8 +128,8 @@ class SharedOperationContractTests(unittest.TestCase):
                 self.assertEqual("layer", OPERATION_SCHEMA_REGISTRY.operand_role(name, 0, 2))
                 self.assertEqual("literal", OPERATION_SCHEMA_REGISTRY.operand_role(name, 1, 2))
 
-    def test_with_text_single_filter_role_is_literal(self):
-        self.assertEqual("literal", OPERATION_SCHEMA_REGISTRY.operand_role("WITH TEXT", 0, 1))
+    def test_with_text_first_operand_is_always_the_layer(self):
+        self.assertEqual("layer", OPERATION_SCHEMA_REGISTRY.operand_role("WITH TEXT", 0, 1))
         self.assertEqual("layer", OPERATION_SCHEMA_REGISTRY.operand_role("WITH TEXT", 0, 2))
         self.assertEqual("literal", OPERATION_SCHEMA_REGISTRY.operand_role("WITH TEXT", 1, 2))
 

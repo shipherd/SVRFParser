@@ -1165,7 +1165,6 @@
       "DENSITY",
       "DEVICE",
       "DFM",
-      "DRAWN",
       "ENC",
       "ENCLOSE",
       "ENCLOSURE",
@@ -1192,6 +1191,7 @@
       "SHRINK",
       "SIZE",
       "SNAP",
+      "STAMP",
       "WITH"
     ],
     "infix_bp": {

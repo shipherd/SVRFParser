@@ -65,7 +65,7 @@ class SelectionSyntaxTests(DeckSyntaxTestCase):
         selection = self.parse_clean(source).statements[0].expression
         self.assertIsInstance(selection.operands[1], ast.LayerRef)
         self.assertEqual("TextCase", selection.operands[1].name)
-        self.assertEqual(["CASE", "SENSITIVE"], selection.modifiers)
+        self.assertEqual(["CASE SENSITIVE"], [f.kind for f in selection.modifiers])
         self.assert_roundtrip(source)
 
     def test_text_variable_name_remains_unquoted(self):
@@ -83,7 +83,7 @@ class SelectionSyntaxTests(DeckSyntaxTestCase):
                 source = f'A = M1 {operation} "abc" UNIQUE'
                 selection = self.parse_clean(source).statements[0].expression
                 self.assertEqual(2, len(selection.operands))
-                self.assertEqual(["UNIQUE"], selection.modifiers)
+                self.assertEqual(["UNIQUE"], [f.kind for f in selection.modifiers])
                 self.assert_roundtrip(source)
                 result = validate_svrf('LAYER M1 1\n' + source)
                 self.assertEqual([], [d for d in result.diagnostics if d.code == "semantic.reference.undefined"])

@@ -10,6 +10,7 @@ SVRF_NODE_TYPES = (
     ast.LayerMap,
     ast.LayerAssignment,
     ast.Directive,
+    ast.PexThickness,
     ast.DfmSpec,
     ast.LocalSvrf,
     ast.DfmClause,

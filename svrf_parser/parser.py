@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import re
+from types import GeneratorType
 
-from . import ast
+from . import ast, directional_grid
 from .expression_parser import ExpressionParserMixin
+from .operation_sites import index as operation_sites
 from .exceptions import LexerError, ParseError, SVRFParseError
 from .keywords import _DIRECTIVE_HEADS, _LAYER_BP
 from .lexer import Lexer
@@ -14,11 +16,11 @@ from .modifiers import QuotedScalar
 from .operation_handlers import OperationParserMixin
 from .parser_cursor import ParserCursorMixin
 from .preprocessor_schema import CONDITIONAL_OPENERS, PREPROCESSOR_SCHEMA_REGISTRY, pragma_arguments
+from . import protected_payload
 from .segmenter import SegmenterConfig, StatementSegmenter
 from .statement_handlers import StatementParserMixin
-from .svrf_constructs import count_svrf_constructs
 from .svrf_spec import PARSER_SPEC
-from .tokens import Token, TokenType, rebase_tokens
+from .tokens import LiteralBreak, Token, TokenType, rebase_tokens
 from .tvf import tvf_prefix
 
 TT = TokenType
@@ -91,6 +93,47 @@ _SEGMENTER_CONFIG = SegmenterConfig(
 )
 
 
+def _run_statement_steps(root):
+    """Drive nested statement sequences without consuming a Python frame per branch."""
+    stack = [root]
+    value = error = None
+    try:
+        while stack:
+            try:
+                if error is None:
+                    child = stack[-1].send(value)
+                else:
+                    try:
+                        child = stack[-1].throw(error)
+                    finally:
+                        error = None
+            except StopIteration as done:
+                stack.pop()
+                value = done.value
+            except ParseError as exc:
+                stack.pop()
+                if not stack:
+                    raise
+                # Let the owning statement apply its normal strict/recovery policy.
+                error = exc
+            else:
+                stack.append(child)
+                value = None
+        return value
+    finally:
+        for frame in reversed(stack):
+            frame.close()
+
+
+def _copy_statement_body(body):
+    # Seed deepcopy from the leaves up so shared headers can own independent deep trees.
+    memo = {}
+    for root in body:
+        for node in reversed(list(root.walk())):
+            copy.deepcopy(node, memo)
+    return copy.deepcopy(body, memo)
+
+
 class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, ExpressionParserMixin):
     """Parse a token stream into an SVRF AST."""
 
@@ -104,9 +147,11 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         self.warnings = []
         self._current_statement_cst = None
         self._expression_context = "scalar"
+        self._expression_start = 0
         self._ternary_separator = None
         self._macro_arities = {}
-        self._segmenter = StatementSegmenter(tokens, _SEGMENTER_CONFIG)
+        self._neighbors, self._selections = operation_sites(tokens)
+        self._segmenter = StatementSegmenter(tokens, _SEGMENTER_CONFIG, source_text)
 
     def parse(self):
         start = self.pos
@@ -134,10 +179,12 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             try:
                 part = Lexer(text[start:stop], self.filename, _svrf_only=True).tokens()
             except LexerError as exc:
-                raise LexerError(exc.message, line + exc.line - 1, exc.col + (col - 1 if exc.line == 1 else 0)) from exc
+                raise LexerError(exc.message, line + exc.line - 1, exc.col + (col - 1 if exc.line == 1 else 0),
+                                 width=exc.width) from exc
             rebase_tokens(part, line, col, start)
-            part[-1].type = TT.NEWLINE
-            part[-1].value = "\n"
+            if tokens:
+                tokens[-1].resume = (start,line,col)
+            part[-1] = LiteralBreak(part[-1])
             tokens.extend(part)
         status = "literal" if tail is None else ("partial" if tokens else "opaque")
         line, col = source.position(end)
@@ -186,7 +233,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
 
     def _attach_shared_property_body(self, stmt, shared_body):
         if isinstance(stmt, ast.PropertyBlock) and not stmt.body:
-            stmt.body = copy.deepcopy(shared_body)
+            stmt.body = _copy_statement_body(shared_body)
             return True
         if not isinstance(stmt, ast.IfDef):
             return False
@@ -194,17 +241,23 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         attached = False
         for body in (stmt.then_body, stmt.else_body):
             if len(body) == 1 and isinstance(body[0], ast.PropertyBlock) and not body[0].body:
-                body[0].body = copy.deepcopy(shared_body)
+                body[0].body = _copy_statement_body(shared_body)
                 attached = True
         return attached
 
     def _parse_sequence(self, mode, stop_symbols=None, stop_preprocessors=None):
+        statements, _ = _run_statement_steps(self._sequence_steps(mode, stop_symbols, stop_preprocessors))
+        return statements
+
+    def _sequence_steps(self, mode, stop_symbols=None, stop_preprocessors=None):
+        """Yield branch work; return the statements and their effect on a pending DFM spec."""
         statements = []
         stop_symbols = stop_symbols or set()
         stop_preprocessors = stop_preprocessors or set()
         pending_property_headers = []
         pending_property_body_start = None
         pending_dfm_spec = False
+        dfm_effect = property_header_effect = None
 
         while True:
             next_idx = self._segmenter.next_non_newline_index(self.pos)
@@ -222,6 +275,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                 del statements[pending_property_body_start:]
                 for stmt_index in pending_property_headers:
                     self._attach_shared_property_body(statements[stmt_index], shared_body)
+                dfm_effect = property_header_effect
                 pending_property_headers = []
                 pending_property_body_start = None
                 self._advance()
@@ -257,12 +311,16 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                         stmt = self._parse_dfm_fill_clause()
                 else:
                     stmt = self._parse_statement(mode)
+                if isinstance(stmt, GeneratorType):
+                    stmt, effect = yield stmt
+                else:
+                    effect = self._dfm_spec_effect(stmt)
             except ParseError as exc:
                 if self.strict:
                     raise
                 if exc.recovery_end is not None:
                     statement_cst = self._segmenter.recovery_span(
-                        statement_cst, exc.recovery_end, stop_symbols, stop_preprocessors,
+                        statement_cst, exc.recovery_end, stop_symbols, stop_preprocessors, exc.recovery_limit,
                     )
                 skipped = self._recover_after_error(
                     statement_cst,
@@ -282,6 +340,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                     line=exc.line,
                     col=exc.col,
                 )
+                effect = False
             finally:
                 self._current_statement_cst = prev_statement_cst
             if stmt is not None:
@@ -289,11 +348,13 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                 if isinstance(operation, ast.DRCOp) and operation.op == "NET AREA RATIO":
                     self._attach_ratio_tail(operation)
                 statements.append(self._finish_node(stmt, start))
-                pending_dfm_spec = self._dfm_spec_continuation_after(stmt, pending_dfm_spec)
+                if effect is not None:
+                    pending_dfm_spec = dfm_effect = effect
                 if mode in {"macro", "property"}:
                     if self._is_deferred_property_header(statements[-1]):
                         pending_property_headers.append(len(statements) - 1)
                         pending_property_body_start = len(statements)
+                        property_header_effect = dfm_effect
             if self.pos == start:
                 self._warn(
                     "parser.stuck",
@@ -305,7 +366,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                 else:
                     self._advance()
 
-        return statements
+        return statements, dfm_effect
 
     def _statement_cst_at_current(self, mode=None):
         statement_cst = self._current_statement_cst
@@ -391,21 +452,12 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             return True
         return token.type == TT.SYMBOL and token.value in {"(", "[", "-", "+", "!", "~", "$"}
 
-    def _current_edge_binary_op_parts(self):
-        token = self._cur()
-        if token.type != TT.IDENT or token.value not in _EDGE_BINARY_PREFIX_OPS:
-            return None
-
-        nxt = self._peek()
-        if nxt.type != TT.IDENT:
-            return None
-        if nxt.value == "EDGE":
-            return [token.value, "EDGE"]
-        if nxt.value in {"INSIDE", "OUTSIDE"}:
-            nxt2 = self._peek(2)
-            if nxt2.type == TT.IDENT and nxt2.value == "EDGE":
-                return [token.value, nxt.value, "EDGE"]
-        return None
+    def _consume_expression_head(self):
+        kind, words, end = self._segmenter.expression_head(self.pos)
+        if kind is None:
+            return (self._advance().value,)
+        self.pos = end
+        return words
 
     def _consume_operation_continuation_newlines(self):
         consumed = False
@@ -471,37 +523,6 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
     def _parse_layer(self):
         return self._parse_statement_shape("layer")
 
-    def _parse_layer_map(self, start):
-        def integer():
-            t = self._expect(TT.NUMBER)
-            if not isinstance(t.value, int) or t.value < 0:
-                raise ParseError("Expected a non-negative layer number", t.line, t.col, t)
-            return t
-
-        def selector():
-            constraints = []
-            while self._cur().type == TT.SYMBOL and self._cur().value in _COMPARISON_SYMBOLS:
-                pos = self.pos
-                op = self._advance()
-                t = integer()
-                value = self._finish_node(ast.NumberLiteral(value=t.value, **self._loc(t)), self.pos-1)
-                constraints.append(self._finish_node(ast.Constraint(op=op.value, value=value, **self._loc(op)), pos))
-            return constraints or integer().value
-
-        self._expect(TT.IDENT, "MAP")
-        source = selector()
-        if not self._at(TT.IDENT, "TEXTTYPE") and not self._at(TT.IDENT, "DATATYPE"):
-            self._expect(TT.IDENT, "DATATYPE", "Expected DATATYPE or TEXTTYPE")
-        kind = self._advance().value
-        source_type = selector()
-        target = integer().value
-        texttype = integer().value if kind == "TEXTTYPE" and self._at(TT.NUMBER) else None
-        if self._at(TT.NUMBER) and not self._segmenter.starts_rule_check_at(self.pos, "top"):
-            t = self._cur()
-            raise ParseError("Unexpected extra LAYER MAP target", t.line, t.col, t)
-        return ast.LayerMap(gds_num=source, map_type=kind, type_num=source_type,
-                            internal_num=target, target_texttype=texttype, **self._loc(start))
-
     def _parse_variable(self):
         return self._parse_statement_shape("variable")
 
@@ -565,7 +586,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             if self._at_directive_boundary():
                 break
             if self._at_symbol("["):
-                arguments.append(self._parse_bracketed_scalar_sequence(canonical=True))
+                arguments.append(self._parse_bracketed_scalar_sequence(verbatim=True))
             else:
                 arguments.append(self._parse_scalar_argument())
         return arguments
@@ -591,7 +612,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                 token=start,
             )
             return ast.LayerAssignment(name=name, expression=None, **self._loc(start))
-        expression = self._parse_expression(stop_on_newline=True)
+        expression = self._parse_expression(stop_on_newline=True, context="scalar" if self._active_statement_cst("property") else "layer")
         return ast.LayerAssignment(name=name, expression=expression, **self._loc(start))
 
     def _parse_rule_check(self):
@@ -656,9 +677,8 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         schema = PREPROCESSOR_SCHEMA_REGISTRY.match(token.value)
         if schema is None:
             return self._parse_preprocessor_directive()
-        if schema.parser_method == "_parse_ifdef_from_preprocessor":
-            return self._parse_ifdef_from_preprocessor(mode)
-        return getattr(self, schema.parser_method)()
+        handler = getattr(self, schema.parser_method)
+        return handler(mode) if schema.name in {"conditional", "encrypted_block"} else handler()
 
     def _consume_noop_preprocessor(self):
         self._advance()
@@ -673,9 +693,12 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
 
     def _parse_undefine(self):
         start = self._expect(TT.PREPROCESSOR, "#UNDEFINE")
-        name = self._parse_name(allow_missing=True)
-        self._collect_line_text()
-        return ast.Directive(keywords=["#UNDEFINE"], arguments=[name] if name else [], **self._loc(start))
+        env = self._match(TT.SYMBOL, "$")
+        name = self._parse_name(allow_missing=True, preserve_case=bool(env))
+        if env:
+            name = "$" + (name or "")
+        args = ([name] if name is not None else []) + self._collect_line_arguments()
+        return ast.Directive(keywords=["#UNDEFINE"], arguments=args, **self._loc(start))
 
     def _parse_pp_include(self):
         start = self._expect(TT.PREPROCESSOR, "#INCLUDE")
@@ -711,7 +734,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         self._match(TT.NEWLINE)
         return ast.Directive(keywords=words, arguments=args, **self._loc(start))
 
-    def _parse_ifdef(self, mode):
+    def _ifdef_header(self):
         start = self._expect(TT.PREPROCESSOR)
         negated = start.value == "#IFNDEF"
         if self._match(TT.SYMBOL, "$"):
@@ -719,25 +742,44 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         else:
             name = self._parse_name(allow_missing=True)
         value = self._collect_line_text() or None
+        return start, name, value, negated
 
-        then_header, then_property = self._parse_ifdef_branch_header(mode, {"#ELSE", "#ENDIF"})
-        then_body = self._parse_ifdef_branch_body(mode, then_header, then_property, {"#ELSE", "#ENDIF"})
-        else_body, else_header, else_property = self._parse_ifdef_else_branch(mode)
+    def _parse_ifdef(self, mode):
+        control, _ = _run_statement_steps(self._ifdef_steps(mode))
+        return control
+
+    def _ifdef_steps(self, mode):
+        start, name, value, negated = self._ifdef_header()
+
+        stops = {"#ELSE", "#ENDIF"}
+        then_effect = else_effect = None
+        then_header, then_property = self._parse_ifdef_branch_header(mode, stops)
+        then_body = []
+        if then_header is None and then_property is None:
+            then_body, then_effect = yield self._sequence_steps(mode, stop_preprocessors=stops)
+
+        else_body = []
+        else_header = else_property = None
+        if self._match(TT.PREPROCESSOR, "#ELSE"):
+            self._collect_line_text()
+            stops = {"#ENDIF"}
+            else_header, else_property = self._parse_ifdef_branch_header(mode, stops)
+            if else_header is None and else_property is None:
+                else_body, else_effect = yield self._sequence_steps(mode, stop_preprocessors=stops)
 
         self._expect(TT.PREPROCESSOR, "#ENDIF", "Expected #ENDIF to close conditional")
         self._collect_line_text()
 
-        then_body, else_body = self._finalize_ifdef_shared_bodies(
-            mode,
-            then_header,
-            else_header,
-            then_property,
-            else_property,
-            then_body,
-            else_body,
-        )
+        if then_header is not None or else_header is not None or then_property is not None or else_property is not None:
+            if then_header is not None or else_header is not None:
+                then_body, else_body = self._finalize_ifdef_rule_bodies(then_header, else_header)
+            else:
+                then_body, else_body = self._finalize_ifdef_property_bodies(then_property, else_property)
+            # A present arm now holds a block, not a DFM spec; an absent arm preserves the input.
+            then_effect = False if then_body else None
+            else_effect = False if else_body else None
         conditional = ast.IfDefExp if start.value == "#IFDEF_EXP" else ast.IfDef
-        return conditional(
+        control = conditional(
             name=name or "",
             value=value,
             negated=negated,
@@ -745,6 +787,9 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             else_body=else_body,
             **self._loc(start),
         )
+        if mode in {"top", "macro", "rule"}:
+            control = directional_grid.shared(self, control)
+        return control, self._merge_dfm_effects(then_effect, else_effect)
 
     def _parse_ifdef_branch_header(self, mode, stop_preprocessors):
         if mode == "top":
@@ -752,40 +797,6 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         if mode in ("macro", "property"):
             return None, self._try_parse_conditional_property_header(stop_preprocessors)
         return None, None
-
-    def _parse_ifdef_branch_body(self, mode, rule_header, property_header, stop_preprocessors):
-        if rule_header is not None or property_header is not None:
-            return []
-        return self._parse_sequence(mode=mode, stop_preprocessors=stop_preprocessors)
-
-    def _parse_ifdef_else_branch(self, mode):
-        else_body = []
-        else_header = None
-        else_property = None
-        if not self._at(TT.PREPROCESSOR, "#ELSE"):
-            return else_body, else_header, else_property
-        self._advance()
-        self._collect_line_text()
-        else_header, else_property = self._parse_ifdef_branch_header(mode, {"#ENDIF"})
-        if else_header is None and else_property is None:
-            else_body = self._parse_sequence(mode=mode, stop_preprocessors={"#ENDIF"})
-        return else_body, else_header, else_property
-
-    def _finalize_ifdef_shared_bodies(
-        self,
-        mode,
-        then_header,
-        else_header,
-        then_property,
-        else_property,
-        then_body,
-        else_body,
-    ):
-        if mode == "top" and (then_header is not None or else_header is not None):
-            return self._finalize_ifdef_rule_bodies(then_header, else_header)
-        if mode in ("macro", "property") and (then_property is not None or else_property is not None):
-            return self._finalize_ifdef_property_bodies(then_property, else_property)
-        return then_body, else_body
 
     def _finalize_ifdef_rule_bodies(self, then_header, else_header):
         shared_body = self._parse_sequence(mode="rule", stop_symbols={"}"})
@@ -802,7 +813,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         return ast.RuleCheckBlock(
             name=header["name"],
             comments=header["comments"],
-            body=copy.deepcopy(header["body"]) + copy.deepcopy(shared_body),
+            body=_copy_statement_body(header["body"]) + _copy_statement_body(shared_body),
             **header["loc"],
         )
 
@@ -832,7 +843,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
     def _build_conditional_property_block(self, header, shared_body):
         return ast.PropertyBlock(
             properties=header["properties"],
-            body=copy.deepcopy(shared_body),
+            body=_copy_statement_body(shared_body),
             **header["loc"],
         )
 
@@ -895,7 +906,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         self.pos = save
         return None
 
-    def _parse_encrypted_block(self):
+    def _parse_encrypted_block(self, mode):
         start = self._expect(TT.PREPROCESSOR)
         self._match(TT.NEWLINE)
         content = ""
@@ -922,7 +933,10 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             self._collect_line_text()
         else:
             self._warn("parser.encrypted.unterminated", "Expected #ENDCRYPT to close block", token=start)
-        body, parse_status = self._try_parse_encrypted_plaintext(content, content_token)
+        body, warnings = self._inspect_payload(content, self.filename, content_token, self.source_text,
+                                               strict=self.strict, mode=mode, arities=self._macro_arities)
+        self.warnings.extend(warnings)
+        parse_status = ("partial" if warnings else "plaintext") if body else "opaque"
         return ast.EncryptedBlock(
             content=content,
             body=body,
@@ -931,13 +945,6 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             **self._loc(start),
         )
 
-    def _try_parse_encrypted_plaintext(self, content, content_token):
-        statements, warnings = self._inspect_payload(content, self.filename, content_token, self.source_text, strict=self.strict)
-        if not statements:
-            return [], "opaque"
-        self.warnings.extend(warnings)
-        return statements, "partial" if warnings else "plaintext"
-
     @classmethod
     def parse_plaintext_payload(cls, content, filename):
         """Only confidently parsed payloads may supply external INCLUDE files."""
@@ -945,7 +952,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         return [] if warnings else statements
 
     @classmethod
-    def _inspect_payload(cls, content, filename, origin=None, outer_text=None, *, strict=False):
+    def _inspect_payload(cls, content, filename, origin=None, outer_text=None, *, strict=False, mode="top", arities=None):
         if not content or not content.strip():
             return [], []
         try:
@@ -959,15 +966,26 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                 recovered_lexing = True
             if origin is not None:
                 rebase_tokens(tokens, origin.line, origin.col, origin.offset)
-            parser = cls(tokens, filename=filename, source_text=outer_text if origin else content)
+            text = outer_text if origin else content
+            if (mode in {"rule", "macro"} and not recovered_lexing and
+                    any(t.type == TT.IDENT and t.value in protected_payload.HEAD_WORDS for t in tokens)):
+                scoped = cls(tokens, filename=filename, source_text=text)
+                if arities:
+                    scoped._macro_arities.update(arities)
+                scoped_body = scoped._parse_sequence(mode)
+                if not scoped.warnings and scoped._at(TT.EOF):
+                    flags = protected_payload.evidence(scoped_body)
+                    if flags and not flags & protected_payload.UNKNOWN:
+                        return scoped_body, []
+            parser = cls(tokens, filename=filename, source_text=text)
             statements = parser.parse().statements
         except (LexerError, ParseError, ValueError, RecursionError):
             return [], []
-        if count_svrf_constructs(statements) == 0:
-            return [], []
-        if (parser.warnings or recovered_lexing) and not cls._has_plaintext_declaration(statements):
-            # An INCLUDE or an assignment-shaped fragment alone is not evidence that a
-            # damaged payload is SVRF. In particular it must not trigger file access.
+        if parser.warnings or recovered_lexing:
+            if not cls._has_plaintext_declaration(statements):
+                return [], []
+        elif (protected_payload.evidence(statements) & (protected_payload.DECK | protected_payload.UNKNOWN)
+              != protected_payload.DECK):
             return [], []
         if recovered_lexing:
             spans = iter(sorted((d.start_offset, d.end_offset) for d in parser.warnings))
@@ -1145,7 +1163,8 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             return self._parse_expression(stop_tokens={")"}, stop_on_newline=False)
         return self._advance().raw
 
-    def _parse_bracketed_scalar_sequence(self, *, canonical=False):
+    def _parse_bracketed_scalar_sequence(self, *, verbatim=False):
+        start = self.pos
         self._expect(TT.SYMBOL, "[")
         parts = ["["]
         depth = 1
@@ -1155,17 +1174,11 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                 depth += 1
             elif token.type == TT.SYMBOL and token.value == "]":
                 depth -= 1
-            if canonical:
-                if token.type == TT.NEWLINE:
-                    continue
-                if not (parts[-1] in {"(", "["} and token.value in {")", "]"}):
-                    parts.append(" ")
-                parts.append(str(token.value if token.type in {TT.IDENT, TT.STRING} else token.raw))
-            else:
+            if not verbatim:
                 parts.append("\n" if token.type == TT.NEWLINE else str(token.raw))
             if depth == 0:
                 break
-        return "".join(parts)
+        return self._verbatim_tokens(start,self.pos) if verbatim else "".join(parts)
 
     def _consume_bracket_fallback_text(self):
         parts = ["["]
@@ -1221,3 +1234,31 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             skipped_text=skipped,
             **self._loc(token),
         )
+
+    def _misplaced_if_end(self):
+        def group(i, opening, closing):
+            if self.tokens[i].type != TT.SYMBOL or self.tokens[i].raw != opening:
+                return None
+            depth = 1
+            for j in range(i+1, self.length):
+                t = self.tokens[j]
+                if t.type == TT.SYMBOL:
+                    depth += (t.raw == opening) - (t.raw == closing)
+                    if depth == 0:
+                        return j+1
+            return None
+        i, end = self.pos, None
+        while self.tokens[i].type == TT.IDENT and self.tokens[i].value == "IF":
+            cond = group(self._next_non_newline_index(i+1), "(", ")")
+            body = group(self._next_non_newline_index(cond), "{", "}") if cond is not None else None
+            if body is None:
+                return end
+            end = body
+            i = self._next_non_newline_index(body)
+            if self.tokens[i].type != TT.IDENT or self.tokens[i].value != "ELSE":
+                break
+            i = self._next_non_newline_index(i+1)
+            extra = group(i, "{", "}")
+            if extra is not None:
+                return extra
+        return end

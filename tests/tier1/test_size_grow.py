@@ -57,16 +57,15 @@ class TestSizeByType(unittest.TestCase):
 
 
 class TestHolesDonutConsistency(unittest.TestCase):
-    def test_holes_returns_unary_op(self):
-        """HOLES should return UnaryOp like DONUT does."""
+    def test_holes_has_one_polygon_input(self):
         node = parse_expr("HOLES M1")
-        assert isinstance(node, UnaryOp)
-        assert node.op == "HOLES"
+        assert_node_type(node, DRCOp, op="HOLES")
+        assert [v.name for v in node.operands] == ["M1"] and not node.constraints
 
-    def test_donut_returns_unary_op(self):
+    def test_donut_has_one_polygon_input(self):
         node = parse_expr("DONUT M1")
-        assert isinstance(node, UnaryOp)
-        assert node.op == "DONUT"
+        assert_node_type(node, DRCOp, op="DONUT")
+        assert [v.name for v in node.operands] == ["M1"] and not node.constraints
 
     def test_extent(self):
         node = parse_expr("EXTENT DRAWN")

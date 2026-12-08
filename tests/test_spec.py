@@ -5,7 +5,7 @@ from pathlib import Path
 from svrf_parser.case_sensitivity import CASE_SENSITIVITY_REGISTRY
 from svrf_parser import keywords, parser
 from svrf_parser.dialect_profile import DIALECT_PROFILE_REGISTRY
-from svrf_parser.directive_contract import DIRECTIVE_CONTRACT_REGISTRY
+from svrf_parser.directive_contract import DIRECTIVE_CONTRACT_REGISTRY, DirectiveContractRegistry
 from svrf_parser.expression_schema import (
     LED_EXPRESSION_SCHEMA_REGISTRY,
     PREFIX_EXPRESSION_SCHEMA_REGISTRY,
@@ -337,6 +337,12 @@ class SpecBootstrapTests(unittest.TestCase):
         self.assertIsNotNone(schema)
         self.assertEqual(schema.parser_method, "_parse_ident_layer_ref")
 
+    def test_expression_schema_handlers_exist(self):
+        for registry in (PREFIX_EXPRESSION_SCHEMA_REGISTRY, LED_EXPRESSION_SCHEMA_REGISTRY):
+            for entry in registry.schemas:
+                with self.subTest(entry=entry.name, handler=entry.parser_method):
+                    self.assertTrue(callable(getattr(parser.Parser, entry.parser_method, None)))
+
     def test_led_expression_schema_registry_matches_packaged_spec(self):
         self.assertEqual(LED_EXPRESSION_SCHEMA_SPEC, load_led_expression_schema_spec())
 
@@ -396,6 +402,13 @@ class SpecBootstrapTests(unittest.TestCase):
         shape = STATEMENT_SHAPE_REGISTRY.get("connect")
         self.assertIsNotNone(shape)
         self.assertEqual(shape.family, "connect")
+
+    def test_directive_contract_heads_are_unique(self):
+        contract = DIRECTIVE_CONTRACT_REGISTRY.get(("DFM", "SUMMARY", "REPORT"))
+        self.assertEqual(contract.ordered_values["flags"], ("HIER",))
+        self.assertEqual(contract.value_sets["modes"], {"APPEND", "REPLACE"})
+        with self.assertRaisesRegex(ValueError, "Duplicate directive contract"):
+            DirectiveContractRegistry((contract, contract))
 
     def test_directive_contract_registry_matches_packaged_spec(self):
         self.assertEqual(DIRECTIVE_CONTRACT_SPEC, load_directive_contract_spec())

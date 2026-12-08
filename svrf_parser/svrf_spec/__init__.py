@@ -1,9 +1,8 @@
 """Manual-backed spec artifacts for the SVRF parser.
 
-This package is the bootstrap home for parser spec data that should not live as
-scattered Python constants. The current JSON payloads are generated from the
-repository's existing doc-backed tables and form the first step toward a more
-explicit, reviewable language specification layer.
+These packaged tables describe grammar, options and dialects without requiring
+an external manual at runtime. Directive option contracts are maintained here;
+other tables can also be generated from the parser's reference-backed data.
 """
 
 from .loader import (

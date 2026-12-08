@@ -1,11 +1,66 @@
 {
   "contracts": {
+    "AND": {"variadic_operand_role": "layer"},
+    "EXTENT": {"operand_roles": ["layer"]},
+    "EXTENT DRAWN": {"variadic_operand_role": "layer"},
+    "EXTENT CELL": {"variadic_operand_role": "literal"},
+    "AREA": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "area"},
+    "NOT AREA": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "area"},
+    "DONUT": {"min_operands": 1, "operand_roles": ["layer"], "selection_measure": "hole_count"},
+    "NOT DONUT": {"min_operands": 1, "operand_roles": ["layer"], "selection_measure": "hole_count"},
+    "HOLES": {"min_operands": 1, "operand_roles": ["layer"], "selection_measure": "area"},
+    "VERTEX": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "vertex_count"},
+    "PERIMETER": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "perimeter"},
+    "LENGTH": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "edge_length"},
+    "NOT LENGTH": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "edge_length"},
+    "PATH LENGTH": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "path_length"},
+    "NOT PATH LENGTH": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"], "selection_measure": "path_length"},
+    "DFM ALIGN": {"min_operands": 2, "operand_roles": ["layer", "layer"]},
+    "DFM DIRECTION": {"min_operands": 1, "min_modifiers": 1, "operand_roles": ["layer"]},
+    "DFM ANALYZE": {"min_operands": 1, "variadic_operand_role": "layer"},
+    "DFM PITCH": {"min_operands": 2, "operand_roles": ["layer", "layer"]},
+    "DFM SIZE": {"min_operands": 1, "min_modifiers": 1, "operand_roles": ["layer"]},
+    "DFM WRAP": {"min_operands": 2, "operand_roles": ["layer", "scalar"]},
+    "DFM TRANSITION": {"min_operands": 3, "operand_roles": ["layer", "layer", "layer"]},
+    "DFM READ": {"min_operands": 1, "min_modifiers": 1, "operand_roles": ["layer"]},
+    "DFM ARRAY REGION": {"min_operands": 1, "operand_roles": ["layer"]},
+    "DFM COPY": {"min_operands": 1, "variadic_operand_role": "layer"},
+    "DFM REDUNDANT VIAS": {"min_operands": 2, "operand_roles": ["layer", "literal"]},
+    "DFM NON REDUNDANT VIAS": {"min_operands": 2, "operand_roles": ["layer", "literal"]},
+    "DFM REDUNDANT VIAS COUNT": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["literal"]},
+    "DFM PROPERTY SELECT SECONDARY": {"min_operands": 1, "variadic_operand_role": "layer"},
+    "DFM PROPERTY MERGE": {"min_operands": 1, "variadic_operand_role": "layer"},
+    "DFM PROPERTY SINGLETON": {"min_operands": 1, "variadic_operand_role": "layer"},
+    "RECTANGLES": {"min_operands": 3, "variadic_operand_role": "scalar"},
+    "DFM COG": {"min_operands": 1, "min_constraints": 1, "operand_roles": ["layer"]},
+    "DFM GROW": {"min_operands": 1, "operand_roles": ["layer"]},
+    "DFM HISTOGRAM": {"min_operands": 2, "operand_roles": ["literal"], "variadic_operand_role": "layer"},
+    "DFM CRITICAL AREA": {"min_operands": 1, "operand_roles": ["layer"]},
+    "DFM MEASURE": {"min_operands": 1, "operand_roles": ["layer"]},
+    "TDDRC": {"min_operands": 1, "operand_roles": ["layer"]},
+    "DFM PATTERN MATCH": {"min_operands": 1, "operand_roles": ["layer"]},
     "INT": {"min_operands": 1, "min_constraints": 1},
     "EXT": {"min_operands": 1, "min_constraints": 1},
     "ENC": {"min_operands": 2, "min_constraints": 1},
+    "ENCLOSE RECTANGLE": {"min_operands": 3, "operand_roles": ["layer", "scalar", "scalar"]},
+    "NOT ENCLOSE RECTANGLE": {"min_operands": 3, "operand_roles": ["layer", "scalar", "scalar"]},
+    "RECTANGLE": {"min_operands": 1, "operand_roles": ["layer"]},
+    "NOT RECTANGLE": {"min_operands": 1, "operand_roles": ["layer"]},
+    "NOT INTERACT": {"min_operands": 2, "operand_roles": ["layer", "layer"]},
+    "DRC EXECUTE LUP_GROW": {
+      "min_operands": 2,
+      "operand_roles": ["layer", "layer"],
+      "positive_scalar_groups": [
+        {"keys": ["D", "WELL_STEP", "RX1", "RY1"]},
+        {"keys": ["RX2", "RY2"], "optional": true},
+        {"keys": ["DRCGRID"], "default_variable": "DRCGRID"}
+      ]
+    },
     "DEANGLE": {"min_operands": 2, "operand_roles": ["layer", "scalar"]},
     "MAGNIFY": {"min_operands": 1, "operand_roles": ["layer"]},
     "ORNET": {"min_operands": 2, "operand_roles": ["layer", "layer"]},
+    "OFFGRID": {"min_operands": 2, "operand_roles": ["layer", "scalar", "scalar"]},
+    "OFFGRID DIRECTIONAL": {"min_operands": 2, "operand_roles": ["layer", "layer"]},
     "SNAP": {"min_operands": 2, "operand_roles": ["layer", "scalar", "scalar"]},
     "DEVICE LAYER": {
       "min_modifiers": 1
@@ -14,10 +69,10 @@
       "min_operands": 1
     },
     "DFM PROPERTY": {
-      "min_operands": 1
+      "min_operands": 1, "variadic_operand_role": "layer"
     },
     "DFM PROPERTY NET": {
-      "min_operands": 1
+      "min_operands": 1, "variadic_operand_role": "layer"
     },
     "DFM SPACE": {
       "min_operands": 1
@@ -25,13 +80,7 @@
     "DFM SELECT BY NET": {"min_operands": 2, "operand_roles": ["layer", "layer"], "variadic_operand_role": "literal"},
     "NET AREA RATIO PRINT": {"min_operands": 2, "operand_roles": ["layer", "literal"]},
     "EXPAND TEXT": {"min_operands": 1, "min_modifiers": 1, "operand_roles": ["literal", "layer"]},
-    "DFM TEXT": {
-      "min_operands": 1,
-      "operand_roles": [
-        "layer"
-      ],
-      "variadic_operand_role": "literal"
-    },
+    "DFM TEXT": {"min_operands": 1, "min_modifiers": 1, "operand_roles": ["layer"]},
     "INSIDE CELL": {
       "operand_roles": [
         "layer"
@@ -39,7 +88,14 @@
       "variadic_operand_role": "literal"
     },
     "NET": {
-      "min_operands": 1,
+      "min_operands": 2,
+      "operand_roles": [
+        "layer"
+      ],
+      "variadic_operand_role": "literal"
+    },
+    "NOT NET": {
+      "min_operands": 2,
       "operand_roles": [
         "layer"
       ],
@@ -56,10 +112,17 @@
     "NET AREA RATIO": {
       "min_operands": 1,
       "min_constraints": 1,
-      "operand_roles": [
-        "layer"
-      ],
-      "variadic_operand_role": "literal"
+      "variadic_operand_role": "layer"
+    },
+    "NET AREA RATIO ACCUMULATE": {
+      "min_operands": 2,
+      "min_constraints": 1,
+      "variadic_operand_role": "layer"
+    },
+    "NET AREA RATIO COUPLED": {
+      "min_operands": 2,
+      "min_constraints": 1,
+      "variadic_operand_role": "layer"
     },
     "NET INTERACT": {
       "min_operands": 2,
@@ -82,8 +145,7 @@
         "layer",
         "literal",
         "layer"
-      ],
-      "single_operand_role": "literal"
+      ]
     },
     "NOT OUT CELL": {
       "operand_roles": [
@@ -125,21 +187,61 @@
         "layer",
         "literal",
         "layer"
-      ],
-      "variadic_operand_role": "literal",
-      "single_operand_role": "literal"
+      ]
     },
     "WITH WIDTH": {
       "requires_content": true
     }
   },
   "entries": [
-    {"name": "DEANGLE", "head_prefix": ["DEANGLE"], "parse_strategy": "fixed_geometry"},
-    {"name": "MAGNIFY", "head_prefix": ["MAGNIFY"], "parse_strategy": "fixed_geometry"},
-    {"name": "ORNET", "head_prefix": ["ORNET"], "parse_strategy": "fixed_geometry"},
-    {"name": "SNAP", "head_prefix": ["SNAP"], "parse_strategy": "fixed_geometry"},
-    {"name": "GROW", "head_prefix": ["GROW"], "parse_strategy": "directional_geometry"},
-    {"name": "SHRINK", "head_prefix": ["SHRINK"], "parse_strategy": "directional_geometry"},
+    {"name": "DFM PROPERTY SELECT SECONDARY", "head_prefix": ["DFM", "PROPERTY", "SELECT", "SECONDARY"], "parse_strategy": "dfm_select"},
+    {"name": "DFM PROPERTY MERGE", "head_prefix": ["DFM", "PROPERTY", "MERGE"], "parse_strategy": "dfm_property_variant"},
+    {"name": "DFM PROPERTY SINGLETON", "head_prefix": ["DFM", "PROPERTY", "SINGLETON"], "parse_strategy": "dfm_property_variant"},
+    {"name": "DFM PROPERTY NET", "head_prefix": ["DFM", "PROPERTY", "NET"], "parse_strategy": "dfm_property_variant", "modifier_family": "dfm_property", "bracket_modifier_mode": "expression"},
+    {"name": "RECTANGLES", "head_prefix": ["RECTANGLES"], "parse_strategy": "rectangle_fill"},
+    {"name": "DFM ALIGN", "head_prefix": ["DFM", "ALIGN"], "parse_strategy": "dfm_align"},
+    {"name": "DFM ANALYZE", "head_prefix": ["DFM", "ANALYZE"], "parse_strategy": "dfm_analyze"},
+    {"name": "DFM PITCH", "head_prefix": ["DFM", "PITCH"], "parse_strategy": "dfm_pitch"},
+    {"name": "DFM SIZE", "head_prefix": ["DFM", "SIZE"], "parse_strategy": "dfm_size"},
+    {"name": "DFM SHIFT EDGE", "head_prefix": ["DFM", "SHIFT", "EDGE"], "parse_strategy": "dfm_edge_geometry"},
+    {"name": "DFM DIRECTION", "head_prefix": ["DFM", "DIRECTION"], "parse_strategy": "dfm_edge_geometry"},
+    {"name": "DFM EXPAND EDGE", "head_prefix": ["DFM", "EXPAND", "EDGE"], "parse_strategy": "dfm_edge_geometry"},
+    {"name": "DFM WRAP", "head_prefix": ["DFM", "WRAP"], "parse_strategy": "dfm_wrap"},
+    {"name": "DFM TRANSITION", "head_prefix": ["DFM", "TRANSITION"], "parse_strategy": "dfm_transition"},
+    {"name": "DFM READ", "head_prefix": ["DFM", "READ"], "parse_strategy": "dfm_read"},
+    {"name": "DFM TEXT", "head_prefix": ["DFM", "TEXT"], "parse_strategy": "dfm_text"},
+    {"name": "OFFGRID", "head_prefix": ["OFFGRID"], "parse_strategy": "offgrid"},
+    {"name": "DFM ARRAY REGION", "head_prefix": ["DFM", "ARRAY", "REGION"], "parse_strategy": "array_region"},
+    {"name": "DFM COPY", "head_prefix": ["DFM", "COPY"], "parse_strategy": "dfm_copy"},
+    {"name": "DFM REDUNDANT VIAS", "head_prefix": ["DFM", "REDUNDANT", "VIAS"], "parse_strategy": "via_redundancy"},
+    {"name": "DFM NON REDUNDANT VIAS", "head_prefix": ["DFM", "NON", "REDUNDANT", "VIAS"], "parse_strategy": "via_redundancy"},
+    {"name": "DFM COG", "head_prefix": ["DFM", "COG"], "parse_strategy": "cog"},
+    {"name": "DFM GROW", "head_prefix": ["DFM", "GROW"], "parse_strategy": "dfm_grow"},
+    {"name": "DFM HISTOGRAM", "head_prefix": ["DFM", "HISTOGRAM"], "parse_strategy": "dfm_histogram"},
+    {"name": "DFM CRITICAL AREA", "head_prefix": ["DFM", "CRITICAL", "AREA"], "parse_strategy": "critical_area"},
+    {"name": "DFM MEASURE", "head_prefix": ["DFM", "MEASURE"], "parse_strategy": "measurement_table"},
+    {"name": "TDDRC", "head_prefix": ["TDDRC"], "parse_strategy": "measurement_table"},
+    {"name": "SHIFT", "head_prefix": ["SHIFT"], "parse_strategy": "transform"},
+    {"name": "ROTATE", "head_prefix": ["ROTATE"], "parse_strategy": "transform"},
+    {"name": "SIZE", "head_prefix": ["SIZE"], "parse_strategy": "size"},
+    {"name": "RECTANGLE", "head_prefix": ["RECTANGLE"], "parse_strategy": "rectangle"},
+    {"name": "NOT ENCLOSE RECTANGLE", "head_prefix": ["NOT", "ENCLOSE", "RECTANGLE"], "parse_strategy": "rectangle"},
+    {"name": "DFM PATTERN IMPORT", "head_prefix": ["DFM", "PATTERN", "IMPORT"], "parse_strategy": "pattern_import"},
+    {"name": "DFM PATTERN MATCH", "head_prefix": ["DFM", "PATTERN", "MATCH"], "parse_strategy": "pattern_match"},
+    {"name": "DRC EXECUTE LUP_GROW", "head_prefix": ["DRC", "EXECUTE", "LUP_GROW"], "parse_strategy": "positive_scalar_clauses"},
+    {"name": "DEANGLE", "head_prefix": ["DEANGLE"], "parse_strategy": "transform"},
+    {"name": "MAGNIFY", "head_prefix": ["MAGNIFY"], "parse_strategy": "transform"},
+    {"name": "ORNET", "head_prefix": ["ORNET"], "parse_strategy": "ornet"},
+    {"name": "SNAP", "head_prefix": ["SNAP"], "parse_strategy": "transform"},
+    {"name": "EXTENTS", "head_prefix": ["EXTENTS"], "parse_strategy": "extents"},
+    {"name": "EXTENT CELL", "head_prefix": ["EXTENT", "CELL"], "parse_strategy": "layout_extent"},
+    {"name": "EXTENT DRAWN", "head_prefix": ["EXTENT", "DRAWN"], "parse_strategy": "layout_extent"},
+    {"name": "EXTENT", "head_prefix": ["EXTENT"], "parse_strategy": "layout_extent"},
+    {"name": "STAMP", "head_prefix": ["STAMP"], "parse_strategy": "stamp"},
+    {"name": "NOT WITH WIDTH", "head_prefix": ["NOT", "WITH", "WIDTH"], "parse_strategy": "width_selection"},
+    {"name": "NOT WITH NEIGHBOR", "head_prefix": ["NOT", "WITH", "NEIGHBOR"], "parse_strategy": "neighbor"},
+    {"name": "GROW", "head_prefix": ["GROW"], "parse_strategy": "directional_size"},
+    {"name": "SHRINK", "head_prefix": ["SHRINK"], "parse_strategy": "directional_size"},
     {
       "allow_nonstatement_expression_newline": false,
       "bracket_modifier_mode": "none",
@@ -230,7 +332,7 @@
       "modifier_family": "default",
       "name": "ENCLOSE RECTANGLE",
       "parenthesized_scalar_modifiers": false,
-      "parse_strategy": "default"
+      "parse_strategy": "rectangle"
     },
     {
       "allow_nonstatement_expression_newline": false,
@@ -262,7 +364,7 @@
       "name": "EXPAND TEXT",
       "head_prefix": ["EXPAND", "TEXT"],
       "family": "fixed",
-      "parse_strategy": "expand_text",
+      "parse_strategy": "transform",
       "modifier_family": "default",
       "bracket_modifier_mode": "none",
       "parenthesized_scalar_modifiers": false,
@@ -279,7 +381,7 @@
       "modifier_family": "default",
       "name": "CONVEX EDGE",
       "parenthesized_scalar_modifiers": false,
-      "parse_strategy": "default"
+      "parse_strategy": "convex_edge"
     },
     {
       "allow_nonstatement_expression_newline": false,
@@ -384,7 +486,7 @@
       "modifier_family": "default",
       "name": "WITH NEIGHBOR",
       "parenthesized_scalar_modifiers": false,
-      "parse_strategy": "default"
+      "parse_strategy": "neighbor"
     },
     {
       "allow_nonstatement_expression_newline": false,
@@ -410,7 +512,7 @@
       "modifier_family": "default",
       "name": "WITH WIDTH",
       "parenthesized_scalar_modifiers": false,
-      "parse_strategy": "default"
+      "parse_strategy": "width_selection"
     },
     {
       "allow_nonstatement_expression_newline": false,

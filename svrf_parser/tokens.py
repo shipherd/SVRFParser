@@ -1,6 +1,36 @@
 """Token model for the reconstructed regex-based SVRF lexer."""
 
 from enum import Enum, auto
+from math import isfinite
+
+
+class OutOfRangeReal(float):
+    """A source real whose nonzero finite magnitude cannot be stored in a float."""
+    __slots__ = ("spelling",)
+
+    def __new__(cls, spelling):
+        value = super().__new__(cls, spelling)
+        value.spelling = spelling
+        return value
+
+    def __str__(self):
+        return self.spelling
+
+    def __neg__(self):
+        raw = self.spelling
+        return type(self)(raw[1:] if raw.startswith("-") else "-"+raw.lstrip("+"))
+
+    def __reduce__(self):
+        return type(self), (self.spelling,)
+
+
+def number_value(raw):
+    if "." not in raw and "e" not in raw.lower():
+        return int(raw)
+    value = float(raw)
+    if not isfinite(value) or value == 0 and raw.lower().partition("e")[0].strip("0."):
+        return OutOfRangeReal(raw)
+    return value
 
 
 class TokenType(Enum):
@@ -11,6 +41,7 @@ class TokenType(Enum):
     PREPROCESSOR = auto()
     ENCRYPTED = auto()
     TVF_BODY = auto()
+    FORMAT_TEXT = auto()
     TVF_SCRIPT = auto()
     RULE_COMMENT = auto()
     INVALID = auto()
@@ -71,3 +102,36 @@ class Token:
             f"L{self.line}:{self.col}-L{self.end_line}:{self.end_col}, "
             f"raw={self.raw!r})"
         )
+
+
+class LiteralBreak(Token):
+    """Logical newline between braced TVF literals; the intervening Tcl is not SVRF."""
+
+    __slots__ = ("resume",)
+
+    def __init__(self, eof):
+        super().__init__(TokenType.NEWLINE, "\n", eof.line, eof.col, offset=eof.offset,
+                         end_offset=eof.offset, raw="")
+        self.resume = None
+
+
+def verbatim_tokens(tokens, start, end, source=""):
+    """Keep source spelling; without source, retain token adjacency but not discarded trivia."""
+    if source:
+        a, b = tokens[start].offset, tokens[end-1].end_offset
+        if source.startswith("#!"):
+            pieces = []
+            for i in range(start,end):
+                t = tokens[i]
+                if isinstance(t,LiteralBreak) and t.resume is not None and t.resume[0] <= b:
+                    pieces.append(source[a:t.offset])
+                    a = t.resume[0]
+            if pieces:
+                return "\n".join([*pieces, source[a:b]])
+        return source[a:b]
+    parts = []
+    for i in range(start, end):
+        if i > start and tokens[i-1].end_offset < tokens[i].offset:
+            parts.append(" ")
+        parts.append("\n" if isinstance(tokens[i], LiteralBreak) else str(tokens[i].raw))
+    return "".join(parts)

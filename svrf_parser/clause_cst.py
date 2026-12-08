@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .statement_cst import StatementCst
+
+if TYPE_CHECKING:
+    from .ast import Directive
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +34,7 @@ class ScalarClause(ClauseNode):
 @dataclass(frozen=True, slots=True)
 class OperandClause(ClauseNode):
     values: tuple[str, ...]
+    value_spans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +53,7 @@ class DelimitedGroupClause(ClauseNode):
     open_symbol: str
     close_symbol: str | None
     clauses: tuple[ClauseNode, ...]
+    source_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,3 +104,9 @@ class StatementClauseCst:
             if clause.end > end:
                 end = clause.end
         return end
+
+
+@dataclass(frozen=True, slots=True)
+class TypedDirectiveCst(StatementClauseCst):
+    """Keep the located fields when the compatibility clauses lose case or ownership."""
+    directive: Directive = field(compare=False, repr=False)

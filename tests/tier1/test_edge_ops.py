@@ -30,18 +30,18 @@ class TestMeasurementPrefix(unittest.TestCase):
 
     def test_length_prefix(self):
         node = parse_expr("LENGTH M1 >= 0.1")
-        assert_node_type(node, ConstrainedExpr)
-        assert isinstance(node.expr, UnaryOp)
-        assert node.expr.op == "LENGTH"
+        assert_node_type(node, DRCOp, op="LENGTH")
+        assert node.operands[0].name == "M1"
+        assert [(c.op, c.value.value) for c in node.constraints] == [(">=", 0.1)]
 
     def test_area_prefix(self):
         node = parse_expr("AREA M1 >= 0.01")
-        assert_node_type(node, ConstrainedExpr)
-        assert isinstance(node.expr, UnaryOp)
-        assert node.expr.op == "AREA"
+        assert_node_type(node, DRCOp, op="AREA")
+        assert node.operands[0].name == "M1"
+        assert [(c.op, c.value.value) for c in node.constraints] == [(">=", 0.01)]
 
     def test_vertex(self):
         node = parse_expr("VERTEX M1 >= 8")
-        assert_node_type(node, ConstrainedExpr)
-        assert isinstance(node.expr, UnaryOp)
-        assert node.expr.op == "VERTEX"
+        assert_node_type(node, DRCOp, op="VERTEX")
+        assert node.operands[0].name == "M1"
+        assert [(c.op,c.value.value) for c in node.constraints] == [(">=",8)]

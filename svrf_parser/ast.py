@@ -21,14 +21,37 @@ _POSITION_FIELDS = (
 )
 
 
+class _SourceFragment:
+    """Keep long nested spans from retaining a separate copy of every prefix."""
+    __slots__ = ("source", "begin", "end")
+
+    def __init__(self, source, begin, end):
+        self.source, self.begin, self.end = source, begin, end
+
+    def text(self):
+        return self.source[self.begin:self.end]
+
+    def __reduce__(self):
+        # A detached node must not serialize unrelated text from the same file.
+        return str, (self.text(),)
+
+
+def _span_text(source, begin, end):
+    if not source:
+        return None
+    if end - begin < 256:
+        return source[begin:end]
+    return _SourceFragment(source, begin, end)
+
+
 @lru_cache(maxsize=None)
 def _slot_names_for(cls):
     names = []
     for base in reversed(cls.__mro__):
         if base is object:
             continue
-        for slot in getattr(base, "__slots__", ()):
-            if isinstance(slot, str):
+        for slot in (_POSITION_FIELDS if base is AstNode else getattr(base, "__slots__", ())):
+            if isinstance(slot, str) and not slot.startswith("_"):
                 names.append(slot)
     return tuple(names)
 
@@ -50,22 +73,22 @@ def _iter_direct_child_nodes(value):
             yield from _iter_direct_child_nodes(item)
 
 
-def _value_to_dict(value, include_position, redact_source=False):
-    if isinstance(value, AstNode):
-        return value.to_dict(include_position=include_position, redact_source=redact_source)
-    if isinstance(value, list):
-        return [_value_to_dict(item, include_position, redact_source) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_value_to_dict(item, include_position, redact_source) for item in value)
-    if redact_source:
+def _field_pairs(left, right, include_position):
+    fields = left.iter_fields(include_position=include_position)
+    if type(left).iter_fields is AstNode.iter_fields:
+        return ((value, getattr(right, name, None)) for name, value in fields)
+    # An extension node can expose computed fields in an instance-specific order.
+    a = dict(fields)
+    b = dict(right.iter_fields(include_position=include_position))
+    if a.keys() != b.keys():
         return None
-    return value
+    return ((value, b[name]) for name, value in a.items())
 
 
 class AstNode:
     """Base class for all AST nodes."""
 
-    __slots__ = _POSITION_FIELDS
+    __slots__ = tuple("_text" if s == "source_text" else s for s in _POSITION_FIELDS)
 
     def __init__(
         self,
@@ -93,6 +116,15 @@ class AstNode:
         method_name = "visit_" + type(self).__name__
         method = getattr(visitor, method_name, visitor.generic_visit)
         return method(self)
+
+    @property
+    def source_text(self):
+        text = self._text
+        return text.text() if isinstance(text, _SourceFragment) else text
+
+    @source_text.setter
+    def source_text(self, text):
+        self._text = text
 
     @property
     def span(self):
@@ -132,17 +164,56 @@ class AstNode:
     def to_dict(self, include_position=True, *, redact_source=False):
         """Serialize the AST, optionally retaining only node types and shape."""
         include_position = include_position and not redact_source
-        data = {"type": type(self).__name__}
-        for name, value in self.iter_fields(include_position=include_position):
-            data[name] = _value_to_dict(value, include_position, redact_source)
-        return data
+        result = {"type": type(self).__name__}
+        frames = [(self.iter_fields(include_position=include_position), result, None)]
+        while frames:
+            items, out, freeze = frames[-1]
+            for key, value in items:
+                if isinstance(value, AstNode):
+                    out[key] = child = {"type": type(value).__name__}
+                    frames.append((value.iter_fields(include_position=include_position), child, None))
+                elif isinstance(value, (list, tuple)):
+                    if not value:
+                        out[key] = () if isinstance(value, tuple) else []
+                        continue
+                    out[key] = child = [None] * len(value)
+                    frames.append((enumerate(value), child, (out, key) if isinstance(value, tuple) else None))
+                else:
+                    out[key] = None if redact_source else value
+                    continue
+                break
+            else:
+                frames.pop()
+                if freeze is not None:
+                    parent, key = freeze
+                    parent[key] = tuple(out)
+        return result
 
     def structurally_equal(self, other, include_position=False):
-        if type(self) is not type(other):
-            return False
-        return self.to_dict(include_position=include_position) == other.to_dict(
-            include_position=include_position
-        )
+        frames = [iter(((self, other),))]
+        while frames:
+            for left, right in frames[-1]:
+                if left is right:
+                    continue
+                if isinstance(left, AstNode) or isinstance(right, AstNode):
+                    if type(left) is not type(right):
+                        return False
+                    fields = _field_pairs(left, right, include_position)
+                    if fields is None:
+                        return False
+                    frames.append(fields)
+                elif isinstance(left, (list, tuple)):
+                    if not isinstance(right, list if isinstance(left, list) else tuple) or len(left) != len(right):
+                        return False
+                    frames.append(zip(left, right))
+                elif left != right:
+                    return False
+                else:
+                    continue
+                break
+            else:
+                frames.pop()
+        return True
 
     def walk(self):
         stack = [self]
@@ -201,6 +272,33 @@ class IfDefExp(IfDef):
     directive = "#IFDEF_EXP"
 
 
+class DfmFormulaChoice(IfDef):
+    """A preprocessor choice between two complete property expression values."""
+    __slots__ = ("expression_test",)
+
+    def __init__(self, expression_test=False, **kw):
+        super().__init__(**kw)
+        self.expression_test = expression_test
+
+    @property
+    def directive(self):
+        return "#IFDEF_EXP" if self.expression_test else super().directive
+
+
+class GridDirectionChoice(IfDef):
+    """Alternative operation headers followed by a single physical list of grid fields."""
+    __slots__ = ("rows", "expression_test")
+
+    def __init__(self, rows=None, expression_test=False, **kw):
+        super().__init__(**kw)
+        self.rows = rows or []
+        self.expression_test = expression_test
+
+    @property
+    def directive(self):
+        return "#IFDEF_EXP" if self.expression_test else super().directive
+
+
 class Include(AstNode):
     __slots__ = ("path", "embedded", "preprocessor")
 
@@ -233,12 +331,16 @@ class EncryptedBlock(AstNode):
 
 
 class LayerDef(AstNode):
-    __slots__ = ("name", "numbers")
+    __slots__ = ("name", "numbers", "_member_sites")
 
     def __init__(self, name="", numbers=None, **kw):
         super().__init__(**kw)
         self.name = name
         self.numbers = numbers or []
+        self._member_sites = None
+
+    def member_site(self, index):
+        return self._member_sites.get(index, self) if self._member_sites else self
 
     @property
     def originals(self):
@@ -246,7 +348,7 @@ class LayerDef(AstNode):
 
 
 class LayerMap(AstNode):
-    __slots__ = ("gds_num", "map_type", "type_num", "internal_num", "target_texttype")
+    __slots__ = ("gds_num", "map_type", "type_num", "internal_num", "target_texttype", "_invalid_targets")
 
     def __init__(self, gds_num=0, map_type="DATATYPE",
                  type_num=0, internal_num=0, target_texttype=None, **kw):
@@ -256,6 +358,15 @@ class LayerMap(AstNode):
         self.type_num = type_num
         self.internal_num = internal_num
         self.target_texttype = target_texttype
+        self._invalid_targets = None
+
+
+class ReportWarningLimit(AstNode):
+    __slots__ = ("warning_type", "maximum", "max_labels")
+
+    def __init__(self, warning_type=None, maximum=None, max_labels=None, **kw):
+        super().__init__(**kw)
+        self.warning_type, self.maximum, self.max_labels = warning_type, maximum, max_labels
 
 
 class VariableDef(AstNode):
@@ -280,7 +391,7 @@ class VariableDef(AstNode):
 
 
 class Directive(AstNode):
-    __slots__ = ("keywords", "arguments", "property_block")
+    __slots__ = ("keywords", "arguments", "property_block", "_argument_sites")
 
     def __init__(self, keywords=None, arguments=None,
                  property_block=None, **kw):
@@ -288,6 +399,82 @@ class Directive(AstNode):
         self.keywords = keywords or []
         self.arguments = arguments or []
         self.property_block = property_block
+        self._argument_sites = ()
+
+    def argument_site(self, index):
+        """Located layer-order or pathname argument; otherwise the containing directive."""
+        value = self.arguments[index]
+        if index < 0:
+            index += len(self.arguments)
+        site = self._argument_sites[index] if index < len(self._argument_sites) else None
+        return site if site is not None and site.name == value else self
+
+
+class DatabaseSelection(AstNode):
+    __slots__ = ("options",)
+
+    def __init__(self, options, **kw):
+        super().__init__(**kw)
+        self.options = options
+
+
+class DatabaseAnnotation(AstNode):
+    __slots__ = ("name", "value")
+
+    def __init__(self, name, value, **kw):
+        super().__init__(**kw)
+        self.name, self.value = name, value
+
+
+class PexThickness(AstNode):
+    __slots__ = ("layer", "kind", "ronly", "value", "body")
+
+    def __init__(self, layer, kind, ronly=None, value=None, body=None, **kw):
+        super().__init__(**kw)
+        self.layer, self.kind, self.ronly = layer, kind, ronly
+        self.value, self.body = value, body or []
+
+
+class EquationName(AstNode):
+    __slots__ = ("name",)
+
+    def __init__(self, name, **kw):
+        super().__init__(**kw)
+        self.name = name
+
+
+class DfmSizeName(AstNode):
+    """A per-polygon property or numeric variable, not a layer reference."""
+    __slots__ = ("name",)
+
+    def __init__(self, name, **kw):
+        super().__init__(**kw)
+        self.name = name
+
+
+class DfmPropertyLabel(AstNode):
+    """An explicitly quoted property attached to a geometry, never a variable."""
+    __slots__ = ("name",)
+
+    def __init__(self, name, **kw):
+        super().__init__(**kw)
+        self.name = name
+
+
+class EquationAssignment(AstNode):
+    __slots__ = ("target", "value")
+
+    def __init__(self, target, value, **kw):
+        super().__init__(**kw)
+        self.target, self.value = target, value
+
+
+class EquationProperty(AstNode):
+    __slots__ = ("names",)
+
+    def __init__(self, names, **kw):
+        super().__init__(**kw)
+        self.names = names
 
 
 class LayerAssignment(AstNode):
@@ -335,6 +522,244 @@ class DfmClause(AstNode):
         self.arguments = arguments or []
 
 
+class PatternMapEntry(AstNode):
+    """A library layer and its optional explicit layout-layer binding."""
+
+    __slots__ = ("pattern", "layout")
+
+    def __init__(self, pattern, layout=None, **kw):
+        super().__init__(**kw)
+        self.pattern = pattern
+        self.layout = layout
+
+
+class CellFilter(AstNode):
+    """One occurrence of a name- or value-bearing cell selection clause."""
+
+    __slots__ = ("kind", "arguments")
+
+    def __init__(self, kind, arguments, **kw):
+        super().__init__(**kw)
+        self.kind, self.arguments = kind, arguments
+
+
+class DensityDimensions(AstNode):
+    """One shared dimension or two independently supplied axes."""
+
+    __slots__ = ("kind", "values")
+
+    def __init__(self, kind, values, **kw):
+        super().__init__(**kw)
+        self.kind, self.values = kind, values
+
+
+class DfmPropertyDefinition(AstNode):
+    __slots__ = ("name", "expression", "negated", "constraints", "absolute", "tolerance")
+
+    def __init__(self, name, expression, negated, constraints, absolute, tolerance, **kw):
+        super().__init__(**kw)
+        self.name, self.expression, self.negated = name, expression, negated
+        self.constraints, self.absolute, self.tolerance = constraints, absolute, tolerance
+
+
+class AnalyzeFormula(AstNode):
+    """The statistic in brackets and the optional comparison on its result."""
+    __slots__ = ("expression", "constraints")
+
+    def __init__(self, expression, constraints, **kw):
+        super().__init__(**kw)
+        self.expression, self.constraints = expression, constraints
+
+
+class DfmSelectClause(AstNode):
+    __slots__ = ("target", "nomulti", "properties")
+
+    def __init__(self, target, nomulti, properties, **kw):
+        super().__init__(**kw)
+        self.target, self.nomulti, self.properties = target, nomulti, properties
+
+
+class TransitionClause(AstNode):
+    """A named transition field or an unnamed row of its numeric table."""
+    __slots__ = ("kind", "arguments")
+
+    def __init__(self, kind, arguments, **kw):
+        super().__init__(**kw)
+        self.kind, self.arguments = kind, arguments
+
+
+class GeometryOption(AstNode):
+    """One source-located measurement option, with its arguments in source order."""
+    __slots__ = ("kind", "arguments")
+
+    def __init__(self, kind, arguments, **kw):
+        super().__init__(**kw)
+        self.kind, self.arguments = kind, arguments
+
+
+class LayoutInputFile(AstNode):
+    """A layout pathname and only the options applying to that input."""
+    __slots__ = ("path", "options")
+
+    def __init__(self, path, options, **kw):
+        super().__init__(**kw)
+        self.path, self.options = path, options
+
+
+class PathBreakCell(AstNode):
+    """A cell and the break nets scoped to that cell in PATHCHK."""
+    __slots__ = ("cell", "nets")
+
+    def __init__(self, cell, nets, **kw):
+        super().__init__(**kw)
+        self.cell, self.nets = cell, nets
+
+
+class DefectRadius(AstNode):
+    """One S radius and its optional, source-located OUTPUT selection."""
+    __slots__ = ("value", "output")
+
+    def __init__(self, value, output=None, **kw):
+        super().__init__(**kw)
+        self.value, self.output = value, output
+
+
+class SizeRestriction(AstNode):
+    """The region limiting a SIZE expansion and its optional scalar increment."""
+    __slots__ = ("kind", "layer", "step")
+
+    def __init__(self, kind, layer, step=None, **kw):
+        super().__init__(**kw)
+        self.kind, self.layer, self.step = kind, layer, step
+
+
+class RatioReport(AstNode):
+    __slots__ = ("destination", "only", "fields")
+
+    def __init__(self, destination, only, fields, **kw):
+        super().__init__(**kw)
+        self.destination, self.only, self.fields = destination, only, fields
+
+
+class RatioInput(AstNode):
+    __slots__ = ("layer", "over", "scale", "mode")
+
+    def __init__(self, layer, over, scale, mode, **kw):
+        super().__init__(**kw)
+        self.layer, self.over, self.scale, self.mode = layer, over, scale, mode
+
+
+class RatioReportLayer(AstNode):
+    __slots__ = ("layer", "maximum")
+
+    def __init__(self, layer, maximum=None, **kw):
+        super().__init__(**kw)
+        self.layer, self.maximum = layer, maximum
+
+
+class DensityReport(AstNode):
+    __slots__ = ("kind", "only", "destination")
+
+    def __init__(self, kind, only, destination, **kw):
+        super().__init__(**kw)
+        self.kind, self.only, self.destination = kind, only, destination
+
+
+class VoltageLayer(AstNode):
+    """A layer with its own voltage source or a lower override priority."""
+    __slots__ = ("layer", "mode", "properties", "lower_priority")
+
+    def __init__(self, layer, mode, properties, lower_priority=False, **kw):
+        super().__init__(**kw)
+        self.layer, self.mode, self.properties, self.lower_priority = layer, mode, properties, lower_priority
+
+
+class VoltageParameters(AstNode):
+    __slots__ = ("net_layer", "min_property", "min_default", "max_property", "max_default", "sync_property", "constraints")
+
+    def __init__(self, net_layer, min_property, min_default, max_property, max_default, sync_property, constraints, **kw):
+        super().__init__(**kw)
+        self.net_layer, self.min_property, self.min_default = net_layer, min_property, min_default
+        self.max_property, self.max_default, self.sync_property = max_property, max_default, sync_property
+        self.constraints = constraints
+
+
+class VoltageOption(AstNode):
+    __slots__ = ("kind", "arguments")
+
+    def __init__(self, kind, arguments, **kw):
+        super().__init__(**kw)
+        self.kind, self.arguments = kind, arguments
+
+
+class RdbDestination(AstNode):
+    __slots__ = ("kind", "value")
+
+    def __init__(self, kind, value=None, **kw):
+        super().__init__(**kw)
+        self.kind = kind
+        self.value = value
+
+
+class RdbDefLayerMap(AstNode):
+    __slots__ = ("output", "object_type", "mask", "layer")
+
+    def __init__(self, output, object_type, mask, layer, **kw):
+        super().__init__(**kw)
+        self.output, self.object_type, self.mask, self.layer = output, object_type, mask, layer
+
+
+class RdbDefPoint(AstNode):
+    __slots__ = ("x", "y")
+
+    def __init__(self, x, y, **kw):
+        super().__init__(**kw)
+        self.x, self.y = x, y
+
+
+class RdbAsciiTemplate(AstNode):
+    __slots__ = ("kind", "value")
+
+    def __init__(self, kind, value, **kw):
+        super().__init__(**kw)
+        self.kind, self.value = kind, value
+
+
+class RdbAsciiSpec(AstNode):
+    __slots__ = ("priority", "dbu", "template", "layers")
+
+    def __init__(self, priority, dbu, template, layers, **kw):
+        super().__init__(**kw)
+        self.priority, self.dbu, self.template, self.layers = priority, dbu, template, layers
+
+
+class RdbLayerMapping(AstNode):
+    __slots__ = ("layer", "number", "datatype")
+
+    def __init__(self, layer, number=None, datatype=None, **kw):
+        super().__init__(**kw)
+        self.layer = layer
+        self.number = number
+        self.datatype = datatype
+
+
+class RdbLayoutHeader(AstNode):
+    __slots__ = ("format", "destination")
+
+    def __init__(self, format, destination, **kw):
+        super().__init__(**kw)
+        self.format = format
+        self.destination = destination
+
+
+class RdbLayoutChoice(AstNode):
+    __slots__ = ("selector",)
+
+    def __init__(self, selector, **kw):
+        super().__init__(**kw)
+        self.selector = selector
+
+
 class RuleCheckBlock(AstNode):
     __slots__ = ("name", "comments", "body")
 
@@ -367,7 +792,7 @@ class PercGroup(AstNode):
 
 
 class Connect(AstNode):
-    __slots__ = ("soft", "layers", "via_layer", "link_name", "abut_also")
+    __slots__ = ("soft", "layers", "via_layer", "link_name", "abut_also", "_layer_sites", "_via_site", "_via_index")
 
     def __init__(self, soft=False, layers=None, via_layer=None,
                  link_name=None, abut_also=False, **kw):
@@ -377,6 +802,20 @@ class Connect(AstNode):
         self.via_layer = via_layer
         self.link_name = link_name
         self.abut_also = abut_also
+        self._layer_sites = ()
+        self._via_site = None
+        self._via_index = None
+
+    def layer_site(self, index):
+        """Origin of this input name, or the statement for a hand-built/edited tree."""
+        name = self.layers[index]
+        if index < 0:
+            index += len(self.layers)
+        site = self._layer_sites[index] if index < len(self._layer_sites) else None
+        return site if site is not None and site.name == name else self
+
+    def via_site(self):
+        return self._via_site if self._via_site is not None and self._via_site.name == self.via_layer else self
 
     @property
     def by_layer(self):
@@ -470,12 +909,27 @@ class PropertyBlock(AstNode):
 
 
 class Group(AstNode):
-    __slots__ = ("name", "members")
+    __slots__ = ("name", "members", "_field_sites")
 
     def __init__(self, name="", members=None, **kw):
         super().__init__(**kw)
         self.name = name
         self.members = members or []
+        self._field_sites = ()
+
+    def _site(self, index, value):
+        if index < len(self._field_sites):
+            site = self._field_sites[index]
+            if type(site.value) is type(value) and site.value == value:
+                return site
+        return self
+
+    def name_site(self):
+        return self._site(0, self.name)
+
+    def member_site(self, index):
+        value = self.members[index]
+        return self._site(1 + index % len(self.members), value)
 
     @property
     def pattern(self):
@@ -483,12 +937,19 @@ class Group(AstNode):
 
 
 class Attach(AstNode):
-    __slots__ = ("layer", "net")
+    __slots__ = ("layer", "net", "_layer_sites")
 
     def __init__(self, layer="", net="", **kw):
         super().__init__(**kw)
         self.layer = layer
         self.net = net
+        self._layer_sites = ()
+
+    def layer_site(self, index):
+        """Located text layer (0) or target layer (1); net is the legacy target field."""
+        value = (self.layer, self.net)[index]
+        site = self._layer_sites[index % 2] if index % 2 < len(self._layer_sites) else None
+        return site if site is not None and site.name == value else self
 
 
 class TraceProperty(AstNode):
@@ -500,8 +961,43 @@ class TraceProperty(AstNode):
         self.args = args or []
 
 
+class DeviceSelector(AstNode):
+    __slots__ = ("component_type", "component_subtype")
+
+    def __init__(self, component_type, component_subtype=None, **kw):
+        super().__init__(**kw)
+        self.component_type = component_type
+        self.component_subtype = component_subtype
+
+
+class TraceName(AstNode):
+    """A literal device property or SPICE name, not a layer reference."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name, **kw):
+        super().__init__(**kw)
+        self.name = name
+
+
+class TraceField(AstNode):
+    __slots__ = ("kind", "value", "parameter")
+
+    def __init__(self, kind, value=None, parameter=None, **kw):
+        super().__init__(**kw)
+        self.kind, self.value, self.parameter = kind, value, parameter
+
+
 class Expression(AstNode):
     """Base class for expression nodes."""
+
+
+class DfmLayerDerivation(Expression):
+    __slots__ = ("layer", "kind")
+
+    def __init__(self, layer, kind, **kw):
+        super().__init__(**kw)
+        self.layer, self.kind = layer, kind
 
 
 class BinaryOp(Expression):
@@ -556,6 +1052,17 @@ class FuncCall(Expression):
         self.args = args or []
 
 
+class EdgeDirectedLayer(Expression):
+    """One explicitly selected input of an INTERNAL, EXTERNAL or ENCLOSURE check."""
+
+    __slots__ = ("mode", "layer")
+
+    def __init__(self, mode, layer, **kw):
+        super().__init__(**kw)
+        self.mode = mode
+        self.layer = layer
+
+
 class BracketExpr(Expression):
     __slots__ = ("items",)
 
@@ -590,7 +1097,7 @@ class ConstrainedExpr(Expression):
 
 
 class DRCOp(Expression):
-    __slots__ = ("op", "operands", "constraints", "modifiers")
+    __slots__ = ("op", "operands", "constraints", "modifiers", "_modifier_sites")
 
     def __init__(self, op="", operands=None,
                  constraints=None, modifiers=None, **kw):
@@ -600,6 +1107,10 @@ class DRCOp(Expression):
         self.operands = operands or []
         self.constraints = constraints or []
         self.modifiers = legacy_modifiers(modifiers or ())
+        self._modifier_sites = ()
+
+    def modifier_site(self, index):
+        return self._modifier_sites[index] if 0 <= index < len(self._modifier_sites) else self
 
     @property
     def modifier_nodes(self):

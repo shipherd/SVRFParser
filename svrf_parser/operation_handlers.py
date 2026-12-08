@@ -5,13 +5,30 @@ from __future__ import annotations
 from dataclasses import replace
 
 from . import ast
-from .command_dictionary import OP_STARTS, match_tokens
+from .command_dictionary import DRAWN_CHECKS, OP_STARTS, match_tokens
+from .density import FIELDS as DENSITY_FIELDS
+from .geometry_measure import align, angle, cog, convex_edge
+from . import layout_extents, transforms
+from . import dfm_edge_geometry
+from . import dimensional_operands
+from . import net_ratio
+from .dfm_select import select_secondary
+from .dfm_histogram import parse_histogram
+from . import array_region, critical_area, dfm_analyze, dfm_copy, dfm_pitch, directional_grid, directional_sizing, extents, offgrid, path_check, via_redundancy, width_selection
+from . import dfm_property, dfm_read, dfm_size, dfm_transition, dfm_wrap
+from .measurement_table import grow, measurement_table
+from .measurement_fields import argument, head, resume_before_field
+from .dfm_voltage import OPS as VOLTAGE_OPS, parse_voltage
 from .modifiers import QuotedScalar
+from .numeric_expression import FUNCTIONS as NUMERIC_FUNCTIONS
 from .exceptions import ParseError
 from .operation_expression_handlers import OperationExpressionParserMixin
 from .operation_modifier_handlers import OperationModifierParserMixin
 from .operation_normalizer import normalize_operation_parts
-from .operation_schema import OPERATION_SCHEMA_REGISTRY
+from .operation_schema import CONNECTIVITY_DEPENDENCY, OPERATION_SCHEMA_REGISTRY
+from .rdb import RdbParserMixin
+from .sizing import parse_size
+from .rectangles import fill as rectangle_fill, rectangle
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType
 
@@ -20,7 +37,7 @@ TT = TokenType
 _COMPARISON_SYMBOLS = PARSER_SPEC.table("comparison_symbols")
 
 
-class OperationParserMixin(OperationExpressionParserMixin, OperationModifierParserMixin):
+class OperationParserMixin(OperationExpressionParserMixin, OperationModifierParserMixin, RdbParserMixin):
     """SVRF-specific operation handlers used by expression dispatch."""
 
     def _parse_function_call(self):
@@ -28,11 +45,20 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
         name = self._parse_name()
         self._expect(TT.SYMBOL, "(")
         args = []
+        numeric = self._expression_context == "scalar" and name in NUMERIC_FUNCTIONS
+        self._skip_newlines()
         while not self._at(TT.EOF) and not self._at_symbol(")"):
-            if self._match(TT.SYMBOL, ","):
+            if numeric:
+                if args:
+                    self._expect(TT.SYMBOL, ",")
+                    self._skip_newlines()
+                if self._at_symbol(",") or self._at_symbol(")"):
+                    token = self._cur()
+                    raise ParseError("Expected a numeric function argument", token.line, token.col, token)
+            elif self._match(TT.SYMBOL, ","):
                 continue
             args.append(self._parse_expression(stop_tokens={",", ")"}, stop_on_newline=False))
-            self._match(TT.SYMBOL, ",")
+            self._skip_newlines()
         self._expect(TT.SYMBOL, ")")
         return ast.FuncCall(name=name, args=args, **self._loc(start))
 
@@ -51,6 +77,8 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
             if self._at_statement_boundary("rule", allow_same_line_statement=False):
                 break
             if not self._can_start_expression_token():
+                break
+            if operands and self._cur().type == TT.IDENT and self._cur().value in self._segmenter.config.infix_words:
                 break
             operands.append(self._parse_prefix_operand())
         return self._build_prefix_boolean_result(start, operands)
@@ -92,16 +120,21 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
             result = ast.BinaryOp(op=start.value, left=result, right=operand, **self._loc(start))
         return result
 
-    def _parse_prefix_edge_binary(self):
-        start = self._expect(TT.IDENT)
-        op_parts = [start.value]
-        if self._cur().type == TT.IDENT and self._cur().value in {"INSIDE", "OUTSIDE"}:
-            op_parts.append(self._advance().value)
-        self._expect(TT.IDENT, "EDGE")
-        op_parts.append("EDGE")
+    def _expect_compound_layer(self, words):
         self._consume_rhs_newlines()
+        if (not self._can_start_expression_token() or self._segmenter.starts_assignment_at(self.pos)
+                or self._segmenter.starts_rule_check_at(self.pos, "top")):
+            t = self._cur()
+            raise ParseError(f"Expected a layer operand in {' '.join(words)}", t.line, t.col, t, recovery_end=self.pos)
+
+    def _parse_compound_binary_prefix(self):
+        start = self._cur()
+        op_parts = self._consume_expression_head()
+        if tuple(op_parts) == ("NOT", "ANGLE"):
+            return ast.UnaryOp("NOT", angle(self), **self._loc(start))
+        self._expect_compound_layer(op_parts)
         left = self._parse_prefix_operand()
-        self._consume_rhs_newlines()
+        self._expect_compound_layer(op_parts)
         right = self._parse_prefix_operand()
         return self._finish_edge_binary(op_parts, left, right, self._loc(start))
 
@@ -116,85 +149,186 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
         return ast.BinaryOp(op=" ".join(words), left=left, right=right, **loc)
 
     def _parse_measurement_operation(self):
+        head = self.pos
         start = self._expect(TT.IDENT)
         if self._at(TT.SYMBOL, "(") and self._peek().type == TT.SYMBOL and self._peek().value == ")":
             self._advance()
             self._advance()
             expr = ast.FuncCall(name=start.value, args=[], **self._loc(start))
             if self._cur().type == TT.SYMBOL and self._cur().value in _COMPARISON_SYMBOLS:
+                self._finish_node(expr, head)
                 constraints = self._parse_constraints()
                 return ast.ConstrainedExpr(expr=expr, constraints=constraints, modifiers=[], **self._loc(start))
             return expr
+        if start.value == "ANGLE":
+            return angle(self)
         if self._cur().type == TT.SYMBOL and self._cur().value in _COMPARISON_SYMBOLS:
             constraints = self._parse_constraints()
             operand = self._parse_expression(50)
             expr = ast.UnaryOp(op=start.value, operand=operand, **self._loc(start))
+            self._finish_node(expr, head)
             return ast.ConstrainedExpr(expr=expr, constraints=constraints, modifiers=[], **self._loc(start))
         operand = self._parse_expression(50)
         expr = ast.UnaryOp(op=start.value, operand=operand, **self._loc(start))
         if self._cur().type == TT.SYMBOL and self._cur().value in _COMPARISON_SYMBOLS:
+            self._finish_node(expr, head)
             constraints = self._parse_constraints()
             return ast.ConstrainedExpr(expr=expr, constraints=constraints, modifiers=[], **self._loc(start))
         return expr
 
     def _parse_stamp_operation(self):
+        begin = self.pos
         start = self._expect(TT.IDENT, "STAMP")
-        left = self._parse_expression(40)
-        right = None
-        if self._match(TT.IDENT, "BY"):
-            right = self._parse_expression(40)
-        return ast.BinaryOp(op="STAMP", left=left, right=right, **self._loc(start))
+        reserved = {"BY","ABUT","ALSO"}
+        resume_before_field(self,1,{"BY"})
+        left = argument(self,reserved,"STAMP","a first layer",layer=True,bp=40,keep_next=True)
+        i = self._next_non_newline_index()
+        if not head(self,i,{"BY"}):
+            self._field_error("STAMP requires BY and a second layer",i)
+        self.pos = i+1
+        right = argument(self,reserved,"STAMP BY","a second layer",layer=True,bp=40,keep_next=True)
+        op = self._finish_node(ast.BinaryOp("STAMP",left,right),begin)
+        i = self._next_non_newline_index()
+        if not head(self,i,{"ABUT"}):
+            if head(self,i,{"ALSO","BY"}):
+                self._field_error("Expected ABUT ALSO after STAMP",i)
+            return op
+        j = self._next_non_newline_index(i+1)
+        if not head(self,j,{"ALSO"}):
+            self._field_error("STAMP ABUT requires ALSO",j)
+        self.pos = j+1
+        flag = self._finish_node(ast.GeometryOption("ABUT ALSO",[]),i)
+        j = self._next_non_newline_index()
+        if head(self,j,reserved):
+            self._field_error("Unexpected option after STAMP ABUT ALSO",j)
+        return ast.ConstrainedExpr(op,[],[flag],**self._loc(start))
 
     def _parse_generic_operation(self):
         start_idx = self.pos
         schema = self._resolve_operation_schema(start_idx)
+        if schema.parse_strategy == "stamp":
+            return self._parse_stamp_operation()
+        if schema.parse_strategy == "neighbor":
+            from . import neighbor
+            if neighbor.primary_at(self, start_idx) == start_idx:
+                return neighbor.parse(self, start_idx)
+        if schema.parse_strategy == "width_selection" and width_selection.primary_at(self, start_idx) is not None:
+            return width_selection.parse(self, start_idx)
         start = self._expect(TT.IDENT)
         self.pos = max(self.pos, schema.end_idx)
         op_name = {"INTERNAL": "INT", "EXTERNAL": "EXT", "ENCLOSURE": "ENC"}.get(schema.name, schema.name)
         return self._parse_operation_from_schema(start, op_name, schema)
 
     def _parse_operation_from_schema(self, start, op_name, schema):
+        if op_name in DRAWN_CHECKS:
+            return ast.DRCOp(op_name, **self._loc(start))
+        if op_name in dfm_property.OPS:
+            return dfm_property.parse(self, self._loc(start), op_name)
+        if schema.parse_strategy == "rectangle_fill":
+            return rectangle_fill(self, self._loc(start))
+        if schema.parse_strategy == "directional_grid":
+            return directional_grid.parse(self, self._loc(start))
+        if schema.parse_strategy == "offgrid":
+            return offgrid.parse(self, self._loc(start))
+        if schema.parse_strategy == "rectangle":
+            return rectangle(self, op_name, self._loc(start))
+        if schema.parse_strategy == "size":
+            return parse_size(self, self._loc(start))
+        if schema.parse_strategy == "directional_size":
+            return directional_sizing.parse(self, self.pos-1)
+        if schema.parse_strategy == "extents":
+            return extents.parse(self, self.pos-1)
+        if schema.parse_strategy == "layout_extent":
+            return layout_extents.parse(self, op_name, self._loc(start))
+        if schema.parse_strategy == "transform":
+            return transforms.parse(self, op_name, self._loc(start))
+        if schema.parse_strategy == "dfm_select":
+            return select_secondary(self, self._loc(start))
+        if schema.parse_strategy == "dfm_histogram":
+            return parse_histogram(self, self._loc(start))
+        if schema.parse_strategy == "dfm_copy":
+            return dfm_copy.parse(self, self._loc(start))
+        if schema.parse_strategy == "dfm_size":
+            return dfm_size.parse(self, self._loc(start))
+        if schema.parse_strategy == "dfm_edge_geometry":
+            return dfm_edge_geometry.parse(self, op_name, self._loc(start))
+        if schema.parse_strategy == "dfm_pitch":
+            return dfm_pitch.parse(self, self._loc(start))
+        if schema.parse_strategy == "dfm_wrap":
+            return dfm_wrap.parse(self, self._loc(start))
+        if schema.parse_strategy == "dfm_transition":
+            return dfm_transition.parse(self,self._loc(start))
+        if schema.parse_strategy == "dfm_read":
+            return dfm_read.parse(self, self._loc(start))
+        if schema.parse_strategy == "dfm_text":
+            return dfm_read.parse_text(self, self._loc(start))
+        if schema.parse_strategy == "array_region":
+            return array_region.parse(self, self._loc(start))
+        if schema.parse_strategy == "pathchk":
+            return path_check.parse(self, self._loc(start))
+        if schema.parse_strategy == "via_redundancy":
+            return via_redundancy.parse(self, op_name, self._loc(start))
+        if schema.parse_strategy == "critical_area":
+            return critical_area.parse(self, self._loc(start))
+        if schema.parse_strategy == "dfm_analyze":
+            return dfm_analyze.parse(self, self._loc(start))
+        if schema.parse_strategy == "dfm_align":
+            return align(self, self._loc(start))
+        if schema.parse_strategy == "convex_edge":
+            return convex_edge(self, self._loc(start))
+        if schema.parse_strategy == "cog":
+            return cog(self, self._loc(start))
+        if schema.parse_strategy == "dfm_grow":
+            return grow(self, self._loc(start))
+        if schema.parse_strategy == "measurement_table":
+            return measurement_table(self, op_name, self._loc(start))
+        if op_name in VOLTAGE_OPS:
+            return parse_voltage(self, start, op_name)
         modifier_starters = self._modifier_starters_for_operation(schema)
         strategy_handlers = {
             "dfm_mat": self._parse_dfm_mat_operation,
             "device_layer": self._parse_device_layer_operation,
             "dfm_rdb": self._parse_dfm_rdb_operation,
-            "pathchk": self._parse_pathchk_operation,
-            "fixed_geometry": self._parse_fixed_geometry,
+            "ornet": self._parse_ornet,
             "directional_geometry": self._parse_directional_geometry,
-            "expand_text": self._parse_expand_text,
+            "positive_scalar_clauses": self._parse_positive_scalar_clauses,
+            "pattern_match": self._parse_pattern_match,
+            "pattern_import": self._parse_pattern_import,
         }
         handler = strategy_handlers.get(schema.parse_strategy, self._parse_default_operation)
         return handler(start, op_name, schema, modifier_starters)
 
-    def _parse_expand_text(self, start, op_name, schema, modifier_starters):
-        self._skip_newlines()
-        t = self._cur()
-        if self._at_ident("BY") or not (self._can_start_expression_token() or self._at_symbol("?")):
-            raise ParseError("EXPAND TEXT requires a text name or pattern", t.line, t.col, t)
-        operands = [self._parse_text_filter(set(), True)]
-        self._skip_newlines()
-        if not self._at_ident("BY"):
-            operands.append(self._parse_expression(50, context="layer"))
-            self._skip_newlines()
-        self._expect(TT.IDENT, "BY")
-        self._skip_newlines()
-        modifiers = [("BY", self._parse_expression(35, context="scalar"))]
-        for first, second in (("PRIMARY", "ONLY"), ("CASE", "SENSITIVE")):
+    def _parse_positive_scalar_clauses(self, start, op_name, schema, modifier_starters):
+        contract = OPERATION_SCHEMA_REGISTRY.contract_for(op_name)
+
+        def argument(role, label):
             i = self._next_non_newline_index()
-            if self.tokens[i].type == TT.IDENT and self.tokens[i].value == first and not self._segmenter.starts_line_statement_at(i):
+            token = self.tokens[i]
+            if (not self._can_start_expression_token(token) or token.type == TT.STRING and role == "scalar"
+                    or self._segmenter.starts_assignment_at(i) or self._segmenter.starts_rule_check_at(i, "top")
+                    or i != self.pos and self._starts_line_statement_at(i)):
+                raise ParseError(f"Expected {label} in {op_name}", token.line, token.col, token, recovery_end=self.pos)
+            self.pos = i
+            return self._parse_expression(50 if role == "layer" else 35, context=role)
+
+        operands = [argument(role, role) for role in contract.operand_roles]
+        modifiers = []
+        for group in contract.positive_scalar_groups:
+            for j, key in enumerate(group.keys):
+                i = self._next_non_newline_index()
+                t = self.tokens[i]
+                if t.type != TT.IDENT or t.value != key or self._segmenter.starts_assignment_at(i) or self._segmenter.starts_rule_check_at(i, "top"):
+                    if j == 0 and (group.optional or group.default_variable):
+                        break
+                    raise ParseError(f"Expected {key} in {op_name}", t.line, t.col, t, recovery_end=self.pos)
                 self.pos = i + 1
-                self._skip_newlines()
-                self._expect(TT.IDENT, second)
-                modifiers.append(first + " " + second)
+                modifiers.append((key, argument("scalar", f"a value for {key}")))
         return ast.DRCOp(op=op_name, operands=operands, modifiers=modifiers, **self._loc(start))
 
     def _parse_directional_geometry(self, start, op_name, schema=None, modifier_starters=None, *, left=None):
         operands = [left] if left is not None else []
         modifiers = []
-        expand = op_name == "EXPAND EDGE"
-        directions = ({"IN": "INSIDE", "OUT": "OUTSIDE", "INSIDE": "INSIDE", "OUTSIDE": "OUTSIDE", "EXTEND": "EXTEND"}
-                      if expand else {word: word for word in ("TOP", "BOTTOM", "LEFT", "RIGHT")})
+        directions = {"IN": "INSIDE", "OUT": "OUTSIDE", "INSIDE": "INSIDE", "OUTSIDE": "OUTSIDE", "EXTEND": "EXTEND"}
         while True:
             i = self._next_non_newline_index(self.pos)
             t = self.tokens[i]
@@ -207,7 +341,7 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                 t = self.tokens[i]
             if t.type == TT.IDENT and t.value == "BY":
                 value = self._next_non_newline_index(i + 1)
-                factor = expand and self.tokens[value].type == TT.IDENT and self.tokens[value].value == "FACTOR"
+                factor = self.tokens[value].type == TT.IDENT and self.tokens[value].value == "FACTOR"
                 if factor:
                     i = value
                     value = self._next_non_newline_index(i + 1)
@@ -218,12 +352,9 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                 self.pos = value
                 # Scalar context distinguishes 'distance (layer)' from a function call.
                 modifiers.append(("BY FACTOR" if factor else "BY", self._parse_expression(35, context="scalar")))
-            elif expand and t.type == TT.IDENT and t.value == "CORNER" and self.tokens[j].value == "FILL":
+            elif t.type == TT.IDENT and t.value == "CORNER" and self.tokens[j].value == "FILL":
                 self.pos = j+1
                 modifiers.append("CORNER FILL")
-            elif op_name == "GROW" and t.type == TT.IDENT and t.value == "SEQUENTIAL":
-                self.pos = i+1
-                modifiers.append("SEQUENTIAL")
             elif not operands and self._can_start_expression_token(t) and not self._starts_line_statement_at(i):
                 self.pos = i
                 operands.append(self._parse_expression(35, context="layer"))
@@ -231,38 +362,17 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                 break
         return ast.DRCOp(op=op_name, operands=operands, modifiers=modifiers, **self._loc(start))
 
-    def _parse_fixed_geometry(self, start, op_name, schema, modifier_starters):
+    def _parse_ornet(self, start, op_name, schema, modifier_starters):
         del schema, modifier_starters
         self._consume_rhs_newlines()
         operands = [self._parse_expression(50)]
-        modifiers = []
         self._consume_rhs_newlines()
-        if op_name == "MAGNIFY":
-            self._expect(TT.IDENT, "BY")
-            self._consume_rhs_newlines()
-            modifiers.append(("BY", self._parse_expression(50, context="scalar")))
-        else:
-            operands.append(self._parse_expression(50, context="layer" if op_name == "ORNET" else "scalar"))
-            if op_name == "SNAP" and self._at(TT.NEWLINE):
-                idx = self._next_non_newline_index(self.pos)
-                if self.tokens[idx].type == TT.NUMBER and not self._segmenter.starts_line_statement_at(idx):
-                    self.pos = idx
-            if op_name == "ORNET" and self._match(TT.IDENT, "BY"):
-                if not (self._at(TT.IDENT, "NET") or self._at(TT.IDENT, "SHAPE")):
-                    self._expect(TT.IDENT, "NET", "ORNET BY requires NET or SHAPE")
-                modifiers.append("BY " + self._advance().value)
-            elif op_name == "DEANGLE":
-                if self._match(TT.IDENT, "ALL"):
-                    modifiers.append("ALL")
-                elif self._match(TT.IDENT, "SKEW"):
-                    modifiers.append("SKEW")
-                    if self._match(TT.IDENT, "ORTHOGONAL"):
-                        self._expect(TT.IDENT, "ONLY")
-                        modifiers.extend(("ORTHOGONAL", "ONLY"))
-            elif (op_name == "SNAP" and self._can_start_expression_token()
-                  and not self._at_statement_boundary("rule", allow_same_line_statement=True)
-                  and not self._segmenter.starts_operation_at(self.pos)):
-                operands.append(self._parse_expression(50, context="scalar"))
+        operands.append(self._parse_expression(50, context="layer"))
+        modifiers = []
+        if self._match(TT.IDENT, "BY"):
+            if not (self._at(TT.IDENT, "NET") or self._at(TT.IDENT, "SHAPE")):
+                self._expect(TT.IDENT, "NET", "ORNET BY requires NET or SHAPE")
+            modifiers.append("BY " + self._advance().value)
         return ast.DRCOp(op=op_name, operands=operands, modifiers=modifiers, **self._loc(start))
 
     def _parse_device_layer_operation(self, start, op_name, schema, modifier_starters):
@@ -280,38 +390,13 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
             location=self._loc(start),
         )
 
-    def _parse_pathchk_operation(self, start, op_name, schema, modifier_starters):
-        del schema
-        options = {"PRINT", "PORTS", "NOFLOAT", "BREAK", "EXCLUDE", "POWERNAME", "GROUNDNAME", "LABELNAME", "BREAKNAME"}
-        modifier_starters = modifier_starters | options
-        operands = []
-        constraints = []
-        modifiers = []
-        if not self._at_statement_boundary("rule", allow_same_line_statement=bool(modifiers)):
-            operands.append(self._parse_expression(0))
-        if (operands and self._can_start_expression_token()
-                and not (self._cur().type == TT.IDENT and self._cur().value in modifier_starters)
-                and not self._segmenter.starts_line_statement_at(self.pos)):
-            operands.append(self._parse_expression(50))
-        i = self._next_non_newline_index(self.pos)
-        if self.tokens[i].type == TT.IDENT and self.tokens[i].value in options:
-            self.pos = i
-        self._consume_operation_continuation_newlines()
-        if self._cur().type == TT.SYMBOL and self._cur().value in _COMPARISON_SYMBOLS:
-            constraints.extend(self._parse_constraints())
-        self._consume_operation_continuation_newlines()
-        if self._cur().type == TT.IDENT and self._cur().value in modifier_starters:
-            modifiers.extend(self._parse_operation_modifiers(modifier_starters))
-        return normalize_operation_parts(
-            op_name,
-            operands=operands,
-            constraints=constraints,
-            modifiers=modifiers,
-            strategy="pathchk",
-            location=self._loc(start),
-        )
-
     def _parse_dfm_rdb_operation(self, start, op_name, schema, modifier_starters):
+        if op_name == "DFM RDB DEF":
+            return self._parse_rdb_def(start)
+        if op_name == "DFM RDB ASCII":
+            return self._parse_rdb_ascii(start)
+        if op_name == "DFM RDB":
+            return self._parse_rdb(start, op_name)
         del modifier_starters
         modifiers = []
         while True:
@@ -347,20 +432,42 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
         operands = []
         constraints = []
         modifiers = []
+        nodal = CONNECTIVITY_DEPENDENCY.get(op_name) == "filter"
+        density = op_name == "DENSITY"
+        dimensional = op_name in dimensional_operands.OPS
+        ratio = op_name if op_name in net_ratio.OPS else None
+        if density:
+            modifier_starters = modifier_starters | DENSITY_FIELDS
         if op_name == "NET AREA RATIO":
             modifier_starters = modifier_starters | {"ACCUMULATE"}
 
         while True:
+            if ratio and net_ratio.take_field(self, ratio, modifiers, constraints):
+                continue
+            if ratio == net_ratio.BASE and not constraints and not modifiers and net_ratio.take_input(self, operands):
+                continue
+            if density:
+                i = self._next_non_newline_index()
+                if self.tokens[i].type == TT.IDENT and self.tokens[i].value in DENSITY_FIELDS:
+                    if self._field_definition(i):
+                        break
+                    self.pos = i
+            if nodal and (constraints or modifiers) and self._take_not_connected(modifiers):
+                continue
             token = self._cur()
             if token.type == TT.NEWLINE:
-                next_word = self.tokens[self._next_non_newline_index()].value
-                if op_name == "DFM COPY" and self._segmenter.continues_copy_input(self.pos):
-                    self._skip_newlines()
-                    continue
-                if (op_name.startswith("DFM DV ") and next_word in {"RDB", "DVPARAMS"}
-                        or op_name == "DFM DV OVERRIDE" and not operands and next_word in {"CMACRO", "FMACRO"}):
-                    self._skip_newlines()
-                    continue
+                if dimensional and not modifiers and len(operands) < 2:
+                    i = self._next_non_newline_index()
+                    if self._can_start_expression_token(self.tokens[i]) and not self._field_starts_statement(i):
+                        if constraints and self._segmenter.starts_infix_line(i):
+                            break
+                        self.pos = i
+                        continue
+                if op_name in {"CUT", "TOUCH"} and len(operands) < 2:
+                    i = self._next_non_newline_index()
+                    if self._can_start_expression_token(self.tokens[i]) and not self._starts_line_statement_at(i):
+                        self.pos = i
+                        continue
                 if self._consume_operation_continuation_newlines():
                     continue
                 if schema.allow_nonstatement_expression_newline:
@@ -370,6 +477,14 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                 break
             if token.type in (TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT):
                 break
+            if op_name == "DFM FILL WRAP" and token.type == TT.IDENT:
+                if operands and token.value == "OUTPUT" and self._peek().type == TT.STRING:
+                    modifiers.append(self._advance().value)
+                    while self._cur().type == TT.STRING:
+                        modifiers.append(QuotedScalar(self._advance().value))
+                    break
+                if self._starts_same_line_statement_at(self.pos, "top"):
+                    break
             if constraints or modifiers:
                 if (
                     self._starts_same_line_statement_at(self.pos, "rule")
@@ -380,6 +495,10 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                 break
             if token.type == TT.SYMBOL and token.value in _COMPARISON_SYMBOLS:
                 constraints.extend(self._parse_constraints())
+                continue
+            if (dimensional and not modifiers and len(operands) < 2
+                    and token.type == TT.SYMBOL and token.value in {"(", "["}):
+                operands.append(dimensional_operands.read(self, dimensional=True))
                 continue
             if token.type == TT.SYMBOL and token.value == "[" and schema.bracket_modifier_mode == "expression":
                 modifiers.append(self._parse_expression(stop_on_newline=False, context="dfm"))
@@ -398,7 +517,9 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                         modifier_starters,
                         bracket_modifier_mode=schema.bracket_modifier_mode,
                         parenthesized_scalar_modifiers=schema.parenthesized_scalar_modifiers,
-                        dv_filenames=op_name.startswith("DFM DV "),
+                        connectivity_filter=nodal,
+                        density=density,
+                        ratio=ratio, ratio_constraints=constraints,
                     )
                 )
                 break
@@ -408,13 +529,16 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
         if self._cur().type == TT.SYMBOL and self._cur().value in _COMPARISON_SYMBOLS:
             constraints.extend(self._parse_constraints())
         self._consume_operation_continuation_newlines()
-        if not modifiers and self._cur().type == TT.IDENT and self._cur().value in modifier_starters:
+        if (not modifiers and self._cur().type == TT.IDENT and self._cur().value in modifier_starters
+                and not (density and self._field_definition(self.pos))):
             modifiers.extend(
                 self._parse_operation_modifiers(
                     modifier_starters,
                     bracket_modifier_mode=schema.bracket_modifier_mode,
                     parenthesized_scalar_modifiers=schema.parenthesized_scalar_modifiers,
-                    dv_filenames=op_name.startswith("DFM DV "),
+                    connectivity_filter=nodal,
+                    density=density,
+                    ratio=ratio, ratio_constraints=constraints,
                 )
             )
 
@@ -428,11 +552,43 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
         )
 
     def _resolve_operation_schema(self, start_idx):
+        if self.tokens[start_idx].value == "DFM" and self.tokens[start_idx+1].type == TT.NEWLINE:
+            second = self._next_non_newline_index(start_idx+1)
+            if self._field_definition(second):
+                # Even a dictionary keyword can start a new named rule or assignment.
+                bare = OPERATION_SCHEMA_REGISTRY.resolve(self.tokens[start_idx:start_idx+1], 0, lambda i: i)
+                return replace(bare, end_idx=start_idx+1)
         schema = OPERATION_SCHEMA_REGISTRY.resolve(
             self.tokens,
             start_idx,
             self._segmenter.next_non_newline_index,
         )
+        if schema.parse_strategy == "offgrid":
+            i = self._next_non_newline_index(start_idx+1)
+            if (self.tokens[i].type == TT.IDENT and self.tokens[i].value == "DIRECTIONAL" and
+                    self.tokens[i+1].raw not in {":", "::"} and not self._field_definition(i)):
+                return replace(schema, name="OFFGRID DIRECTIONAL", words=("OFFGRID", "DIRECTIONAL"),
+                               end_idx=i+1, parse_strategy="directional_grid")
+            return schema
+        if schema.parse_strategy in {"dfm_select", "dfm_property_variant", "array_region", "dfm_edge_geometry"}:
+            tail = schema.end_idx - 1
+            if (self.tokens[tail-1].type == TT.NEWLINE or schema.parse_strategy == "dfm_property_variant") and (
+                    self._field_definition(tail) or self.tokens[tail+1].raw in {":", "::"}):
+                # The last word may instead start a qualified rule or assignment.
+                prefix = self.tokens[start_idx:tail]
+                def next_word(i):
+                    while i < len(prefix) and prefix[i].type == TT.NEWLINE:
+                        i += 1
+                    return i
+                short = OPERATION_SCHEMA_REGISTRY.resolve(prefix, 0, next_word)
+                return replace(short, end_idx=start_idx+short.end_idx)
+        if (schema.name in {"DFM ALIGN", "DFM COG", "DFM COPY", "DFM GROW", "DFM MEASURE", "DFM HISTOGRAM", "DFM PITCH", "DFM SIZE", "DFM WRAP", "DFM READ", "DFM TEXT"}
+                and self.tokens[start_idx + 1].type == TT.NEWLINE
+                and (self._field_definition(schema.end_idx - 1) or self.tokens[schema.end_idx].raw in {":", "::"})):
+            # A new definition is not the second word of a DFM head.
+            return replace(schema, name="DFM", words=("DFM",), end_idx=start_idx + 1, parse_strategy="default")
+        if schema.parse_strategy == "via_redundancy":
+            return schema  # The grammar distinguishes COUNT from a qualified layer name.
         if self.tokens[start_idx].value in OP_STARTS:
             hit = match_tokens(self.tokens, start_idx)
             if hit and hit[0].route == "operation" and hit[1] >= schema.end_idx:

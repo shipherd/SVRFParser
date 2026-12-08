@@ -41,6 +41,14 @@
       ]
     },
     {
+      "name": "rectangle_prefix",
+      "parser_method": "_parse_rectangle_nud",
+      "priority": 90,
+      "tags": [
+        "rectangle_prefix"
+      ]
+    },
+    {
       "name": "prefix_boolean",
       "parser_method": "_parse_prefix_boolean_nud",
       "priority": 85,
@@ -71,14 +79,6 @@
       "priority": 60,
       "tags": [
         "spaced_operand_before_paren"
-      ]
-    },
-    {
-      "name": "stamp",
-      "parser_method": "_parse_stamp_nud",
-      "priority": 50,
-      "tags": [
-        "stamp"
       ]
     },
     {

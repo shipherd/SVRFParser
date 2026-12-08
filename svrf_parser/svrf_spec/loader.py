@@ -66,6 +66,13 @@ class OperationSchemaEntrySpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ScalarClauseGroup:
+    keys: tuple[str, ...]
+    optional: bool = False
+    default_variable: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OperationContractEntrySpec:
     name: str
     min_operands: int | None = None
@@ -75,6 +82,8 @@ class OperationContractEntrySpec:
     operand_roles: tuple[str, ...] = ()
     variadic_operand_role: str | None = None
     single_operand_role: str | None = None
+    positive_scalar_groups: tuple[ScalarClauseGroup, ...] = ()
+    selection_measure: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,6 +435,10 @@ def load_operation_schema_spec():
                 operand_roles=tuple(entry.get("operand_roles", ())),
                 variadic_operand_role=entry.get("variadic_operand_role"),
                 single_operand_role=entry.get("single_operand_role"),
+                selection_measure=entry.get("selection_measure"),
+                positive_scalar_groups=tuple(ScalarClauseGroup(
+                    tuple(group["keys"]), group.get("optional", False), group.get("default_variable")
+                ) for group in entry.get("positive_scalar_groups", ())),
             )
             for name, entry in payload.get("contracts", {}).items()
         ),

@@ -6,11 +6,13 @@ import re
 from dataclasses import dataclass, field
 
 from . import ast
-from .diagnostics import Diagnostic, SEVERITY_ERROR
+from .dfm_defaults import RDB_NO_FILE
+from .diagnostics import Diagnostic, SEVERITY_ERROR, SEVERITY_WARNING
 from .keywords import _DIRECTIVE_HEADS, _DRC_MODIFIERS, _SVRF_KEYWORDS
+from .preprocessor_guards import GuardIndex, compatible, coverage
 from .symbol_availability import Availability, guarded_availability
 
-_SCOPE_KINDS = ("layers", "variables", "macros", "groups", "rules", "preprocessor")
+_SCOPE_KINDS = ("layers", "variables", "macros", "groups", "rules", "preprocessor", "pattern_maps")
 
 _SEMANTIC_REFERENCE_SKIP_NAMES = frozenset(
     {
@@ -146,9 +148,35 @@ class SymbolTable:
     conditional_groups: set = field(default_factory=set)
     conditional_rules: set = field(default_factory=set)
     conditional_preprocessor: set = field(default_factory=set)
+    pattern_maps: dict = field(default_factory=dict)
+    conditional_pattern_maps: set = field(default_factory=set)
     local_only_references: set = field(default_factory=set)
     definition_paths: dict = field(default_factory=dict)
     macro_definitions: dict = field(default_factory=dict)
+    additional_originals: dict = field(default_factory=dict)
+    guards: GuardIndex | None = field(default=None, repr=False, compare=False)
+
+    def cover(self, paths, branch_path):
+        if not self.guards:
+            return guarded_availability(paths, branch_path)
+        owners = {r for p in paths if (r := self.guards.resolve(p)) is not None}
+        if not owners:
+            return Availability.ABSENT
+        query = self.guards.resolve(branch_path)
+        status = coverage(owners, query) if query is not None else 0
+        return (Availability.UNAVAILABLE, Availability.CONDITIONAL, Availability.DEFINITE)[status]
+
+    def original_definitions(self, name):
+        direct = self.layers.get(name)
+        if isinstance(direct, ast.LayerDef):
+            yield frozenset(), direct
+        yield from self.additional_originals.get(name, ())
+
+    def paths_overlap(self, left, right):
+        if not self.guards:
+            return all((key, not side) not in right for key, side in left)
+        a, b = self.guards.resolve(left), self.guards.resolve(right)
+        return a is not None and b is not None and compatible(a, b)
 
     def availability(self, kinds, name, branch_path=()):
         name = _normalized_scope_name(name)
@@ -157,7 +185,7 @@ class SymbolTable:
         paths = [path for kind in kinds for path in self.definition_paths.get((kind, name), ())]
         if not paths and any(name in getattr(self, f"conditional_{kind}") for kind in kinds):
             return Availability.CONDITIONAL
-        return guarded_availability(paths, branch_path)
+        return self.cover(paths, branch_path)
 
     @property
     def layer_like_names(self):
@@ -205,8 +233,14 @@ class ValidationScope:
     defer_variable_order: bool = False
     symbol_table: SymbolTable | None = None
     branch_path: frozenset = frozenset()
+    lexical_owners: tuple = ()
     macro_owner: ast.DMacro | None = None
+    in_rule: bool = False
+    # Possible preceding default states for ordinary, GDS, and OASIS: absent, file, or NULL.
+    rdb_defaults: tuple = (RDB_NO_FILE,) * 3
+    pattern_maps: set = field(default_factory=set)
     conditional: dict = field(default_factory=dict)
+    conditional_paths: dict = field(default_factory=dict)
 
     @classmethod
     def from_symbol_table(cls, symbol_table):
@@ -217,17 +251,25 @@ class ValidationScope:
             groups=set(symbol_table.groups),
             rules=set(symbol_table.rules),
             preprocessor=set(symbol_table.preprocessor),
+            pattern_maps=set(symbol_table.pattern_maps),
             symbol_table=symbol_table,
         )
 
-    def child(self, branch=None):
+    def child(self, branch=None, *, owner=None):
         path = self.branch_path if branch is None else self.branch_path | {branch}
         return ValidationScope(
             parent=self, defer_variable_order=self.defer_variable_order,
-            symbol_table=self.symbol_table, branch_path=frozenset(path), macro_owner=self.macro_owner,
+            symbol_table=self.symbol_table, branch_path=frozenset(path), macro_owner=self.macro_owner, in_rule=self.in_rule,
+            lexical_owners=self.lexical_owners if owner is None else (*self.lexical_owners, id(owner)),
+            rdb_defaults=self.rdb_defaults,
         )
 
     def merge_branches(self, branches):
+        states = branches[0].rdb_defaults
+        for branch in branches[1:]:
+            if states != branch.rdb_defaults:
+                states = tuple(a | b for a, b in zip(states, branch.rdb_defaults))
+        self.rdb_defaults = states
         for kind in _SCOPE_KINDS:
             definite = set.intersection(*(getattr(branch, kind) for branch in branches))
             possible = set.union(*(getattr(branch, kind) | branch.conditional.get(kind, set())
@@ -235,24 +277,43 @@ class ValidationScope:
             getattr(self, kind).update(definite)
             self.conditional.setdefault(kind, set()).update(possible - definite)
             self.conditional[kind].difference_update(getattr(self, kind))
+            for name in possible - definite:
+                sites = self.conditional_paths.setdefault((kind, name), set())
+                for branch in branches:
+                    if name in getattr(branch, kind):
+                        sites.add(branch.branch_path if branch.branch_path != self.branch_path else None)
+                    elif name in branch.conditional.get(kind, ()):
+                        sites.update(branch.conditional_paths.get((kind, name), (None,)))
 
     def availability(self, kinds, name):
         name = _normalized_scope_name(name)
-        possible = False
+        possible, sites = False, set()
         scope = self
         while scope is not None:
             if any(name in getattr(scope, kind) for kind in kinds):
                 return Availability.DEFINITE
-            possible |= any(name in scope.conditional.get(kind, ()) for kind in kinds)
+            for kind in kinds:
+                if name in scope.conditional.get(kind, ()):
+                    for site in scope.conditional_paths.get((kind, name), (None,)):
+                        if site is None:
+                            possible = True
+                        else:
+                            sites.add(site)
             scope = scope.parent
         if self.symbol_table is not None:
             forward_kinds = tuple(kind for kind in kinds if kind != "variables")
             forward = self.symbol_table.availability(forward_kinds, name, self.branch_path)
             if forward == Availability.DEFINITE:
                 return forward
+            if sites:
+                for kind in forward_kinds:
+                    sites.update(self.symbol_table.definition_paths.get((kind, name), ()))
+                forward = self.symbol_table.cover(sites, self.branch_path)
+                if forward == Availability.DEFINITE:
+                    return forward
             if not possible:
                 return forward
-        return Availability.CONDITIONAL if possible else Availability.ABSENT
+        return Availability.CONDITIONAL if possible or sites else Availability.ABSENT
 
     def define_layer(self, name):
         if name:
@@ -372,6 +433,32 @@ def _collect_statement_placeholders(statements, *, include_conditionals=True):
     return names
 
 
+def prepare_local_layers(scope, statements):
+    """Predeclare forward local layers without promoting guarded assignments."""
+    for name in _collect_statement_placeholders(statements, include_conditionals=False):
+        scope.define_placeholder(name)
+    pending = [(iter(statements), scope.branch_path)]
+    while pending:
+        stream, path = pending[-1]
+        n = next(stream, None)
+        if n is None:
+            pending.pop()
+        elif isinstance(n, ast.IfDef):
+            for side, items in ((False, n.else_body), (True, n.then_body)):
+                child = path | {(id(n), side)}
+                if items and (not scope.symbol_table.guards or scope.symbol_table.guards.resolve(child) is not None):
+                    pending.append((iter(items), child))
+        elif isinstance(n, (ast.EncryptedBlock, ast.TvfScript)):
+            pending.append((iter(n.body), path))
+        elif isinstance(n, (ast.LayerAssignment, ast.LayerDef)) and n.name:
+            if path == scope.branch_path:
+                scope.define_layer(n.name)
+            else:
+                name = _normalized_scope_name(n.name)
+                scope.conditional.setdefault("layers", set()).add(name)
+                scope.conditional_paths.setdefault(("layers", name), set()).add(path)
+
+
 def _collect_local_scope_reference_candidates(statements):
     names = set()
     pending = list(reversed(statements or []))
@@ -477,17 +564,6 @@ def _collect_property_function_source_placeholders(values):
     return names
 
 
-def _collect_dfm_text_placeholders(operands):
-    names = set()
-    for index, operand in enumerate(operands[:-1]):
-        if not isinstance(operand, ast.LayerRef) or operand.name != "NUMBER":
-            continue
-        candidate = operands[index + 1]
-        if isinstance(candidate, ast.LayerRef) and candidate.name:
-            names.add(candidate.name)
-    return names
-
-
 def _directive_argument_skip_indexes(node):
     keywords = tuple(node.keywords)
     if keywords in {("LVS", "FILTER"), ("LVS", "REDUCE")}:
@@ -498,7 +574,9 @@ def _directive_argument_skip_indexes(node):
 def build_symbol_table(statements, filename="<input>", strict=False):
     """Build a top-level symbol table from an ordered statement stream."""
 
-    table = SymbolTable()
+    if not isinstance(statements, (tuple, list)):
+        statements = list(statements)
+    table = SymbolTable(guards=GuardIndex(statements))
     diagnostics = []
     pp_live = {}
 
@@ -509,16 +587,16 @@ def build_symbol_table(statements, filename="<input>", strict=False):
         if undef:
             remaining = []
             for old, definition in live:
-                if any((key, not side) in old for key, side in path):
+                if not table.paths_overlap(old, path):
                     remaining.append((old, definition))
                     continue
                 # Subtract this branch, retaining the mutually exclusive paths.
                 for key, side in path - old:
                     remaining.append((old | {(key, not side)}, definition))
                     old = old | {(key, side)}
-            pp_live[name] = live = remaining
+            pp_live[name] = live = [(p, d) for p, d in remaining if table.guards.resolve(p) is not None]
         else:
-            if any(not any((key, not side) in old for key, side in path) for old, _ in live):
+            if any(table.paths_overlap(old, path) for old, _ in live):
                 diagnostics.append(_node_diagnostic(SEVERITY_ERROR, "semantic.duplicate_preprocessor",
                                    f"Duplicate preprocessor definition for {name}", stmt, filename))
             live.append((path, stmt))
@@ -537,6 +615,17 @@ def build_symbol_table(statements, filename="<input>", strict=False):
         if kind == "layer":
             bucket = table.layers
             conditional_bucket = table.conditional_layers
+            if isinstance(stmt, ast.LayerDef) and (branch_path or name in bucket or name in table.additional_originals):
+                path = frozenset(branch_path)
+                if branch_path or name not in bucket:
+                    status = table.cover((p for p, _ in table.original_definitions(name)), path)
+                    if status in (Availability.CONDITIONAL, Availability.DEFINITE):
+                        severity = SEVERITY_ERROR if strict or status == Availability.DEFINITE else SEVERITY_WARNING
+                        diagnostics.append(_node_diagnostic(severity, "semantic.duplicate_layer",
+                                                           f"Duplicate layer definition for {name}", stmt, stmt_filename))
+                # The ordinary layer bucket holds only the first unconditional definition.
+                if branch_path or name in bucket:
+                    table.additional_originals.setdefault(name, []).append((path, stmt))
         elif kind == "variable":
             bucket = table.variables
             conditional_bucket = table.conditional_variables
@@ -550,6 +639,9 @@ def build_symbol_table(statements, filename="<input>", strict=False):
         elif kind == "rule":
             bucket = table.rules
             conditional_bucket = table.conditional_rules
+        elif kind == "pattern_map":
+            bucket = table.pattern_maps
+            conditional_bucket = table.conditional_pattern_maps
         else:
             bucket = table.preprocessor
             conditional_bucket = table.conditional_preprocessor
@@ -592,6 +684,8 @@ def build_symbol_table(statements, filename="<input>", strict=False):
 
             if isinstance(stmt, (ast.LayerDef, ast.LayerAssignment)):
                 add_symbol("layer", stmt.name, stmt, stmt_filename, branch_path)
+            elif isinstance(stmt, ast.DfmSpec) and stmt.kind == "PATTERN MATCH":
+                add_symbol("pattern_map", stmt.name, stmt, stmt_filename, branch_path)
             elif isinstance(stmt, ast.VariableDef):
                 add_symbol("variable", stmt.name, stmt, stmt_filename, branch_path)
             elif isinstance(stmt, ast.DMacro):
@@ -602,12 +696,14 @@ def build_symbol_table(statements, filename="<input>", strict=False):
                 add_symbol("rule", stmt.name, stmt, stmt_filename, branch_path)
             elif isinstance(stmt, ast.Define) and stmt.name:
                 preprocessor(stmt, stmt.name, stmt_filename, branch_path)
-            elif isinstance(stmt, ast.Directive) and stmt.keywords == ["#UNDEFINE"] and stmt.arguments:
+            elif isinstance(stmt, ast.Directive) and stmt.keywords == ["#UNDEFINE"] and len(stmt.arguments) == 1:
                 preprocessor(stmt, str(stmt.arguments[0]), stmt_filename, branch_path, undef=True)
 
             if isinstance(stmt, ast.IfDef):
-                push_stream(stmt.else_body, stmt_filename, (*branch_path, (id(stmt), False)))
-                push_stream(stmt.then_body, stmt_filename, (*branch_path, (id(stmt), True)))
+                for side, body in ((False, stmt.else_body), (True, stmt.then_body)):
+                    path = (*branch_path, (id(stmt), side))
+                    if body and table.guards.resolve(path) is not None:
+                        push_stream(body, stmt_filename, path)
             elif isinstance(stmt, (ast.EncryptedBlock, ast.TvfScript)) and stmt.body:
                 push_stream(stmt.body, stmt_filename, branch_path)
 

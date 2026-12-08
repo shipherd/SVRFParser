@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import ast
+from .ascii_format import ascii_marker
+from .pex_syntax import thickness_opening
 from .exceptions import LexerError, ParseError
 from .tvf import is_tvf_script, tvf_prefix
 from .lexer import Lexer, encrypted_payload_end, tvf_body_span
 from .include_syntax import EMBEDDED_INCLUDE_HEADS
-from .parser import Parser, SVRFParseError
+from .parser import Parser
 from .preprocessor_schema import CONDITIONAL_OPENERS, pragma_arguments
 from .source_map import SourceFile, SourceMap, read_source_text
 from .tokens import TokenType
@@ -27,6 +29,16 @@ from .validation_common import (
 from .diagnostics import SEVERITY_ERROR
 
 
+def _lexical_diagnostic(exc, text, filename):
+    source = SourceFile(filename, text)
+    start = min(len(text), source.line_starts[min(max(exc.line-1, 0), len(source.line_starts)-1)] + max(exc.col-1, 0))
+    end = min(len(text), start + exc.width)
+    end_line, end_col = source.position(end)
+    return make_diagnostic(SEVERITY_ERROR, "validation.lexer_error", f"Lexer error: {exc}", filename=filename,
+                           line=exc.line, col=exc.col, end_line=end_line, end_col=end_col,
+                           start_offset=start, end_offset=end, snippet=text[start:end])
+
+
 def parse_document(text, filename, strict=False):
     if not text or not text.strip():
         return None, [
@@ -35,12 +47,15 @@ def parse_document(text, filename, strict=False):
                 "validation.empty_input",
                 "File is empty or contains only whitespace",
                 filename=filename,
+                line=1, col=1,
             )
         ]
 
     try:
         lexer = Lexer(text, filename=filename)
         tokens = lexer.tokens()
+    except LexerError as exc:
+        return None, [_lexical_diagnostic(exc, text, filename)]
     except Exception as exc:  # pragma: no cover - defensive
         return None, [
             make_diagnostic(
@@ -62,28 +77,22 @@ def parse_document(text, filename, strict=False):
             strict=strict,
         )
         program = parser.parse()
-    except SVRFParseError as exc:
-        return None, [
-            make_diagnostic(
-                SEVERITY_ERROR,
-                "validation.parse_error",
-                f"Parse error: {exc}",
-                filename=filename,
-                line=getattr(exc, "line", 0),
-                col=getattr(exc, "col", 0),
-                snippet=line_snippet(text, getattr(exc, "line", 0)),
-            )
-        ]
+    except LexerError as exc:
+        return None, [_lexical_diagnostic(exc, text, filename)]
     except ParseError as exc:
+        token = exc.token
         return None, [
             make_diagnostic(
                 SEVERITY_ERROR,
                 "validation.parse_error",
                 f"Parse error: {exc}",
                 filename=filename,
-                line=getattr(exc, "line", 0),
-                col=getattr(exc, "col", 0),
-                snippet=line_snippet(text, getattr(exc, "line", 0)),
+                line=exc.line, col=exc.col,
+                end_line=token.end_line if token else exc.line,
+                end_col=token.end_col if token else exc.col,
+                start_offset=token.offset if token else 0,
+                end_offset=token.end_offset if token else 0,
+                snippet=line_snippet(text, exc.line),
             )
         ]
     except Exception as exc:  # pragma: no cover - defensive
@@ -169,42 +178,68 @@ _FLAGS = re.IGNORECASE | re.MULTILINE | re.ASCII
 _POSSIBLE_EVENT = re.compile(_EVENT, _FLAGS)
 _INCLUDE_OR_PRAGMA = re.compile(_LINE_START + r"(?:#?INCLUDE|#PRAGMA)\b", _FLAGS)
 _INCLUDE_LINE = re.compile(_LINE_START + r"(?P<head>#?INCLUDE)\b(?P<args>[^\r\n]*)(?:\r\n|[\r\n]|$)", _FLAGS)
-_SOURCE_EVENT = re.compile(
+_SOURCE_EVENT_PATTERN = (
     _EVENT + r"(?P<args>[^\r\n]*)(?:\r\n|[\r\n]|$)"
     + r"|(?P<crypt>#(?:ENCRYPT|DECRYPT))\b"
     + r"|(?P<tvf>\bTVF\b)"
+    + r"|(?P<pex>(?<![\w.:])PEX(?![\w.?]))"
+    + r"|(?P<bracket>[\[\]])"
     + r"""|//[^\r\n]*|@[^\r\n]*|(?P<comment>/\*[\s\S]*?(?:\*/|\Z))"""
-    + r"""|"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"?|'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'?""",
-    _FLAGS,
+    + r"""|"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"?|'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'?"""
 )
+_SOURCE_EVENT = re.compile(_SOURCE_EVENT_PATTERN, _FLAGS)
+_ASCII_EVENT = re.compile(_SOURCE_EVENT_PATTERN + r"|(?P<ascii>(?<![\w.])(?:DFM|FORMAT|END)(?![\w.?])|[{}])", _FLAGS)
+_ASCII_WORD = re.compile(r"\bASCII\b", _FLAGS)
+_PEX_WORD = re.compile(r"\bPEX\b", _FLAGS)
 
 
-def _source_events(source, start, end, include_in_block_comments):
+def _source_events(source, start, end, include_in_block_comments, environment, plain_here):
     text = source.text
-    if not _POSSIBLE_EVENT.search(text, start, end):
+    if (not _POSSIBLE_EVENT.search(text, start, end) and not environment.equation_depth
+            and not _PEX_WORD.search(text, start, end)):
         return
     if start == 0 and is_tvf_script(text):
         for kind, begin, stop in tvf_prefix(text):
             if kind == "literal":
-                yield from _source_events(source, begin, stop, include_in_block_comments)
+                yield from _source_events(source, begin, stop, include_in_block_comments, environment, plain_here)
         return
-    while match := _SOURCE_EVENT.search(text, start, end):
+    ascii_depth = 0
+    eq_open = None
+    events = _ASCII_EVENT if _ASCII_WORD.search(text, start, end) else _SOURCE_EVENT
+    while match := events.search(text, start, end):
         start = match.end()
         if match.group("tvf"):
             span = tvf_body_span(text, match.start(), end)
             if span:
                 start = span[1] or end
+        elif match.group("pex"):
+            if not environment.equation_depth and (opening := thickness_opening(text, match.start(), end)) is not None:
+                eq_open = opening
+        elif match.group("bracket"):
+            if match[0] == "[" and (match.start() == eq_open or environment.equation_depth):
+                environment.equation_depth += 1
+            elif match[0] == "]" and environment.equation_depth:
+                environment.equation_depth -= 1
+        elif events is _ASCII_EVENT and match.group("ascii"):
+            ascii_depth, span = ascii_marker(text, match.group("ascii").upper(), match.start(), end, ascii_depth)
+            if span:
+                start = span[1] or end
         elif match.group("crypt"):
             close = min(end, encrypted_payload_end(text, start))
             if (_INCLUDE_OR_PRAGMA.search(text, start, close)
-                    and Parser.parse_plaintext_payload(text[start:close], source.filename)):
-                yield from _source_events(source, start, close, include_in_block_comments)
+                    and (Parser.parse_plaintext_payload(text[start:close], source.filename)
+                         or plain_here(match.start()))):
+                yield from _source_events(source, start, close, include_in_block_comments, environment, plain_here)
             start = close
         elif match.start("comment") >= 0 and include_in_block_comments:
             # Calibre expands standalone INCLUDE lines before removing block comments.
             for include in _INCLUDE_LINE.finditer(text, match.start(), match.end()):
                 yield include, True
         elif match.group("head"):
+            if (environment.equation_depth and match.group("head").upper() == "INCLUDE"
+                    and match.group("args").lstrip().startswith(("=", "("))):
+                start = match.end("head")
+                continue
             yield match, False
             start = match.end("head")
 
@@ -215,6 +250,7 @@ class _IncludeEnvironment:
     def __init__(self):
         self.defaults = {}
         self.branches = []
+        self.equation_depth = 0
 
     def observe(self, head, args):
         if head in CONDITIONAL_OPENERS:
@@ -259,8 +295,9 @@ def _is_embedded_include(source, match):
     return False
 
 
-def _include_events(source, environment, include_in_block_comments, commented):
-    for match, in_comment in _source_events(source, 0, len(source.text), include_in_block_comments):
+def _include_events(source, environment, include_in_block_comments, commented, plain_here):
+    state = _IncludeEnvironment() if commented else environment
+    for match, in_comment in _source_events(source, 0, len(source.text), include_in_block_comments, state, plain_here):
         head = match.group("head").upper()
         if head not in {"INCLUDE", "#INCLUDE"}:
             if not commented:
@@ -314,12 +351,38 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
     def frame(source, include_stack, paths, commented=False):
         nonlocal occurrence
         occurrence += 1
-        return {
-            "source": source,
-            "events": iter(_include_events(source, environment, include_in_block_comments, commented) if follow_includes else ()),
-            "cursor": 0, "include_stack": include_stack, "paths": paths,
-            "occurrence": occurrence,
-        }
+        current = {"source": source, "cursor": 0, "include_stack": include_stack, "paths": paths,
+                   "occurrence": occurrence}
+        proof_cursor, offsets = None, set()
+
+        def plain_here(offset):
+            nonlocal proof_cursor, offsets
+            cursor = current["cursor"]
+            if proof_cursor != cursor:
+                # Only inspect already read text. The same fragment can occur in
+                # different scopes, and earlier includes may have opened a macro.
+                prefix = source_map.assembled_prefix()
+                pieces = [prefix]
+                for index in range(len(pending)-1, -1, -1):
+                    f = pending[index]
+                    text = f["source"].text
+                    pieces.append(text[f["cursor"]:])
+                    if index and not text.endswith(("\r", "\n")):
+                        pieces.append("\n")
+                snapshot = "".join(pieces)
+                try:
+                    tokens = Lexer(snapshot, filename=filename).tokens()
+                    tree = Parser(tokens, filename, snapshot).parse()
+                    offsets = {n.start_offset-len(prefix)+cursor for n in tree.walk()
+                               if isinstance(n, ast.EncryptedBlock) and n.parse_status == "plaintext"}
+                except (LexerError, ParseError, ValueError, RecursionError):
+                    offsets = set()
+                proof_cursor = cursor
+            return offset in offsets
+
+        current["events"] = iter(_include_events(source, environment, include_in_block_comments, commented, plain_here)
+                                 if follow_includes else ())
+        return current
 
     root_paths = (Path(filename).resolve(),) if is_pathlike_filename(filename) else ()
     pending = [frame(root, (), root_paths)]

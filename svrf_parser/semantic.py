@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-from . import ast
+from . import ast, rule_groups, text_selection, top_cell_names, via_redundancy
+from .database_units import DatabaseUnits
+from .layout_cell_lists import CellLists
+from .layout_preservation import Declarations
+from . import result_configuration
 from .diagnostics import SEVERITY_ERROR, SEVERITY_WARNING
 from .expression_contexts import annotate_expression_contexts
 from .semantic_directives import DirectiveValidationMixin
+from .semantic_connectivity import validate_connectivity
+from .semantic_pex_thickness import finish_thickness
+from .semantic_original_layers import check_alias_cycles, check_original_layers
+from .preprocessor_guards import GuardIndex
 from .semantic_node_dispatch import validate_semantic_node
 from .semantic_macros import check_fmacro_enablement, check_macro_call, check_macro_cycles
 from .semantic_symbols import (
@@ -30,9 +38,30 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         self.symbol_table = symbol_table or SymbolTable()
         self.expression_contexts = expression_contexts
         self.diagnostics = []
+        self.needs_connectivity = False
+        self.tracks_connect_inputs = False
+        self.has_composite = self.has_extraction = self.has_assignment = False
+        self.ascii_outputs = {}
+        self.def_settings = {}
         self.macro_calls = {}
+        self.layer_alias_edges = {}
         self.fmacro_calls = []
         self.fmacro_enable_paths = []
+        self.thickness = []
+        self.via_specs = []
+        self.scalar_values = {}
+        self.output_numbers = {}
+        self.grid_layer_kinds = {}
+        self.selection_layer_kinds = {}
+        self.polygon_facts = {}
+        self.preservation = None
+        self.database_units = None
+        self.layout_place_paths = set()
+        self.cell_lists = CellLists()
+        self.group_regex_paths = set()
+        self.group_regex_uses = []
+        self.text_depths = []
+        self.original_layer_uses = []
 
     def error(self, code, message, node, metadata=None):
         self.diagnostics.append(
@@ -46,20 +75,57 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         )
 
     def validate(self, program):
+        if self.symbol_table.guards is None:
+            self.symbol_table.guards = GuardIndex(program.statements)
+        if self.expression_contexts and self.expression_contexts.needs_database_units:
+            self.database_units = DatabaseUnits(program.statements, self.symbol_table.guards)
+        if self.expression_contexts and self.expression_contexts.has_preservation:
+            self.preservation = Declarations(program.statements, self.symbol_table.guards)
         scope = ValidationScope.from_symbol_table(self.symbol_table)
         self._validate_statement_list(program.statements, scope)
+        if self.preservation:
+            self.preservation.check_settings(self)
+        if self.expression_contexts and self.expression_contexts.has_result_controls:
+            result_configuration.finish(self, program.statements)
+        if self.expression_contexts and self.expression_contexts.top_cell_names:
+            top_cell_names.validate(self, program.statements, self.expression_contexts.top_cell_names)
+        self.cell_lists.finish(self)
+        rule_groups.finish(self)
+        via_redundancy.finish(self)
+        finish_thickness(self, program.statements)
+        check_original_layers(self, program.statements)
+        text_selection.finish(self, program.statements)
+        self._check_connectivity(program.statements, True)
         check_fmacro_enablement(self)
         check_macro_cycles(self)
+        check_alias_cycles(self)
         return self.diagnostics
 
-    def _warn_unknown_layer(self, code, name, node, scope):
-        if _should_skip_symbol_name(name):
+    def _check_connectivity(self, statements, closed):
+        sets = self.has_composite and self.has_extraction
+        derivations = self.has_assignment and self.has_extraction
+        if self.needs_connectivity or sets or derivations:
+            validate_connectivity(self, statements, guards=self.symbol_table.guards, closed=closed,
+                                  track_inputs=self.tracks_connect_inputs, track_sets=sets, track_derivations=derivations)
+
+    def _warn_unknown_layer(self, code, name, node, scope, *, named=False):
+        if not named and _should_skip_symbol_name(name):
             return
         if scope.knows_layer_like(name):
             return
         if self._warn_conditional_symbol(("layers", "groups"), name, node, scope):
             return
+        if self._warn_local_only(name, node, "layer"):
+            return
         self.warning(code, f"Unknown layer or group reference {name}", node, metadata={"symbol": name})
+
+    def _warn_local_only(self, name, node, context):
+        if _normalized_scope_name(name) not in self.symbol_table.local_only_references:
+            return False
+        self.warning("semantic.reference.local_scope_only",
+                     f"Reference {name} is only defined in local rule, macro, or property scopes elsewhere in this file",
+                     node, metadata={"symbol": name, "reference_context": context})
+        return True
 
     def _validate_local_svrf(self, node, outer):
         table, diagnostics = build_symbol_table(node.body, self.filename, self.strict)
@@ -82,7 +148,14 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
                 self.error("semantic.dfm.local_output", f"Local SVRF output {name} is not defined by the body", node)
         program = ast.Program(statements=node.body)
         nested = type(self)(self.filename, self.strict, table, annotate_expression_contexts(program))
+        nested.database_units = self.database_units
+        nested.preservation = self.preservation
         nested._validate_statement_list(node.body, scope)
+        via_redundancy.finish(nested)
+        finish_thickness(nested, node.body)
+        check_original_layers(nested, node.body)
+        text_selection.finish(nested, node.body)
+        nested._check_connectivity(node.body, False)
         check_fmacro_enablement(nested)
         check_macro_cycles(nested)
         self.diagnostics.extend(nested.diagnostics)
@@ -136,13 +209,7 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
                 metadata={"symbol": name},
             )
             return
-        if _normalized_scope_name(name) in self.symbol_table.local_only_references:
-            self.warning(
-                "semantic.reference.local_scope_only",
-                f"Reference {name} is only defined in local rule, macro, or property scopes elsewhere in this file",
-                node,
-                metadata={"symbol": name, "reference_context": context},
-            )
+        if self._warn_local_only(name, node, context):
             return
         if context == "scalar":
             self.warning(

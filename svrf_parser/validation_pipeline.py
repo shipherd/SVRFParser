@@ -79,7 +79,8 @@ def validate_svrf(
     if root_doc is None:
         return ValidationResult(
             False,
-            [*expansion.diagnostics, *(source_map.diagnostic(diag) for diag in parse_errors)],
+            [*expansion.diagnostics, *(diag if diag.code == "validation.empty_input" else source_map.diagnostic(diag)
+                                       for diag in parse_errors)],
             policy_summary=unresolved_policy_summary(
                 unresolved_policy,
                 manifest_source=getattr(symbol_manifest, "source", None),
@@ -159,6 +160,7 @@ def validate_svrf(
                 "validation.no_statements",
                 "Parsed file contains no statements",
                 filename=filename,
+                line=1, col=1,
                 snippet=text[:200],
             )
         )
@@ -174,29 +176,24 @@ def validate_svrf(
     total = len(program.statements)
     svrf_count = count_svrf_constructs(program.statements)
 
-    if svrf_count == 0:
+    ratio = svrf_count / total
+    if ratio < _MIN_SVRF_NODE_RATIO:
+        if svrf_count:
+            code = "validation.low_svrf_ratio"
+            message = (f"Only {svrf_count}/{total} ({ratio:.0%}) of top-level statements "
+                       f"are SVRF constructs (need >= {_MIN_SVRF_NODE_RATIO:.0%})")
+        else:
+            code = "validation.no_svrf_constructs"
+            message = ("Parsed file contains no recognizable SVRF constructs "
+                       "(e.g. LAYER, directive, rule check, CONNECT, DEVICE)")
         errors.append(
             make_diagnostic(
-                SEVERITY_ERROR,
-                "validation.no_svrf_constructs",
-                "Parsed file contains no recognizable SVRF constructs "
-                "(e.g. LAYER, directive, rule check, CONNECT, DEVICE)",
-                filename=filename,
-                snippet=text[:200],
+                SEVERITY_ERROR, code, message, filename=filename,
+                line=program.line, col=program.col, end_line=program.end_line, end_col=program.end_col,
+                start_offset=program.start_offset, end_offset=program.end_offset,
+                snippet=None if svrf_count else text[:200],
             )
         )
-    else:
-        ratio = svrf_count / total
-        if ratio < _MIN_SVRF_NODE_RATIO:
-            errors.append(
-                make_diagnostic(
-                    SEVERITY_ERROR,
-                    "validation.low_svrf_ratio",
-                    f"Only {svrf_count}/{total} ({ratio:.0%}) of top-level statements "
-                    f"are SVRF constructs (need >= {_MIN_SVRF_NODE_RATIO:.0%})",
-                    filename=filename,
-                )
-            )
 
     return ValidationResult(
         not errors,

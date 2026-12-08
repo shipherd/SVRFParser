@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 
+from .ascii_format import ascii_marker
+from .pex_syntax import thickness_span
 from .exceptions import LexerError
 from .keywords import _KEYWORD_ALIASES
-from .tokens import Token, TokenType
+from .tokens import Token, TokenType, number_value
 from .tvf import is_tvf_script
 
 TT = TokenType
@@ -21,7 +23,7 @@ _TOKEN_RE = re.compile(
   | (?P<OPERATOR>==|!=|<=|>=|\|\||&&|::)
   | (?P<NUMBER>(?!\d+(?:[A-DF-Za-df-z_]|[Ee](?![+\-]?\d)))(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+\-]?\d+)?)(?![A-Za-z_.])
   | (?P<SYMBOL>[{}\[\](),=<>+\-*/^%?:$~@!;.])
-  | (?P<IDENT>(?:[A-Za-z_][A-Za-z0-9_.]*|\d+[A-Za-z_][A-Za-z0-9_.]*)\??)
+  | (?P<IDENT>(?:[A-Za-z_]|\d+\.*[A-Za-z_])[A-Za-z0-9_.]*\??)
   | (?P<MISMATCH>.)
     """,
     re.VERBOSE | re.DOTALL,
@@ -93,8 +95,20 @@ class Lexer:
 
     def _tokenize(self):
         tvf = None
+        eq_open = eq_end = 0
+        ascii_depth, template = 0, None
         while self.pos < self.length:
             ch = self.text[self.pos]
+            if template and self.pos == template[0]:
+                offset, end = template
+                if end is None:
+                    raise LexerError("Unterminated ASCII format template", self.line, self.col, width=1)
+                line, col = self.line, self.col
+                raw = self.text[offset:end]
+                self._advance(raw)
+                self._append_token(TT.FORMAT_TEXT, raw, line, col, offset, raw=raw)
+                template = None
+                continue
             if tvf and self.pos == tvf[0]:
                 offset, end = tvf
                 if end is None:
@@ -124,6 +138,12 @@ class Lexer:
                 continue
 
             self.pos = match.end()
+            if eq_open < start_offset < eq_end:
+                if kind == "MISMATCH" and lexeme in {"&", "|"}:
+                    kind = "SYMBOL"
+                elif kind == "SYMBOL" and lexeme in {"<", ">"} and self.text.startswith(lexeme, self.pos):
+                    kind, lexeme = "OPERATOR", lexeme * 2
+                    self.pos += 1
             if kind == "NEWLINE":
                 self.line += 1
                 self.col = 1
@@ -160,6 +180,8 @@ class Lexer:
                 continue
 
             if kind == "SYMBOL":
+                if ascii_depth and lexeme in {"{", "}"}:
+                    ascii_depth, _ = ascii_marker(self.text, lexeme, start_offset, self.length, ascii_depth)
                 if lexeme == "@":
                     self._scan_rule_comment(line, col, start_offset)
                 else:
@@ -167,7 +189,7 @@ class Lexer:
                 continue
 
             if kind == "NUMBER":
-                value = float(lexeme) if ("." in lexeme or "e" in lexeme.lower()) else int(lexeme)
+                value = number_value(lexeme)
                 self._append_token(
                     TT.NUMBER,
                     value,
@@ -179,7 +201,17 @@ class Lexer:
                 continue
 
             if kind == "IDENT":
+                if eq_open < start_offset < eq_end and lexeme.endswith("?"):
+                    lexeme = lexeme[:-1]
+                    self.pos -= 1
+                    self.col -= 1
                 value = lexeme.upper()
+                if value == "PEX" and start_offset >= eq_end:
+                    extent = thickness_span(self.text, start_offset, self.length)
+                    if extent and extent[1] is not None:
+                        eq_open, eq_end = extent
+                if value == "DFM" or ascii_depth and value in {"FORMAT", "END"}:
+                    ascii_depth, template = ascii_marker(self.text, value, start_offset, self.length, ascii_depth)
                 if value == "TVF":
                     tvf = tvf_body_span(self.text, start_offset, self.length)
                 value = _KEYWORD_ALIASES.get(value, value)

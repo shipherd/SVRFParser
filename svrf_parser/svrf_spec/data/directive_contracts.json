@@ -247,6 +247,28 @@
     },
     {
       "clause_sequences": {},
+      "dialect": "DFM",
+      "family": "summary_report",
+      "keywords": [
+        "DFM",
+        "SUMMARY",
+        "REPORT"
+      ],
+      "name": "DFM SUMMARY REPORT",
+      "ordered_values": {
+        "flags": [
+          "HIER"
+        ]
+      },
+      "value_sets": {
+        "modes": [
+          "APPEND",
+          "REPLACE"
+        ]
+      }
+    },
+    {
+      "clause_sequences": {},
       "dialect": "DRC",
       "family": "summary_report",
       "keywords": [
@@ -654,9 +676,6 @@
         ]
       }
     }
-  ],
-  "generated_from": [
-    "svrf_parser.directive_contract"
   ],
   "manual_root": "$SVRF_MANUAL_ROOT",
   "schema_version": 1

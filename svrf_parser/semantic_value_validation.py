@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from . import ast
+from . import ast, net_ratio, transition_syntax
+from .property_fields import value_fields
+from .dfm_voltage import children as voltage_children
+from .geometry_measure import validate_angle
+from .measurement_fields import option_role
+from .scalar_values import constant_number
+from .expression_contexts import binary_child_contexts, unary_child_context
 from .modifiers import NamedModifier, RawModifier, as_modifier
 from .semantic_symbols import (
     _collect_statement_placeholders,
     _property_function_skipped_arg_indexes,
 )
-
-_SCALAR_BINARY_OPS = frozenset({"+", "-", "*", "/", "^", "%"})
-_SCALAR_UNARY_OPS = frozenset({"+", "-", "~"})
-
 
 _ITERATIVE_VALUE_NODES = (
     ast.BinaryOp,
@@ -56,6 +58,25 @@ class ValueValidationMixin:
                 pending.append((current.value, current.context(current_context)))
                 continue
             if isinstance(current, ast.AstNode):
+                if current_context == "ratio_value":
+                    fields = net_ratio.formula_fields(current)
+                    if fields is not None:
+                        pending.extend(reversed(fields))
+                        continue
+                    current_context = "scalar"
+                if current_context == "dfm_value":
+                    if isinstance(current,ast.DfmFormulaChoice):
+                        guards = self.symbol_table.guards
+                        for side,arm in ((True,current.then_body),(False,current.else_body)):
+                            child = scope.child((id(current),side))
+                            if not guards or guards.resolve(child.branch_path) is not None:
+                                self._validate_value(arm,child,"dfm_value")
+                        continue
+                    fields = value_fields(current)
+                    if fields is not None:
+                        pending.extend(reversed(fields))
+                        continue
+                    current_context = "literal" if isinstance(current, ast.StringLiteral) else "scalar"
                 current_context = self.expression_context_for(current, current_context)
                 if isinstance(current, ast.ErrorNode):
                     self.error(
@@ -92,24 +113,96 @@ class ValueValidationMixin:
                             metadata={"symbol": current.name},
                         )
                     continue
+                if isinstance(current, ast.DensityDimensions):
+                    pending.append((current.values, "scalar"))
+                    continue
+                if isinstance(current, ast.EdgeDirectedLayer):
+                    pending.append((current.layer, "layer"))
+                    continue
+                if isinstance(current, ast.GeometryOption):
+                    pending.extend((current.arguments[i], option_role(current,i)) for i in reversed(range(len(current.arguments))))
+                    continue
+                if isinstance(current, ast.TransitionClause):
+                    pending.extend((x, transition_syntax.role(current.kind,i,x))
+                                   for i,x in reversed(list(enumerate(current.arguments))))
+                    continue
+                if isinstance(current, ast.DefectRadius):
+                    pending.append((current.value, "scalar"))
+                    continue
+                if isinstance(current, ast.SizeRestriction):
+                    pending.extend(((current.step, "scalar"), (current.layer, "layer")))
+                    continue
+                if isinstance(current, ast.RatioInput):
+                    pending.extend(((current.scale, "ratio_value"), (current.layer, "layer")))
+                    continue
+                if isinstance(current, ast.RatioReport):
+                    pending.extend(((current.fields, "generic"), (current.destination, "literal")))
+                    continue
+                if isinstance(current, ast.RatioReportLayer):
+                    pending.extend(((current.maximum, "scalar"), (current.layer, "layer")))
+                    continue
+                if isinstance(current, ast.DfmLayerDerivation):
+                    if scope.macro_owner is not None:
+                        self.error("semantic.select.macro_derivation", "Pass a derived layer as a macro argument", current)
+                    pending.append((current.layer, "layer"))
+                    continue
+                if isinstance(current, ast.DfmSelectClause):
+                    pending.extend(((current.properties, "generic"), (current.target, "layer")))
+                    continue
+                if isinstance(current, ast.DfmPropertyDefinition):
+                    name = current.name.value
+                    if name.startswith("-") and name != "-":
+                        self.error("semantic.select.property_name", "Only the discard name may start with -", current.name)
+                    tolerance = constant_number(current.tolerance)
+                    if tolerance is not None and tolerance < 0:
+                        self.error("semantic.select.tolerance", "Absolute tolerance cannot be negative", current.tolerance)
+                    pending.extend(((current.tolerance, "scalar"), (current.constraints, "scalar"),
+                                    (current.expression, "dfm_value")))
+                    continue
+                if isinstance(current, ast.AnalyzeFormula):
+                    pending.extend(((current.constraints,"scalar"), (current.expression,"dfm_value")))
+                    continue
+                if isinstance(current, ast.DatabaseAnnotation):
+                    continue  # Both values are metadata, not symbol references.
+                if isinstance(current, (ast.VoltageLayer, ast.VoltageParameters, ast.VoltageOption)):
+                    pending.extend(reversed(list(voltage_children(current))))
+                    continue
                 if isinstance(current, ast.Constraint):
                     pending.append((current.value, "scalar"))
                     continue
                 if isinstance(current, ast.BinaryOp):
-                    child_context = "scalar" if current.op in _SCALAR_BINARY_OPS else current_context
-                    pending.append((current.right, child_context))
-                    pending.append((current.left, child_context))
+                    if current.op == "STAMP":
+                        from .offgrid import selection_layer_kind
+                        for x in (current.left,current.right):
+                            if selection_layer_kind(self,scope,x) in {"edge","error"}:
+                                self.error("semantic.stamp.layer_kind","STAMP requires original layers or derived polygons",x)
+                    left, right = binary_child_contexts(current.op, current_context, "scalar", "layer")
+                    pending.append((current.right, right))
+                    pending.append((current.left, left))
                     continue
                 if isinstance(current, ast.UnaryOp):
-                    operand_context = "scalar" if current.op in _SCALAR_UNARY_OPS else current_context
+                    if current.op == "COPY":
+                        from .offgrid import selection_layer_kind
+                        if selection_layer_kind(self,scope,current.operand) == "error":
+                            self.error("semantic.copy.layer_kind", "COPY requires an original, polygon or edge layer", current.operand)
+                    if current.op == "ANGLE":
+                        self.error("semantic.angle.constraint", "ANGLE requires an angle constraint", current)
+                    if current.op == "PUSH":
+                        from .push import validate_input
+                        validate_input(self, current.operand, scope)
+                    operand_context = unary_child_context(current.op, current_context, "scalar", "layer")
                     pending.append((current.operand, operand_context))
                     continue
                 if isinstance(current, ast.ConstrainedExpr):
+                    base = current.expr
+                    if isinstance(base, ast.UnaryOp) and base.op == "ANGLE":
+                        validate_angle(self, current)
+                        base = base.operand
                     for modifier in reversed(current.modifier_nodes):
                         pending.append((modifier, "generic"))
                     for constraint in reversed(current.constraints):
                         pending.append((constraint, "generic"))
-                    pending.append((current.expr, current_context))
+                    pending.append((base, current_context))
                     continue
                 if isinstance(current, ast.FuncCall):
                     skipped_indexes = set(_property_function_skipped_arg_indexes(current))

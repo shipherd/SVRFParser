@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from tests.helpers import parse_expr, assert_node_type
+from tests.helpers import parse_expr, assert_node_type, collect_warnings
 from svrf_parser.ast_nodes import *
 
 
@@ -53,10 +53,10 @@ class TestOffgrid(unittest.TestCase):
     def test_offgrid_basic(self):
         node = parse_expr("OFFGRID M1 (100) (50) INSIDE OF LAYER M2 ABSOLUTE")
         assert_node_type(node, DRCOp, op="OFFGRID")
-        assert len(node.operands) >= 1
-        assert "INSIDE" in node.modifiers
-        assert "OF" in node.modifiers
-        assert "LAYER" in node.modifiers
+        assert len(node.operands) == 3
+        restriction, = node.modifiers
+        assert restriction.kind == "INSIDE OF LAYER"
+        assert (restriction.arguments[0].name, restriction.arguments[1].kind) == ("M2", "ABSOLUTE")
 
 
 class TestRotate(unittest.TestCase):
@@ -96,8 +96,8 @@ class TestRectangleConstraints(unittest.TestCase):
     def test_rectangle_no_operand(self):
         """RECTANGLE == val BY == val (no operand before constraints)."""
         node = parse_expr("NOT RECTANGLE == 4.128 BY == 4.128 ORTHOGONAL ONLY")
-        # NOT is unary prefix, RECTANGLE is its operand
-        assert_node_type(node, UnaryOp, op="NOT")
+        assert_node_type(node, DRCOp, op="NOT RECTANGLE")
+        assert node.operands == []  # Semantic validation reports the missing layer.
 
     def test_rectangle_paren_constraint(self):
         """RECTANGLE with parenthesized constraint values."""
@@ -108,8 +108,8 @@ class TestRectangleConstraints(unittest.TestCase):
         """RECTANGLE with ASPECT modifier and constraint."""
         node = parse_expr("RECTANGLE M1 ASPECT > 1")
         assert_node_type(node, DRCOp, op="RECTANGLE")
-        mod_strs = [str(m) for m in node.modifiers]
-        assert "ASPECT" in mod_strs
+        aspect, = node.modifiers
+        assert aspect.kind == "ASPECT" and aspect.arguments[0].op == ">"
 
 
 class TestAbutAngle(unittest.TestCase):
@@ -134,12 +134,9 @@ class TestAbutAngle(unittest.TestCase):
 class TestPerimeter(unittest.TestCase):
     def test_perimeter_prefix(self):
         node = parse_expr("PERIMETER M1 > 5.0")
-        assert isinstance(node, ConstrainedExpr)
-        assert isinstance(node.expr, UnaryOp)
-        assert node.expr.op == "PERIMETER"
-        assert len(node.constraints) == 1
+        assert_node_type(node, DRCOp, op="PERIMETER")
+        assert node.operands[0].name == "M1"
+        assert [(c.op,c.value.value) for c in node.constraints] == [(">",5.0)]
 
     def test_perimeter_no_constraint(self):
-        node = parse_expr("PERIMETER M1")
-        assert isinstance(node, UnaryOp)
-        assert node.op == "PERIMETER"
+        self.assertEqual([d.code for d in collect_warnings("Out=PERIMETER M1")], ["parser.parse_error"])

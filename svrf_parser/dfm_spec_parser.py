@@ -165,20 +165,28 @@ class DfmSpecParserMixin:
         name = self._parse_name()
         clauses = []
         for key in ("VIASHAPE", "ENC1", "ENC2"):
-            self._skip_newlines()
-            i = self.pos
+            i = self._next_non_newline_index()
+            next_token = self.tokens[i]
+            if next_token.value != key or self._field_definition(i):
+                raise ParseError(f"Expected {key}", next_token.line, next_token.col, next_token,
+                                 recovery_end=self.pos, recovery_limit=i)
+            self.pos = i
             token = self._expect(TT.IDENT, key)
-            self._skip_newlines()
             args = []
             for _ in range(2):
                 j = self._next_non_newline_index(self.pos)
                 t = self.tokens[j]
-                if not self._can_start_expression_token(t) or t.value in {"ENC1", "ENC2"} or self._starts_line_statement_at(j):
+                qualified = t.type == TT.IDENT and self.tokens[j+1].raw in {":", "::"}
+                if (not self._can_start_expression_token(t) or self._field_definition(j)
+                        or not qualified and (t.value in {"ENC1", "ENC2"} or
+                            t.type == TT.IDENT and self._field_starts_statement(j))
+                        or j != self.pos and self._segmenter.starts_infix_line(j)):
                     break
                 self.pos = j
                 args.append(self._parse_expression(50, context="modifier"))
             if not args:
-                raise ParseError(f"{key} requires one or two dimensions", token.line, token.col, token)
+                raise ParseError(f"{key} requires one or two dimensions", token.line, token.col, token,
+                                 recovery_end=self.pos, recovery_limit=j)
             clauses.append(self._finish_node(ast.DfmClause(keywords=[key], arguments=args, **self._loc(token)), i))
         return ast.DfmSpec(kind="VIA", name=name, body=clauses, **self._loc(start))
 
@@ -213,7 +221,7 @@ class DfmSpecParserMixin:
             try:
                 tokens = Lexer(stripped[2:-2], filename=self.filename).tokens()
             except LexerError as exc:
-                raise LexerError(exc.message, line+exc.line-1, exc.col+(col-1 if exc.line == 1 else 0)) from exc
+                raise LexerError(exc.message, line+exc.line-1, exc.col+(col-1 if exc.line == 1 else 0), width=exc.width) from exc
             rebase_tokens(tokens, line, col, opening.end_offset+skip)
         else:
             eof = Token(TT.EOF, "", closing.line, closing.col, offset=closing.offset, end_offset=closing.offset)
@@ -273,20 +281,21 @@ class DfmSpecParserMixin:
             self.pos = j+1
         return ast.LocalSvrf(name, inputs, outputs, variables, body, wrapped, center, **self._loc(start))
 
-    def _dfm_spec_continuation_after(self, statement, previous=False):
+    @staticmethod
+    def _dfm_spec_effect(statement):
+        # None preserves the incoming fill context; a boolean replaces it.
         if isinstance(statement, ast.DfmSpec):
-            return statement.kind != "VIA"
+            return statement.kind not in {"VIA", "PATTERN MATCH"}
         if isinstance(statement, (ast.DfmClause, ast.Define, ast.Include)):
-            return previous
-        if isinstance(statement, ast.IfDef):
-            outcomes = []
-            for body in (statement.then_body, statement.else_body):
-                active = previous
-                for child in body:
-                    active = self._dfm_spec_continuation_after(child, active)
-                outcomes.append(active)
-            return any(outcomes)
+            return None
         return False
+
+    @staticmethod
+    def _merge_dfm_effects(left, right):
+        # Continuations are possible if either branch leaves a specification open.
+        if left is True or right is True:
+            return True
+        return False if left is False and right is False else None
 
     def _dfm_fill_clause_head_at(self, index, mode="dfm_fill"):
         for head in (_MAT_HEADS if mode == "dfm_mat" else _CLAUSE_HEADS):

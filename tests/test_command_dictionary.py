@@ -1,8 +1,9 @@
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from coverage_analysis import inventory
+from coverage_analysis import inventory, selection_line
 from svrf_parser import ast, parse, validate_svrf
 from svrf_parser.command_dictionary import COMMANDS, TOPICS
 from svrf_parser.printer import SvrfPrinter
@@ -10,23 +11,95 @@ from svrf_parser.svrf_spec.dictionary_source import build_dictionary, dictionary
 
 
 class CommandDictionaryTests(unittest.TestCase):
+    def test_selection_summary_uses_only_eligible_items(self):
+        self.assertEqual(selection_line("Topics", 1, 3), "Topics: 1/3 (33.3%); 2 not selected")
+        self.assertEqual(selection_line("Blocks", 0, 0), "Blocks: 0/0 (n/a); 0 not selected")
+
     def checked(self, text):
         tree = parse(text, strict=True)
         again = parse(SvrfPrinter().emit(tree), strict=True)
         self.assertEqual(tree.to_dict(False), again.to_dict(False))
         return tree.statements
 
+    def test_precision_arity_values_and_named_inputs(self):
+        with patch.dict(os.environ, {"svrf_test_units": " 1000 ", "SVRF_TEST_ZERO": "0"}):
+            for tail in ("0.5", "+2", "2 1000", "2\n 1000", "${svrf_test_units} 2", "$svrf_test_units", "svrf_test_units"):
+                with self.subTest(valid=tail):
+                    source = "PRECISION " + tail + "\nLAYER NEXT 2"
+                    node, layer = self.checked(source)
+                    self.assertEqual(layer.name, "NEXT")
+                    self.assertTrue(validate_svrf(source, strict=True, follow_includes=False).valid)
+                    if "svrf_test_units" in tail:
+                        self.assertNotIn('"', SvrfPrinter().emit(node))
+            for tail, code in (("", "missing_argument"), ("2 3 4", "argument_shape"), ("0", "invalid_value"),
+                               ("-1", "invalid_value"), ("1 2.5", "invalid_value"), ("SVRF_TEST_ZERO", "invalid_value")):
+                result = validate_svrf("PRECISION " + tail, strict=True, follow_includes=False)
+                self.assertEqual([d.code for d in result.errors], ["semantic.directive." + code])
+
+    def test_new_directive_vs_multiline_precision_head(self):
+        nodes = self.checked("TEXT DEPTH PRIMARY\n\nPRECISION 100\nLAYOUT\n PRECISION 200\n"
+                             "DRC RESULTS DATABASE\n PRECISION 2 400\nVARIABLE SCALE_X 1\nEXCLUDE SKEW A B")
+        self.assertEqual([(n.keywords, n.arguments) for n in nodes[:4]], [
+            (["TEXT", "DEPTH", "PRIMARY"], []), (["PRECISION"], [100]),
+            (["LAYOUT", "PRECISION"], [200]), (["DRC", "RESULTS", "DATABASE", "PRECISION"], [2, 400])])
+        self.assertEqual([v.value for v in nodes[4].values], [1])
+        self.assertEqual((nodes[5].keywords, nodes[5].arguments), (["EXCLUDE", "SKEW"], ["A", "B"]))
+
+    def test_layer_directory_preserves_one_filename_without_opening_it(self):
+        for value, filename in (('"space dir"', "space dir"), ("./Mixed/dir", "./Mixed/dir"),
+                                ("${ROOT}/LayerCache", "${ROOT}/LayerCache"), ("LAYOUT/folder", "LAYOUT/folder")):
+            source = "LAYER DIRECTORY\n " + value + "\nLAYER NEXT 2"
+            directory, following = self.checked(source)
+            self.assertEqual((directory.arguments, following.name), ([filename], "NEXT"))
+            self.assertTrue(validate_svrf(source, strict=True, follow_includes=False).valid)
+        for tail, code in (("", "missing_argument"), ('""', "invalid_value"), ('"one" "two"', "argument_shape")):
+            result = validate_svrf("LAYER DIRECTORY " + tail, strict=True, follow_includes=False)
+            self.assertEqual([d.code for d in result.errors], ["semantic.directive." + code])
+
+    def test_cell_name_directives_are_not_geometry_operations(self):
+        for head in ("PUSH CELL", "EXPAND CELL", "FLATTEN CELL", "FLATTEN INSIDE CELL"):
+            src = head+'\n  MixedCase 0012\n ${MyCells} "Block*" Dot.Name\nNext = PUSH Metal'
+            directive, assignment = self.checked(src)
+            self.assertEqual((directive.keywords, directive.arguments), (head.split(), ["MixedCase", "0012", '${MyCells}', "Block*", "Dot.Name"]))
+            self.assertEqual(assignment.expression.op, "PUSH")
+            self.assertIn('MixedCase 0012 ${MyCells} "Block*" Dot.Name', SvrfPrinter().emit(directive))
+            for tail, code in (("", "missing_argument"), (' ""', "invalid_value"), (" Raw*", "invalid_value")):
+                d, = validate_svrf(head+tail, follow_includes=False).diagnostics
+                self.assertEqual(d.code, "semantic.directive."+code)
+        a, b, rule = self.checked('EXPAND CELL TEXT Mixed\n primary lvs_supply\nEXPAND CELL TEXT A "LVS_SUPPLY"\n'
+                                  'RULE1 { EXPAND EDGE M INSIDE BY 2 }')
+        self.assertEqual((a.keywords, a.arguments, b.arguments),
+                         (["EXPAND", "CELL", "TEXT"], ["Mixed", "PRIMARY", "LVS_SUPPLY"], ["A", "LVS_SUPPLY"]))
+        self.assertEqual(rule.body[0].op, "EXPAND EDGE")
+        for tail in ("A LVS_SUPPLY", 'A B "LVS_SUPPLY"', "A B C", "A B LVS_SUPPLY D"):
+            d, = validate_svrf("EXPAND CELL TEXT "+tail, follow_includes=False).diagnostics
+            self.assertEqual(d.code, "semantic.directive.argument_shape")
+
+    def test_svrf_property_preserves_case_sensitive_names(self):
+        src = ('SVRF PROPERTY\n DesignTag\n super prop 0 -1.5 2 "sTr Value"\n'
+               'SVRF PROPERTY 0012 "SUPER"\nLAYER Next 7')
+        a, b, layer = self.checked(src)
+        self.assertEqual(a.arguments, ["DesignTag", "SUPER", "prop", 0, -1.5, 2, "sTr Value"])
+        self.assertEqual((b.arguments, layer.name), (["0012", "SUPER"], "NEXT"))
+        self.assertEqual(SvrfPrinter().emit(b), 'SVRF PROPERTY 0012 "SUPER"')
+        self.assertTrue(validate_svrf(src, strict=True, follow_includes=False).valid)
+        for tail, code in (("", "missing_argument"), ("Name", "missing_argument"),
+                           ("Name exact", "missing_argument"), ('"" Name', "invalid_value")):
+            d, = validate_svrf("SVRF PROPERTY "+tail, follow_includes=False).diagnostics
+            self.assertEqual(d.code, "semantic.directive."+code)
+
     def test_all_closed_keyword_forms(self):
         for cmd in COMMANDS.values():
             if cmd.forms is None:
                 continue
+            context = 'SOURCE PATH "Design"\n' if cmd.name == "SOURCE SYSTEM" else ""
             for form in cmd.forms:
                 source = " ".join((cmd.name, *form))
                 with self.subTest(source=source):
                     self.assertEqual(len(parse(source, strict=True).statements), 1)
-                    self.assertTrue(validate_svrf(source, follow_includes=False).valid)
+                    self.assertTrue(validate_svrf(context + source, follow_includes=False).valid)
             with self.subTest(invalid=cmd.name):
-                report = validate_svrf(cmd.name + " INVALID_OPTION", follow_includes=False)
+                report = validate_svrf(context + cmd.name + " INVALID_OPTION", follow_includes=False)
                 self.assertFalse(report.valid)
 
     def test_documented_required_positionals_reject_empty_input(self):
@@ -92,16 +165,18 @@ class CommandDictionaryTests(unittest.TestCase):
 
     def test_property_ternaries_distinguish_names_from_branch_separators(self):
         out, = self.checked("X = DFM PROPERTY A [ -= (P > 0) ? F(P) - Q :\n (P > 1) ? Q - R : S ] > 0")
-        self.assertEqual(out.expression.modifiers[0].expr.op, "?:")
+        field, = out.expression.modifiers
+        self.assertEqual((field.name.value, field.expression.op, field.constraints[0].op), ("-", "?:", ">"))
         out, = self.checked("X = N ? GROUP:VALUE : OTHER")
         self.assertEqual(out.expression.right.left.name, "GROUP:VALUE")
 
     def test_lvs_bracket_after_parenthesized_argument_does_not_lose_tokens(self):
-        a, = self.checked("LVS REDUCE PART (model) PARALLEL YES [\n TOLERANCE w 0\n value = fn(w)\n]")
-        self.assertEqual(a.arguments[-1], "[ TOLERANCE W 0 VALUE = FN ( W ) ]")
+        body = "[\n TOLERANCE w 0\n value = fn(w)\n]"
+        a, = self.checked("LVS REDUCE PART (model) PARALLEL YES "+body)
+        self.assertEqual(a.arguments[-1], body)
 
     def test_operation_and_similarly_named_statement(self):
-        a, b, rule = self.checked('X = DFM PATTERN MATCH A B\nDFM PATTERN MATCH REPORT A "out.rdb"\n'
+        a, b, rule = self.checked('X = DFM PATTERN MATCH UNMERGED A BBOX_MARKER\nDFM PATTERN MATCH REPORT A "out.rdb"\n'
                                   'R { DFM SELECT BY NET A B }')
         self.assertEqual((a.expression.op, b.keywords[-1], rule.body[0].op),
                          ("DFM PATTERN MATCH", "REPORT", "DFM SELECT BY NET"))

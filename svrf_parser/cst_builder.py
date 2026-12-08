@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .clause_cst import (
     DelimitedGroupClause,
     KeywordRunClause,
@@ -10,15 +12,30 @@ from .clause_cst import (
     OperandClause,
     ScalarClause,
     StatementClauseCst,
+    TypedDirectiveCst,
 )
+from . import layout_inputs
+from .command_dictionary import match_tokens
 from .exceptions import ParseError
 from .keywords import _CONNECT_OPTIONS
 from .modifiers import QuotedScalar
 from .name_syntax import name_from_span, scan_name_end
+from .rule_groups import fields as group_fields
 from .statement_cst import StatementCst
-from .tokens import TokenType
+from .tokens import TokenType, verbatim_tokens
 
 TT = TokenType
+
+
+def _connect_option(tokens, i, end):
+    if i >= end or tokens[i].type != TT.IDENT or tokens[i].value not in _CONNECT_OPTIONS:
+        return None
+    j = i+1
+    while j < end and tokens[j].type == TT.NEWLINE:
+        j += 1
+    if j < end and tokens[j].type == TT.SYMBOL and tokens[j].value in {":", "::"}:
+        return None
+    return tokens[i].value
 
 _OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 _SCALAR_SYMBOLS = frozenset({"+", "-", "*", "/", "%", "?", ":", ",", "."})
@@ -45,18 +62,43 @@ _PARSE_KIND_MODIFIER_STARTERS = {
 
 
 class ClauseCstBuilder:
-    def __init__(self, tokens):
+    def __init__(self, tokens, source_text=""):
         self.tokens = tokens
         self.length = len(tokens)
+        self.source_text = source_text
+        self._field_cursor = None
 
     def build(self, statement_cst: StatementCst) -> StatementClauseCst:
+        typed = None
+        if statement_cst.parse_kind == "directive" and statement_cst.head_words[:1] in (("LAYOUT",), ("SOURCE",)):
+            hit = match_tokens(self.tokens, statement_cst.start)
+            if hit and (tuple(hit[0].name.split()) in layout_inputs.HEADS or
+                        hit[0].name.startswith("LAYOUT PATH ") or tuple(hit[0].name.split()) in layout_inputs.SYSTEMS):
+                # Reuse the token stream and its indexes. Generic operand clauses fold
+                # case and can end before a filename on a continuation line.
+                if self._field_cursor is None:
+                    from .parser import Parser
+                    self._field_cursor = Parser(self.tokens, source_text=self.source_text)
+                cursor = self._field_cursor
+                cursor.pos = statement_cst.start
+                typed = cursor._finish_node(cursor._parse_dictionary_directive(*hit), statement_cst.start)
+                statement_cst = replace(statement_cst, end=cursor.pos)
         header_clauses = list(self._build_header_clauses(statement_cst))
         body_start = self._body_start(statement_cst)
         body_end = self._body_end(statement_cst, body_start)
 
         parse_kind = self._parse_kind(statement_cst)
-        if parse_kind in {"connect", "sconnect"}:
-            body_clauses = tuple(self._connect_clauses(body_start, body_end))
+        if parse_kind == "group":
+            entries = list(group_fields(self.tokens, body_start, body_end))
+            if entries:
+                values, spans = zip(*entries)
+                body_clauses = (OperandClause(spans[0][0], spans[-1][1], values, spans),)
+            else:
+                body_clauses = ()
+        elif parse_kind in {"connect", "sconnect"}:
+            body_clauses = tuple(self._connect_clauses(body_start, body_end, soft=parse_kind == "sconnect"))
+        elif parse_kind == "attach":
+            body_clauses = tuple(self._attach_clauses(body_start, body_end))
         elif parse_kind in {"rule_check", "property_block"}:
             body_clauses = self._build_block_body_clauses(
                 parse_kind,
@@ -72,21 +114,49 @@ class ClauseCstBuilder:
                 )
             )
 
+        if parse_kind == "directive":
+            body_clauses = tuple(replace(c, source_text=verbatim_tokens(self.tokens,c.start,c.end,self.source_text))
+                                 if isinstance(c,DelimitedGroupClause) and c.open_symbol == "[" else c
+                                 for c in body_clauses)
+        if typed is not None:
+            return TypedDirectiveCst(statement_cst, tuple(header_clauses), tuple(body_clauses), typed)
         return StatementClauseCst(
             statement=statement_cst,
             header_clauses=tuple(header_clauses),
             body_clauses=tuple(body_clauses),
         )
 
-    def _connect_clauses(self, start, end):
+    def _attach_clauses(self, start, end):
+        i = self._next_non_newline_index(start)
+        names, spans = [], []
+        while i < end:
+            following = scan_name_end(self.tokens, i, end)
+            if following is None or len(names) == 2:
+                t = self.tokens[i]
+                raise ParseError("Expected two ATTACH layer operands", t.line, t.col, t)
+            names.append(name_from_span(self.tokens, i, following))
+            spans.append((i, following))
+            i = following
+        if names:
+            yield OperandClause(start, end, tuple(names), tuple(spans))
+
+    def _connect_clauses(self, start, end, *, soft):
         idx = self._next_non_newline_index(start)
-        run_start, layers = idx, []
+        run_start, layers, spans = idx, [], []
+        seen = set()
+        count = 0
         while idx < end:
             token = self.tokens[idx]
-            option = token.value if token.type == TT.IDENT and token.value in _CONNECT_OPTIONS else None
+            option = _connect_option(self.tokens, idx, end)
+            if option:
+                if option in seen:
+                    raise ParseError("Duplicate connectivity option "+option, token.line, token.col, token)
+                seen.add(option)
+            elif seen and (soft or seen != {"BY"}):
+                raise ParseError("Unexpected layer after connectivity option", token.line, token.col, token)
             if option and layers:
-                yield OperandClause(run_start, idx, tuple(layers))
-                layers = []
+                yield OperandClause(run_start, idx, tuple(layers), tuple(spans))
+                layers, spans = [], []
             argument = self._next_non_newline_index(idx + 1) if option else idx
             if option == "ABUT":
                 if argument >= end or self.tokens[argument].type != TT.IDENT or self.tokens[argument].value != "ALSO":
@@ -95,19 +165,26 @@ class ClauseCstBuilder:
                 idx = self._next_non_newline_index(argument + 1)
                 continue
             following = scan_name_end(self.tokens, argument, end)
-            if following is None:
+            if following is None or option and _connect_option(self.tokens, argument, end):
                 bad = self.tokens[argument] if argument < end else token
                 raise ParseError("Expected a name", bad.line, bad.col, bad)
-            name = name_from_span(self.tokens, argument, following)
+            if option == "BY" and count < 2:
+                raise ParseError("Expected at least two layers before BY", token.line, token.col, token)
+            name = name_from_span(self.tokens, argument, following, preserve_case=option == "LINK")
+            if not name:
+                bad = self.tokens[argument]
+                raise ParseError("Expected a nonempty connectivity name", bad.line, bad.col, bad)
             if option:
                 yield ModifierClause(idx, following, (option, name))
             else:
                 if not layers:
                     run_start = idx
                 layers.append(name)
+                spans.append((argument, following))
+                count += 1
             idx = following
         if layers:
-            yield OperandClause(run_start, idx, tuple(layers))
+            yield OperandClause(run_start, idx, tuple(layers), tuple(spans))
 
     def _build_header_clauses(self, statement_cst):
         if statement_cst.head is not None:
@@ -328,5 +405,5 @@ class ClauseCstBuilder:
         return idx
 
 
-def build_statement_clause_cst(tokens, statement_cst):
-    return ClauseCstBuilder(tokens).build(statement_cst)
+def build_statement_clause_cst(tokens, statement_cst, source_text=""):
+    return ClauseCstBuilder(tokens, source_text).build(statement_cst)

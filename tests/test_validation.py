@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import unittest
 from pathlib import Path
-import shutil
+from tempfile import TemporaryDirectory
 
 from svrf_parser import parse, parse_with_diagnostics, validate_svrf, validate_svrf_file
 from svrf_parser.diagnostic_postprocess import undefined_symbol_name
@@ -19,6 +18,22 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "includes"
 
 
 class ValidationTests(unittest.TestCase):
+    def test_empty_and_comments_only_diagnostics_point_to_file_start(self):
+        for source, code in (("", "empty_input"), (" \r\n", "empty_input"),
+                             ("// header\r\n /* notes */\r\n", "no_statements")):
+            diag, = validate_svrf(source, strict=True, follow_includes=False).errors
+            self.assertEqual(diag.code, "validation." + code)
+            self.assertEqual((diag.line, diag.col, diag.end_line, diag.end_col, diag.start_offset, diag.end_offset),
+                             (1, 1, 1, 1, 0, 0))
+
+    def test_strict_parse_error_covers_the_offending_token_or_eof(self):
+        for source, target in (("// header\r\nX = (A unexpected)", "unexpected"), ("X = (A", "")):
+            diag, = validate_svrf(source, strict=True, follow_includes=False).errors
+            start = source.index(target) if target else len(source)
+            self.assertEqual((diag.code, diag.start_offset, diag.end_offset),
+                             ("validation.parse_error", start, start + len(target)))
+            self.assertEqual(diag.end_col - diag.col, len(target))
+
     def test_parse_with_diagnostics_returns_structured_diagnostics(self):
         tree, warnings = parse_with_diagnostics("X =\n")
         self.assertIsInstance(tree, Program)
@@ -269,7 +284,7 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(result.valid)
         self.assertEqual([], result.errors)
 
-    def test_validate_dfm_property_source_placeholders_from_property_functions(self):
+    def test_property_function_does_not_declare_a_missing_input(self):
         text = (
             "LAYER BASE 1\n"
             "TMP = DFM PROPERTY BASE NET_VOL_ASSIGN NODAL MULTI\n"
@@ -277,8 +292,10 @@ class ValidationTests(unittest.TestCase):
             "  [MIN_VOL = PROPERTY(NET_VOL_ASSIGN, min_vol)]\n"
         )
         result = validate_svrf(text, strict=True)
-        self.assertTrue(result.valid)
-        self.assertEqual([], result.errors)
+        self.assertFalse(result.valid)
+        self.assertEqual({(d.code, text[d.start_offset:d.end_offset]) for d in result.errors},
+                         {("semantic.reference.undefined", "NET_VOL_ASSIGN")})
+        self.assertFalse(validate_svrf("LAYER NET_VOL_ASSIGN 2\n"+text, strict=True).diagnostics)
 
     def test_validate_dfm_text_property_number_name_placeholder(self):
         text = (
@@ -290,17 +307,13 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(result.valid)
         self.assertEqual([], result.errors)
 
-    def test_validate_dfm_rdb_names_do_not_emit_unknown_reference_warnings(self):
-        result = validate_svrf(
-            "RULE1 {\n  DFM RDB BAD_CHIP DTCD.R.9.1.TCDDMY_ALL NOEMPTY\n}\n",
-            strict=True,
-        )
-        self.assertTrue(result.valid)
-        self.assertEqual([], result.errors)
-        self.assertNotIn(
-            "semantic.reference.undefined",
-            {diag.code for diag in result.warnings},
-        )
+    def test_validate_dfm_rdb_checks_input_not_filename(self):
+        text = 'R { DFM RDB Absent Mixed.out NOEMPTY }'
+        result = validate_svrf(text, strict=True, follow_includes=False)
+        self.assertFalse(result.valid)
+        error, = result.diagnostics
+        self.assertEqual((error.code, text[error.start_offset:error.end_offset]), ("semantic.reference.undefined", "Absent"))
+        self.assertTrue(validate_svrf("LAYER Absent 1\n" + text, strict=True, follow_includes=False).valid)
 
     def test_validate_accepts_single_layer_connect_used_by_samples(self):
         result = validate_svrf("LAYER DOP_M0 1\nCONNECT DOP_M0\n", strict=True)
@@ -409,11 +422,8 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual("LOCAL_TMP", undefined_symbol_name(diagnostic))
 
     def test_validate_reclassifies_unknown_reference_as_companion_candidate(self):
-        root = Path(__file__).resolve().parent / f"tmp_companion_symbol_{os.getpid()}"
-        if root.exists():
-            shutil.rmtree(root, ignore_errors=True)
-        root.mkdir()
-        try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
             (root / "main.svrf").write_text("TMP = EXTERNAL_NET\n", encoding="utf-8")
             (root / "setup.ant").write_text("EXTERNAL_NET", encoding="utf-8")
             result = validate_svrf_file(root / "main.svrf", strict=False)
@@ -435,36 +445,24 @@ class ValidationTests(unittest.TestCase):
             )
             self.assertEqual("EXTERNAL_NET", diagnostic.metadata["symbol"])
             self.assertEqual("EXTERNAL_NET", undefined_symbol_name(diagnostic))
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
 
     def test_validate_reclassifies_any_regular_sibling_file_as_companion_candidate(self):
         companion_names = ("setup.13a", "setup.15a", "setup.custom", "setup")
         for companion_name in companion_names:
-            with self.subTest(companion_name=companion_name):
-                safe_name = companion_name.replace(".", "_")
-                root = Path(__file__).resolve().parent / f"tmp_companion_file_{os.getpid()}_{safe_name}"
-                if root.exists():
-                    shutil.rmtree(root, ignore_errors=True)
-                root.mkdir()
-                try:
-                    (root / "main.svrf").write_text("TMP = ANT_SYMBOL\n", encoding="utf-8")
-                    (root / companion_name).write_text("ANT_SYMBOL", encoding="utf-8")
-                    result = validate_svrf_file(root / "main.svrf", strict=False)
+            with self.subTest(companion_name=companion_name), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "main.svrf").write_text("TMP = ANT_SYMBOL\n", encoding="utf-8")
+                (root / companion_name).write_text("ANT_SYMBOL", encoding="utf-8")
+                result = validate_svrf_file(root / "main.svrf", strict=False)
 
-                    self.assertTrue(result.valid)
-                    codes = {diag.code for diag in result.warnings}
-                    self.assertIn("semantic.reference.companion_candidate", codes)
-                    self.assertNotIn("semantic.reference.external_candidate", codes)
-                finally:
-                    shutil.rmtree(root, ignore_errors=True)
+                self.assertTrue(result.valid)
+                codes = {diag.code for diag in result.warnings}
+                self.assertIn("semantic.reference.companion_candidate", codes)
+                self.assertNotIn("semantic.reference.external_candidate", codes)
 
     def test_validate_reclassifies_unknown_reference_as_external_candidate(self):
-        root = Path(__file__).resolve().parent / f"tmp_external_symbol_{os.getpid()}"
-        if root.exists():
-            shutil.rmtree(root, ignore_errors=True)
-        root.mkdir()
-        try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
             (root / "main.svrf").write_text("TMP = RUNTIME_LAYER\n", encoding="utf-8")
             result = validate_svrf_file(root / "main.svrf", strict=False)
             self.assertTrue(result.valid)
@@ -479,15 +477,10 @@ class ValidationTests(unittest.TestCase):
             self.assertIn("RUNTIME_LAYER", message)
             self.assertIn("omitted include", message)
             self.assertIn("tool runtime global", message)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
 
     def test_validate_practical_policy_dedupes_repeated_unresolved_symbols(self):
-        root = Path(__file__).resolve().parent / f"tmp_practical_dedupe_{os.getpid()}"
-        if root.exists():
-            shutil.rmtree(root, ignore_errors=True)
-        root.mkdir()
-        try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
             (root / "main.svrf").write_text("TMP1 = RUNTIME_LAYER\nTMP2 = RUNTIME_LAYER\n", encoding="utf-8")
             result = validate_svrf_file(
                 root / "main.svrf",
@@ -506,15 +499,10 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(1, result.policy_summary.deduped_unresolved_count)
             self.assertEqual(0, result.policy_summary.manifest_resolved_count)
             self.assertEqual(1, result.policy_summary.remaining_unresolved_count)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
 
     def test_validate_practical_policy_uses_symbol_manifest(self):
-        root = Path(__file__).resolve().parent / f"tmp_practical_manifest_{os.getpid()}"
-        if root.exists():
-            shutil.rmtree(root, ignore_errors=True)
-        root.mkdir()
-        try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
             (root / "main.svrf").write_text(
                 "LAYER M1 1\nTMP1 = EXTERNAL_NET\nTMP2 = SIZE M1 BY LAYER_THICKNESS_M0\n",
                 encoding="utf-8",
@@ -539,8 +527,6 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(0, result.policy_summary.remaining_unresolved_count)
             self.assertIn("LAYER_THICKNESS_M0", result.policy_summary.manifest_resolved_symbols)
             self.assertIn("EXTERNAL_NET", result.policy_summary.manifest_resolved_symbols)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
 
     def test_validate_strict_policy_ignores_manifest_suppression(self):
         manifest = {"external_symbols": ["EXTERNAL_NET"]}
@@ -557,11 +543,8 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(0, result.policy_summary.manifest_resolved_count)
 
     def test_validate_practical_policy_respects_manifest_file_globs(self):
-        root = Path(__file__).resolve().parent / f"tmp_manifest_glob_{os.getpid()}"
-        if root.exists():
-            shutil.rmtree(root, ignore_errors=True)
-        root.mkdir()
-        try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
             target = root / "main.svrf"
             target.write_text("TMP = EXTERNAL_NET\n", encoding="utf-8")
             manifest = {
@@ -595,8 +578,6 @@ class ValidationTests(unittest.TestCase):
             self.assertTrue(result.valid)
             self.assertEqual([], result.warnings)
             self.assertEqual(1, result.policy_summary.manifest_resolved_count)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
 
     def test_validate_file_invalid_policy_returns_validation_result(self):
         target = Path(__file__).resolve().parent / "missing_policy_target.svrf"
@@ -834,8 +815,8 @@ class ValidationTests(unittest.TestCase):
             "DRC MAGNIFY RESULTS X 0.5 PLACE\n": "semantic.directive.invalid_value",
             "DRC MAGNIFY RESULTS X 0.5 X 2\n": "semantic.directive.invalid_value",
             "DRC MAXIMUM RESULTS ESTIMATE\n": "semantic.directive.argument_shape",
-            "DRC MAXIMUM RESULTS FOO\n": "semantic.directive.invalid_value",
-            "ERC MAXIMUM RESULTS FOO\n": "semantic.directive.invalid_value",
+            "DRC MAXIMUM RESULTS FOO\n": "semantic.reference.scalar_undefined",
+            "ERC MAXIMUM RESULTS FOO\n": "semantic.reference.scalar_undefined",
         }
         for text, code in cases.items():
             with self.subTest(text=text):
@@ -931,11 +912,8 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("validation.include.cycle", {diag.code for diag in result.errors})
 
     def test_validate_file_handles_deep_include_chain_iteratively(self):
-        root = Path(__file__).resolve().parent / f"tmp_include_chain_{os.getpid()}"
-        if root.exists():
-            shutil.rmtree(root, ignore_errors=True)
-        root.mkdir()
-        try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
             depth = 1100
             for idx in range(depth):
                 lines = [f"LAYER M{idx} {idx + 1}\n"]
@@ -946,8 +924,6 @@ class ValidationTests(unittest.TestCase):
             result = validate_svrf_file(root / "f0.svrf", strict=True, run_directory=root)
             self.assertTrue(result.valid)
             self.assertEqual([], result.errors)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

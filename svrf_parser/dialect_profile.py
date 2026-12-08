@@ -304,8 +304,9 @@ def iter_program_profile_matches(program):
         if entry is not None:
             yield entry, node
 
-        if isinstance(node, ast.Directive):
-            entry = DIALECT_PROFILE_REGISTRY.match_directive(_directive_match_words(node))
+        if isinstance(node, (ast.Directive, ast.PexThickness)):
+            words = ("PEX", "THICKNESS") if isinstance(node, ast.PexThickness) else _directive_match_words(node)
+            entry = DIALECT_PROFILE_REGISTRY.match_directive(words)
             if entry is not None:
                 yield entry, node
 

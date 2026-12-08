@@ -12,10 +12,14 @@ from .clause_cst import (
     OperandClause,
     ScalarClause,
     StatementClauseCst,
+    TypedDirectiveCst,
 )
 
 
 def normalize_statement_clause_cst(clause_cst: StatementClauseCst):
+    if isinstance(clause_cst, TypedDirectiveCst):
+        from copy import deepcopy
+        return deepcopy(clause_cst.directive)
     parse_kind = clause_cst.parse_kind
     if parse_kind == "directive":
         return _normalize_directive(clause_cst)
@@ -62,7 +66,7 @@ def normalize_property_block_clause_shell(clause_cst: StatementClauseCst, *, bod
 def rule_check_name_from_clause_cst(clause_cst: StatementClauseCst):
     for clause in clause_cst.header_clauses:
         if isinstance(clause, OperandClause) and clause.values:
-            return str(clause.values[0])
+            return clause.values[0]
     return ""
 
 
@@ -103,7 +107,7 @@ def _normalize_group(clause_cst):
     values = list(getattr(clause, "values", ()))
     if not values:
         return ast.Group(name="", members=[])
-    return ast.Group(name=str(values[0]), members=[str(value) for value in values[1:]])
+    return ast.Group(name=values[0], members=values[1:])
 
 
 def _normalize_connect(clause_cst):
@@ -278,6 +282,8 @@ def _normalize_directive_clause_values(clause):
     if isinstance(clause, ScalarClause):
         return list(clause.values)
     if isinstance(clause, DelimitedGroupClause):
+        if clause.source_text is not None:
+            return [clause.source_text]
         return [_render_delimited_group(clause)]
     if isinstance(clause, (OperandClause, ModifierClause, OpaqueEmbeddedLanguageChunk)):
         return [str(value) for value in clause.values]

@@ -42,7 +42,7 @@ class NumericGrammarTests(unittest.TestCase):
             "VARIABLE X 2 * 3 ^ 2\n"
         )
         self.assertEqual([], warnings)
-        dfm_expr = tree.statements[0].expression.modifiers[0].right
+        dfm_expr = tree.statements[0].expression.modifiers[0].expression
         self.assertEqual("*", dfm_expr.op)
         self.assertEqual("^", dfm_expr.right.op)
         self.assertEqual("^", tree.statements[1].values[0].op)
@@ -74,7 +74,9 @@ class OperationBoundaryTests(unittest.TestCase):
                 self.assertEqual([], warnings)
                 rule = tree.statements[-1]
                 self.assertEqual(2, len(rule.body))
-                self.assertIsInstance(rule.body[-1], ast.ConstrainedExpr)
+                self.assertIsInstance(rule.body[-1], ast.ConstrainedExpr if operation == "ANGLE" else ast.DRCOp)
+                if operation != "ANGLE":
+                    self.assertEqual((rule.body[-1].op, rule.body[-1].operands[0].name), (operation, "M1"))
                 self.assertTrue(validate_svrf(text, strict=True).valid)
 
     def test_measurement_constraints_can_still_continue_modifiers(self):
@@ -82,7 +84,7 @@ class OperationBoundaryTests(unittest.TestCase):
         tree, warnings = parse_with_diagnostics(text)
         self.assertEqual([], warnings)
         self.assertEqual(2, len(tree.statements[0].body))
-        self.assertIn("LENGTH", tree.statements[0].body[0].expression.modifiers)
+        self.assertEqual(["ANGLE1", "WITH LENGTH"], [o.kind for o in tree.statements[0].body[0].expression.modifiers])
 
     def test_namespaced_keyword_is_a_layer_reference(self):
         text = "LAYER M1 1\nR { DRC:1 NOT INTERACT M1 }\n"
@@ -178,7 +180,7 @@ class SymbolContractTests(unittest.TestCase):
         self.assertIn("semantic.connect.too_few_layers", {d.code for d in result.errors})
 
     def test_sconnect_syntax_variants(self):
-        layers = "LAYER M1 1\nLAYER M2 2\nLAYER VIA 3\n"
+        layers = "LAYER M1 1\nLAYER M2 2\nLAYER VIA 3\nCONNECT M1\n"
         for statement in ("SCONNECT M1 M2 LINK VDD ABUT ALSO", "SCONNECT M1 M2 BY VIA LINK VDD"):
             self.assertValid(layers + statement + "\n")
         result = validate_svrf(layers + "SCONNECT M1 M2 BY VIA ABUT ALSO\n", strict=True)
@@ -187,7 +189,7 @@ class SymbolContractTests(unittest.TestCase):
         self.assertIn("semantic.connect.invalid_layer_count", {d.code for d in result.errors})
 
     def test_sconnect_lower_layer_limit(self):
-        layers = "LAYER U 1\nLAYER VIA 2\n" + "".join(f"LAYER L{i} {i + 3}\n" for i in range(33))
+        layers = "LAYER U 1\nCONNECT U\nLAYER VIA 2\n" + "".join(f"LAYER L{i} {i + 3}\n" for i in range(33))
         for count in (32, 33):
             with self.subTest(count=count):
                 result = validate_svrf(layers + "SCONNECT U " + " ".join(f"L{i}" for i in range(count)) + " BY VIA\n", strict=True)

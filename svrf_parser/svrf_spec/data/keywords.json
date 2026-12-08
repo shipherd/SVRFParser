@@ -96,7 +96,6 @@
       "unary_op"
     ],
     "DRAWN": [
-      "directive_head",
       "drc_modifier",
       "expr_starter"
     ],
@@ -369,7 +368,8 @@
       "directive_head"
     ],
     "TDDRC": [
-      "directive_head"
+      "drc_op",
+      "expr_starter"
     ],
     "TEXT": [
       "directive_head"

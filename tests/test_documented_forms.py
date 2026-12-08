@@ -129,12 +129,18 @@ class DocumentedForms(unittest.TestCase):
 
     def test_pending_geometry_stops_at_rule_and_conditional(self):
         src = "OUT = GROW TOP BY 2\nCHECK_X { COPY B }\nLAYER NEXT 4"
-        out, rule, following = parse(src, strict=True).statements
-        self.assertEqual((out.expression.operands, rule.name, following.name), ([], "CHECK_X", "NEXT"))
-        branch, following = parse("#IFDEF TEST\nOUT = GROW TOP BY 2\n#ELSE\nOUT = COPY A\n#ENDIF\nLAYER NEXT 4",
-                                  strict=True).statements
-        self.assertEqual((branch.then_body[0].expression.operands, branch.else_body[0].expression.op,
-                          following.name), ([], "COPY", "NEXT"))
+        with self.assertRaises(ParseError):
+            parse(src, strict=True)
+        tree, ds = parse_with_diagnostics(src)
+        out, rule, following = tree.statements
+        self.assertEqual((len(ds), type(out).__name__, rule.name, following.name), (1, "ErrorNode", "CHECK_X", "NEXT"))
+        text = "#IFDEF TEST\nOUT = GROW TOP BY 2\n#ELSE\nOUT = COPY A\n#ENDIF\nLAYER NEXT 4"
+        with self.assertRaises(ParseError):
+            parse(text, strict=True)
+        tree, ds = parse_with_diagnostics(text)
+        branch, following = tree.statements
+        self.assertEqual((len(ds), type(branch.then_body[0]).__name__, branch.else_body[0].expression.op,
+                          following.name), (1, "ErrorNode", "COPY", "NEXT"))
 
     def test_tvf(self):
         script = '[/*\r\nproc demo {} { return "[OK]" }\r\n*/]'
@@ -210,6 +216,29 @@ class DocumentedForms(unittest.TestCase):
             self.assertEqual(nodes[0].outputs, ['OUT'])
             self.assertEqual(nodes[0].body[0].name, 'OUT')
             self.assertEqual(codes(src), [])
+
+    def test_via_enclosure_boundary(self):
+        declarations = (
+            "DFM SPEC VIA Via.Group.2 VIASHAPE 1 ENC1 .25 ENC2 .5",
+            "DFM SPEC VIA Via.Group.3a VIASHAPE 2 3 ENC1 .25 .5 ENC2 .25",
+            "DFM SPEC VIA Via.Group.4 VIASHAPE 3 ENC1 0 ENC2 1\nenc_y",
+        )
+        for joiner in (" ", "\n", "\n\n"):
+            src = joiner.join(declarations)
+            nodes, _ = self.roundtrip(src)
+            self.assertEqual([n.source_text for n in nodes], list(declarations))
+            self.assertEqual([[len(c.arguments) for c in n.body] for n in nodes], [[1,1,1],[2,2,1],[1,1,2]])
+            self.assertEqual(nodes[-1].body[-1].arguments[-1].source_text, "enc_y")
+        for tail,kind in (("DFM\nSPEC\nVIA V VIASHAPE 1 ENC1 0 ENC2 1","DfmSpec"),
+                          ("COPY A","UnaryOp"),("A AND B","BinaryOp"),("R = COPY A","LayerAssignment"),
+                          ("Check { COPY A }","RuleCheckBlock")):
+            via, following = self.roundtrip(declarations[0] + "\n" + tail)[0]
+            self.assertEqual((via.source_text, following.source_text, type(following).__name__),
+                             (declarations[0], tail, kind))
+        for opening,closing in (("#IFDEF ENABLE\n","\n#ENDIF"),("#ENCRYPT\n","\n#ENDCRYPT")):
+            wrapped, = self.roundtrip(opening+"\n".join(declarations)+closing)[0]
+            body = wrapped.then_body if hasattr(wrapped,"then_body") else wrapped.body
+            self.assertEqual([n.source_text for n in body], list(declarations))
 
     def test_local_scope_and_spans(self):
         src = ('VARIABLE OUTER_GRID 2\nLAYER GLOBAL_WIRE 10\n'

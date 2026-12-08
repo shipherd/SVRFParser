@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from . import ast
+from . import net_ratio
+from .density import FIELDS as DENSITY_FIELDS, parse_field as parse_density_field
 from .keywords import _DRC_MODIFIERS
 from .modifiers import NamedModifier
 from .operation_schema import OPERATION_SCHEMA_REGISTRY
@@ -17,6 +19,22 @@ _MODIFIER_STARTERS = PARSER_SPEC.table("modifier_starters")
 
 class OperationModifierParserMixin:
     """Shared modifier parsing used by operation-body and expression handlers."""
+
+    def _take_not_connected(self, modifiers):
+        if self._cur().type != TT.NEWLINE and not self._at_ident("NOT"):
+            return False
+        i = self._next_non_newline_index(self.pos)
+        if self.tokens[i].type != TT.IDENT or self.tokens[i].value != "NOT":
+            return False
+        j = self._next_non_newline_index(i+1)
+        if self.tokens[j].type != TT.IDENT or self.tokens[j].value != "CONNECTED":
+            return False
+        k = self._next_non_newline_index(j+1)
+        if self.tokens[k].type == TT.SYMBOL and self.tokens[k].value in {":", "::", "=", "{"}:
+            return False
+        modifiers.extend(("NOT", "CONNECTED"))
+        self.pos = j+1
+        return True
 
     def _parse_parenthesized_scalar_sequence(self):
         start = self._expect(TT.SYMBOL, "(")
@@ -58,35 +76,33 @@ class OperationModifierParserMixin:
     def _modifier_starters_for_operation(self, schema):
         return OPERATION_SCHEMA_REGISTRY.modifier_starters_for(schema)
 
-    def _parse_rdb_filename(self):
-        i = self.pos
-        token = self._cur()
-        if token.type == TT.STRING:
-            value = self._advance().value
-        elif (token.type in (TT.IDENT, TT.NUMBER) or token.value in {"$", "/", "."}) and token.value not in {
-                "OVERRIDE", "DVLAYER", "LOCALIZE", "NOPSEUDO", "MAXIMUM", "RDB"}:
-            self._advance()
-            while (self._cur().offset == self.tokens[self.pos-1].end_offset
-                   and self._cur().type not in (TT.EOF, TT.NEWLINE, TT.PREPROCESSOR)
-                   and self._cur().value not in {")", "]", "}", ","}):
-                self._advance()
-            value = "".join(str(t.raw) for t in self.tokens[i:self.pos])
-        else:
-            return "RDB"
-        return NamedModifier("RDB", self._finish_node(ast.StringLiteral(value=value), i))
-
     def _parse_operation_modifiers(
         self,
         modifier_starters=None,
         *,
         bracket_modifier_mode="scalar",
         parenthesized_scalar_modifiers=False,
-        dv_filenames=False,
+        connectivity_filter=False,
+        density=False,
+        ratio=None,
+        ratio_constraints=None,
     ):
         if modifier_starters is None:
             modifier_starters = _MODIFIER_STARTERS
         modifiers = []
         while True:
+            if ratio and net_ratio.take_field(self, ratio, modifiers, ratio_constraints):
+                continue
+            if density:
+                i = self._next_non_newline_index()
+                if self.tokens[i].type == TT.IDENT and self.tokens[i].value in DENSITY_FIELDS:
+                    if self._field_definition(i):
+                        break
+                    self.pos = i
+                    modifiers.append(parse_density_field(self))
+                    continue
+            if connectivity_filter and self._take_not_connected(modifiers):
+                continue
             token = self._cur()
             if token.type == TT.NEWLINE:
                 if self._consume_operation_continuation_newlines():
@@ -94,9 +110,6 @@ class OperationModifierParserMixin:
                 break
             if token.type in (TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT):
                 break
-            if dv_filenames and self._match(TT.IDENT, "RDB"):
-                modifiers.append(self._parse_rdb_filename())
-                continue
             if (
                 token.type == TT.IDENT
                 and token.value == "EXTENTS"

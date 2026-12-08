@@ -1,0 +1,93 @@
+"""Ordinary SVRF numeric expressions, not property or net-ratio formulas."""
+
+import math
+import operator
+
+from . import ast
+from .tokens import OutOfRangeReal
+
+
+def _modulus(a, b):
+    r = math.fmod(a, b)
+    # The reference does not specify the sign convention for a nonzero remainder.
+    return None if r and (a < 0 or b < 0) else r
+
+
+_UNARY = {"+": operator.pos, "-": operator.neg, "!": lambda x: x == 0, "~": lambda x: x <= 0}
+_BINARY = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv,
+           "^": math.pow, "%": _modulus}
+FUNCTIONS = {"CEIL": (1, math.ceil), "FLOOR": (1, math.floor), "TRUNC": (1, math.trunc),
+             "SQRT": (1, math.sqrt), "ABS": (1, abs), "EXP": (1, math.exp), "LOG": (1, math.log),
+             "SIN": (1, math.sin), "COS": (1, math.cos), "TAN": (1, math.tan),
+             "MIN": (2, min), "MAX": (2, max)}
+
+
+def _literal(node):
+    if isinstance(node.value, OutOfRangeReal):
+        return None
+    try:
+        x = float(node.value)
+        return x if math.isfinite(x) else None
+    except (OverflowError, ValueError):
+        return None
+
+
+def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
+    """Fold finite, known operands only. Check grammar only for explicitly numeric fields."""
+    if isinstance(node, ast.NumberLiteral):
+        return _literal(node)
+    work = [(node, 0)]
+    values = []
+    while work:
+        item, arity = work.pop()
+        issue = None
+        result = None
+        try:
+            if arity:
+                right = values.pop()
+                if arity == 1:
+                    if right is not None:
+                        result = item(right)
+                        if item is math.exp and result == 0:
+                            result = None
+                else:
+                    left = values.pop()
+                    if left is not None and right is not None:
+                        result = item(left, right)
+                        if result == 0 and left and right and item in (operator.mul, operator.truediv, math.pow):
+                            result = None
+            elif isinstance(item, ast.NumberLiteral):
+                result = _literal(item)
+            elif isinstance(item, ast.LayerRef) or (on_error is None or quoted_refs) and isinstance(item, ast.StringLiteral):
+                result = lookup(item) if lookup else None
+            elif isinstance(item, ast.UnaryOp) and item.op in _UNARY:
+                work.extend(((_UNARY[item.op], 1), (item.operand, 0)))
+                continue
+            elif isinstance(item, ast.BinaryOp) and item.op in _BINARY:
+                work.extend(((_BINARY[item.op], 2), (item.right, 0), (item.left, 0)))
+                continue
+            elif isinstance(item, ast.FuncCall):
+                entry = FUNCTIONS.get(item.name.upper())
+                if entry is None:
+                    issue = ("semantic.numeric.function", "Unknown function in ordinary numeric expression")
+                elif len(item.args) != entry[0]:
+                    issue = ("semantic.numeric.arity", "Wrong number of arguments for numeric function")
+                else:
+                    work.append((entry[1], entry[0]))
+                    work.extend((arg, 0) for arg in reversed(item.args))
+                    continue
+            else:
+                issue = ("semantic.numeric.expression", "Expected an ordinary numeric expression")
+            if result is not None:
+                result = float(result)
+                if not math.isfinite(result):
+                    result = None
+        except (ArithmeticError, ValueError):
+            result = None
+        if issue and on_error:
+            on_error(*issue, item)
+            return None
+        if result is None and on_error is None:
+            return None
+        values.append(result)
+    return values.pop()

@@ -70,6 +70,9 @@ class AstVisitor:
     def visit_IfDefExp(self, node):
         return self.visit_IfDef(node)
 
+    def visit_GridDirectionChoice(self, node):
+        return self.visit_IfDef(node)
+
     def visit_Include(self, node):
         return self.generic_visit(node)
 

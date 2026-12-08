@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from . import ast
-from .clause_cst import DelimitedGroupClause, OperandClause, ScalarClause
+from . import ast, layer_map, trace_property
+from .measurement_fields import head
+from .clause_cst import DelimitedGroupClause, ModifierClause, OperandClause
 from .cst_builder import build_statement_clause_cst
 from .exceptions import ParseError
 from .include_syntax import EMBEDDED_INCLUDE_HEADS
+from .name_syntax import NAME_PART_TYPES
+from .modifiers import QuotedScalar
 from .normalizer import normalize_statement_clause_cst
 from .statement_shape import STATEMENT_SHAPE_REGISTRY
 from .statement_block_handlers import StatementBlockParserMixin
@@ -63,19 +66,6 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
             return None
         return clause_cst
 
-    def _can_normalize_simple_macro_call_clause_cst(self, clause_cst):
-        if self._at(TT.IDENT, "FMACRO") or not clause_cst.body_clauses:
-            return False
-        for clause in clause_cst.body_clauses:
-            if any(v in ("-", "+", ":", "::") for v in getattr(clause, "values", ())):
-                return False
-            if isinstance(clause, DelimitedGroupClause):
-                return False
-            if not isinstance(clause, (OperandClause, ScalarClause)):
-                return False
-        first_values = getattr(clause_cst.body_clauses[0], "values", ())
-        return bool(first_values)
-
     def _can_normalize_directive_clause_cst(self, clause_cst):
         for clause in clause_cst.body_clauses:
             if isinstance(clause, DelimitedGroupClause) and clause.open_symbol != "[":
@@ -122,21 +112,50 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         start, keywords = self._consume_head_from_statement_cst(("LAYER",))
         if keywords is None:
             start = self._expect(TT.IDENT, "LAYER")
-        if self._cur().type == TT.IDENT and self._cur().value == "MAP":
-            return self._parse_layer_map(start)
-
+        i = self._next_non_newline_index()
+        if head(self, i, {"MAP"}):
+            return layer_map.parse(self, start, i)
+        if (self.tokens[i].type not in NAME_PART_TYPES or self._field_definition(i)
+                or i != self.pos and self._field_starts_statement(i)):
+            self._field_error("Expected an original layer name", i)
+        self.pos = i
         name = self._parse_name()
-        numbers = []
-        while not self._at_statement_limit("top", allow_same_line_statement=True):
-            if self._cur().type in (TT.IDENT, TT.STRING):
-                token = self._advance()
-                numbers.append(token.value if token.type == TT.IDENT else token.value)
-                continue
-            if self._cur().type == TT.NUMBER:
-                numbers.append(self._advance().value)
-                continue
-            break
-        return ast.LayerDef(name=name, numbers=numbers, **self._loc(start))
+        if self.tokens[i].type == TT.STRING and self.pos == i + 1:
+            name = QuotedScalar(name)
+        node = ast.LayerDef(name=name, **self._loc(start))
+        while True:
+            i = self._next_non_newline_index()
+            t = self.tokens[i]
+            if self._field_definition(i) or i != self.pos and self._segmenter.starts_infix_line(i):
+                break
+            signed = t.raw in {"+", "-"}
+            if signed:
+                j = self._next_non_newline_index(i + 1)
+                if self.tokens[j].type != TT.NUMBER or self._field_definition(j):
+                    self._field_error("Expected an integer after the layer number sign", i)
+                self.pos = j + 1
+                value = self.tokens[j].value * (-1 if t.raw == "-" else 1)
+            elif t.type in NAME_PART_TYPES:
+                sep = self.tokens[self._next_non_newline_index(i + 1)].raw in {":", "::"}
+                if i != self.pos:
+                    end = self._segmenter.scan_name_end(i)
+                    if end is not None and self.tokens[end].raw in {"?", "*", "/", "==", "!=", "<", ">", "<=", ">="}:
+                        break
+                if t.type == TT.IDENT and not sep and self._field_starts_statement(i):
+                    break
+                self.pos = i
+                value = self._parse_name() if sep else self._parse_scalar_argument()
+            elif t.raw in {"(", "["} and (i == self.pos or not node.numbers):
+                self._field_error("Expected an original layer number or name", i)
+            else:
+                break
+            if type(value) is not int or not 0 <= value <= 1048575:
+                site = ast.LayerRef(value) if isinstance(value, str) else ast.NumberLiteral(value)
+                if node._member_sites is None:
+                    node._member_sites = {}
+                node._member_sites[len(node.numbers)] = self._finish_node(site, i)
+            node.numbers.append(value)
+        return node
 
     def _parse_statement_shape_named_scalar_list(self, shape):
         if shape.name != "group":
@@ -147,19 +166,18 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                 token.col,
                 token,
             )
-        normalized = self._try_normalize_active_statement_clause_cst(
-            "group",
-            validator=lambda clause_cst: bool(clause_cst.body_clauses)
-            and bool(getattr(clause_cst.body_clauses[0], "values", ())),
-        )
-        if normalized is not None:
-            return normalized
-        start, keywords = self._consume_head_from_statement_cst(("GROUP",))
-        if keywords is None:
-            start = self._expect(TT.IDENT, "GROUP")
-        name = self._parse_name()
-        members = self._parse_statement_scalar_arguments(allow_same_line_statement=True)
-        return ast.Group(name=name, members=members, **self._loc(start))
+        statement = self._statement_cst_at_current() or self._segmenter.statement_cst(self.pos, "top")
+        clauses = build_statement_clause_cst(self.tokens, statement)
+        if not clauses.body_clauses:
+            t = self.tokens[self.pos]
+            raise ParseError("GROUP requires a name", t.line, t.col, t,
+                             recovery_end=clauses.end, recovery_limit=clauses.end)
+        node = normalize_statement_clause_cst(clauses)
+        fields = clauses.body_clauses[0]
+        node._field_sites = tuple(self._finish_node(ast.StringLiteral(value), a, b)
+                                  for value, (a, b) in zip(fields.values, fields.value_spans))
+        self.pos = clauses.end
+        return node
 
     def _parse_statement_shape_scalar_directive(self, shape):
         del shape
@@ -175,6 +193,16 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         statement = self._statement_cst_at_current() or self._segmenter.statement_cst(self.pos, "top")
         clauses = build_statement_clause_cst(self.tokens, statement)
         node = normalize_statement_clause_cst(clauses)
+        sites = []
+        for clause in clauses.body_clauses:
+            if isinstance(clause, OperandClause):
+                sites.extend(self._finish_node(ast.LayerRef(name), first, end)
+                             for name, (first, end) in zip(clause.values, clause.value_spans))
+            elif isinstance(clause, ModifierClause) and clause.values[0] == "BY":
+                first = self._segmenter.next_non_newline_index(clause.start+1)
+                node._via_index = len(sites)
+                node._via_site = self._finish_node(ast.LayerRef(node.via_layer), first, clause.end)
+        node._layer_sites = tuple(sites)
         self.pos = clauses.end
         return node
 
@@ -334,15 +362,9 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
 
     def _parse_statement_shape_macro_call(self, shape):
         del shape
-        normalized = self._try_normalize_active_statement_clause_cst(
-            "macro_call",
-            validator=self._can_normalize_simple_macro_call_clause_cst,
-        )
-        if normalized is not None:
-            return normalized
         return self._parse_macro_invocation(inline=False)
 
-    def _parse_macro_invocation(self, *, inline):
+    def _parse_macro_invocation(self, *, inline, stop_words=()):
         previous = self._segmenter.previous_non_newline_index(self.pos-1)
         assignment_rhs = inline and previous >= 0 and self.tokens[previous].value == "="
         start = self._advance()
@@ -364,6 +386,7 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
             arity = self._macro_arities.get(name) if inline else None
             while not self._at_statement_limit("top", allow_same_line_statement=True, use_active_unit=not inline):
                 if inline and ((len(arguments) == arity and not assignment_rhs)
+                               or self._cur().type == TT.IDENT and self._cur().value in stop_words
                                or self._cur().value in (")", "]", ",", "RDB", "DVPARAMS")
                                or ((bool(arguments) if arity is None else len(arguments) >= arity)
                                    and self._led_binding_power() > 0)):
@@ -423,15 +446,14 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
 
     def _parse_statement_shape_attach(self, shape):
         del shape
-        normalized = self._try_normalize_active_statement_clause_cst("attach")
-        if normalized is not None:
-            return normalized
-        start, keywords = self._consume_head_from_statement_cst(("ATTACH",))
-        if keywords is None:
-            start = self._expect(TT.IDENT, "ATTACH")
-        layer = self._parse_name()
-        net = self._parse_name()
-        return ast.Attach(layer=layer, net=net, **self._loc(start))
+        statement = self._statement_cst_at_current() or self._segmenter.statement_cst(self.pos, "top")
+        clauses = build_statement_clause_cst(self.tokens, statement)
+        node = normalize_statement_clause_cst(clauses)
+        node._layer_sites = tuple(self._finish_node(ast.LayerRef(value), a, b)
+                                  for clause in clauses.body_clauses
+                                  for value, (a, b) in zip(clause.values, clause.value_spans))
+        self.pos = clauses.end
+        return node
 
     def _parse_statement_shape_trace_property(self, shape):
         del shape
@@ -439,9 +461,9 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         if keywords is None:
             start = self._expect(TT.IDENT, "TRACE")
             self._expect(TT.IDENT, "PROPERTY")
-        device = self._parse_compact_modifier()
-        args = self._parse_statement_scalar_arguments(allow_same_line_statement=True)
-        return ast.TraceProperty(device=device, args=args, **self._loc(start))
+        cst = self._active_statement_cst()
+        end = cst.end if cst is not None else trace_property.extent(self._segmenter, self.pos)
+        return trace_property.parse(self, end)
 
     def _parse_statement_shape_directive(self, shape):
         del shape

@@ -83,7 +83,9 @@ class RatioClauseParserMixin:
         i = self._next_non_newline_index(self.pos)
         if self.tokens[i].type != TT.PREPROCESSOR or self.tokens[i].value not in _OPEN:
             return
-        allow_names = any(isinstance(m, str) and m in {"RDB", "ACCUMULATE"} for m in op.modifiers)
+        allow_names = any(isinstance(m, ast.RatioReport) or isinstance(m, ast.GeometryOption)
+                          and m.kind in {"ACCUMULATE", "RDB", "RDB ONLY"} or
+                          isinstance(m, str) and m in {"RDB", "ACCUMULATE"} for m in op.modifiers)
         attached = False
         while True:
             i = self._next_non_newline_index(self.pos)

@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
-from . import ast
+from . import ast, directional_sizing, extents, neighbor, offgrid, single_layer_selection, width_selection
+from .operation_sites import led_primary
+from .boolean_geometry import MODE_WORDS, later_and, mode_at, parse_and
+from .property_fields import OPENERS as PROPERTY_CONTROLS, property_atom, property_choice
 from .exceptions import ParseError
+from . import dfm_edge_geometry, layout_extents, transforms
+from .measurement_fields import no_extra_field, reject_bracket_field
+from .sizing import postfix_across_newline, reject_extra_by
+from . import dfm_size
+from . import push
+from . import rectangles
 from .expression_schema import (
     LED_EXPRESSION_SCHEMA_REGISTRY,
     PREFIX_EXPRESSION_SCHEMA_REGISTRY,
 )
 from .keywords import _DRC_MODIFIERS
-from .command_dictionary import OP_STARTS, match_tokens
+from .command_dictionary import DRAWN_CHECKS, OP_STARTS, match_tokens
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType
 
@@ -23,7 +32,6 @@ _COMPARISON_SYMBOLS = PARSER_SPEC.table("comparison_symbols")
 _ARITHMETIC_BP = PARSER_SPEC.table("arithmetic_bp")
 _INFIX_BP = PARSER_SPEC.table("infix_bp")
 _MODIFIER_STARTERS = PARSER_SPEC.table("modifier_starters")
-_NOT_COMPOUND_OPS = PARSER_SPEC.table("not_compound_ops")
 _FUNCTION_LIKE_NAMES = PARSER_SPEC.table("function_like_names")
 
 
@@ -37,12 +45,14 @@ class ExpressionParserMixin:
 
     def _parse_expression(self, rbp=0, stop_tokens=None, stop_on_newline=True, *, context=None):
         previous_context = self._expression_context
+        previous_start, self._expression_start = self._expression_start, self.pos
         if context is not None:
             self._expression_context = context
         try:
             return self._parse_pratt_expression(rbp, stop_tokens, stop_on_newline)
         finally:
             self._expression_context = previous_context
+            self._expression_start = previous_start
 
     def _parse_pratt_expression(self, rbp, stop_tokens, stop_on_newline):
         start = self.pos
@@ -50,16 +60,92 @@ class ExpressionParserMixin:
         if not stop_on_newline:
             self._skip_newlines()
         left = self._nud(stop_tokens, stop_on_newline)
+        if rbp == 0 and isinstance(left, ast.DRCOp) and (left.op in transforms.OPS or left.op in layout_extents.OPS):
+            transforms.check_transform_tail(self, left.op)
+        if rbp == 0 and isinstance(left, ast.DRCOp) and (left.op in dfm_edge_geometry.OPS or left.op == rectangles.FILL or left.op in DRAWN_CHECKS):
+            no_extra_field(self, left.op)
+            if left.op in DRAWN_CHECKS and self._cur().raw == "[":
+                reject_bracket_field(self, left.op)
+        if rbp == 0 and isinstance(left,(ast.BinaryOp,ast.ConstrainedExpr)):
+            base = left.expr if isinstance(left,ast.ConstrainedExpr) else left
+            if isinstance(base,ast.BinaryOp) and base.op == "STAMP":
+                no_extra_field(self,"STAMP")
+        if rbp == 0 and isinstance(left, ast.DRCOp) and left.op in {"OFFGRID", "OFFGRID DIRECTIONAL"}:
+            offgrid.check_tail(self)
         while True:
+            # A subsequent operator nests this reduction, so finish its own range now.
+            self._finish_node(left, start)
             token = self._cur()
+            if rbp < 50 and self._expression_context == "layer":
+                i = self._next_non_newline_index() if token.type == TT.NEWLINE else self.pos
+                if rbp < 35 and (self._neighbors[0] or self._selections[0]):
+                    family = neighbor
+                    primary = led_primary(self, i, start, left, self._neighbors, family)
+                    if primary is None:
+                        family = single_layer_selection
+                        primary = led_primary(self, i, start, left, self._selections, family)
+                    if primary is not None:
+                        if primary == -1:
+                            break
+                        self.pos = i
+                        left = family.parse(self, primary, left)
+                        continue
+                if rbp < 35 and (self.tokens[i].value in width_selection.START or self.tokens[i].raw in _COMPARISON_SYMBOLS):
+                    if width_selection.separate_row(self, i):
+                        break
+                    primary = width_selection.primary_at(self, i, left=True)
+                    if primary is not None:
+                        self.pos = i
+                        left = width_selection.parse(self, primary, left)
+                        continue
+                if self.tokens[i].type == TT.IDENT and self.tokens[i].value in extents.WORDS:
+                    if extents.separate_row(self, i):
+                        break
+                    primary = extents.primary_at(self, i, left=True)
+                    if primary is not None:
+                        self.pos = i
+                        left = extents.parse(self, primary, left)
+                        continue
+                if rbp < 35 and self.tokens[i].type == TT.IDENT and self.tokens[i].value in directional_sizing.WORDS:
+                    primary = directional_sizing.primary_at(self, i, left=True)
+                    if primary is not None:
+                        self.pos = i
+                        left = directional_sizing.parse(self, primary, left)
+                        continue
+                if self.tokens[i].type == TT.IDENT and self.tokens[i].value in push.WORDS:
+                    primary = push.primary_at(self, i, left=True)
+                    if primary is not None:
+                        self.pos = i
+                        left = push.parse(self, primary, left)
+                        continue
+            if not rbp and isinstance(left, ast.DRCOp) and left.op == "EXTENTS":
+                extents.check_tail(self)
+            if not rbp and isinstance(left, ast.DRCOp) and left.op == dfm_size.OP:
+                dfm_size.check_tail(self)
+            if not rbp and isinstance(left, ast.DRCOp) and left.op in width_selection.OPS:
+                width_selection.check_tail(self, left.op)
+            if not rbp and isinstance(left, ast.DRCOp) and left.op in single_layer_selection.OPS:
+                single_layer_selection.check_tail(self, left.op)
             if token.type == TT.NEWLINE:
+                if rbp < 35 and self._expression_context == "layer":
+                    i = self._next_non_newline_index()
+                    if self.tokens[i].value == "SIZE" and self.tokens[i].type == TT.IDENT and postfix_across_newline(self, left, i):
+                        self.pos = i
+                        continue
                 if self._consume_expression_continuation_newlines():
                     continue
                 if not stop_on_newline:
                     nxt = self._peek_after_newlines()
                     if nxt.type == TT.SYMBOL and (nxt.value in stop_tokens or nxt.value in {"}", "]", ")", ","}):
-                        self._advance()
+                        self._skip_newlines()
                         continue
+                    if stop_tokens and (nxt.type == TT.IDENT or self._expression_context == "dfm_property"):
+                        # A keyword can lead a new check at top level but be infix inside a group.
+                        newline = self.pos
+                        self._skip_newlines()
+                        if self._led_binding_power() > rbp and not self._segmenter.starts_assignment_at(self.pos):
+                            continue
+                        self.pos = newline
                 break
             if token.type in (TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT):
                 break
@@ -67,20 +153,84 @@ class ExpressionParserMixin:
                 break
             if token.type == TT.SYMBOL and token.value in {"}", "]", ")"} and token.value not in stop_tokens:
                 break
+            if (self._expression_context == "layer" and token.type == TT.IDENT and token.value == "BY"
+                    and self._field_definition(self.pos)):
+                break
+            if (not rbp and token.type == TT.IDENT and token.value == "BY" and isinstance(left, ast.DRCOp)
+                    and self._peek().raw not in {":", "::"} and not self._field_definition(self.pos)):
+                if left.op == "SIZE":
+                    reject_extra_by(self)
+                if left.op in rectangles.OPS:
+                    rectangles.reject_scalar_by(self)
+            if (rbp < 50 and self._expression_context == "layer" and token.type == TT.IDENT and token.value == "COPY"
+                    and self._postfix_copy()):
+                self._advance()
+                left = ast.UnaryOp(op="COPY", operand=left, **self._loc(token))
+                continue
+            if rbp < 20 and self._expression_context == "layer" and (
+                    token.type == TT.SYMBOL and token.value in _COMPARISON_SYMBOLS
+                    or token.type == TT.IDENT and token.value in MODE_WORDS and mode_at(self, self.pos)[0]):
+                head = later_and(self, self.pos)
+                if head is not None:
+                    left = parse_and(self, left, head, stop_tokens, stop_on_newline)
+                    continue
+            if not rbp and token.raw in _COMPARISON_SYMBOLS and isinstance(left, ast.DRCOp) and left.op in DRAWN_CHECKS:
+                self._field_error(left.op+" has no constraint", self.pos)
             lbp = self._led_binding_power()
             if lbp <= rbp:
-                if rbp < 30 and self._expression_context not in {"modifier", "dfm"}:
-                    reordered = self._parse_reordered_boolean(left, stop_tokens, stop_on_newline)
+                if rbp < 30 and self._expression_context not in {"modifier", "dfm", "dfm_property"}:
+                    reordered = self._parse_reordered_boolean(left, rbp, stop_tokens, stop_on_newline)
                     if reordered is not None:
                         left = reordered
                         continue
                 break
             left = self._led(left, lbp, stop_tokens, stop_on_newline)
-        return self._finish_node(left, start)
+        return left
+
+    def _postfix_copy(self):
+        # A following layer belongs to a new prefix COPY, not to this expression.
+        if self.tokens[self.pos-1].type == TT.NEWLINE:
+            return False
+        end = self._next_non_newline_index(self.pos+1)
+        tail = self.tokens[end]
+        if end == self._ternary_separator or tail.type in {TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT}:
+            return True
+        if tail.type == TT.SYMBOL:
+            return tail.value in {")", "]", "}", ",", "?"} or tail.value in _COMPARISON_SYMBOLS or tail.value in _ARITHMETIC_BP
+        seg = self._segmenter
+        return (tail.type == TT.IDENT and tail.value in _INFIX_BP or seg.starts_assignment_at(end)
+                or seg.starts_rule_check_at(end, "top") or end > self.pos+1 and
+                (seg.starts_line_statement_at(end) or seg.starts_operation_at(end)))
 
     def _nud(self, stop_tokens, stop_on_newline):
         token = self._cur()
         loc = self._loc(token)
+        if (self._expression_context == "layer" and self._selections[0]
+                and (token.raw in _COMPARISON_SYMBOLS or token.type == TT.IDENT and token.value in single_layer_selection.START)
+                and self._peek().raw not in {":", "::"}):
+            primary = single_layer_selection.primary_at(self, self.pos)
+            if primary is not None:
+                return single_layer_selection.parse(self, primary)
+        if (self._expression_context == "layer" and self._neighbors[0]
+                and (token.raw in _COMPARISON_SYMBOLS or token.value in neighbor.START)):
+            primary = neighbor.primary_at(self, self.pos)
+            if primary is not None:
+                return neighbor.parse(self, primary)
+        if self._expression_context == "layer" and (token.value in width_selection.START or token.raw in _COMPARISON_SYMBOLS):
+            primary = width_selection.primary_at(self, self.pos)
+            if primary is not None:
+                return width_selection.parse(self, primary)
+        if self._expression_context == "dfm_property":
+            if token.type in (TT.IDENT, TT.STRING):
+                return property_atom(self)
+            if token.type == TT.PREPROCESSOR and token.value in PROPERTY_CONTROLS:
+                return property_choice(self)
+        if self._expression_context == "layer" and (
+                token.type == TT.SYMBOL and token.value in _COMPARISON_SYMBOLS
+                or token.type == TT.IDENT and token.value in MODE_WORDS and mode_at(self, self.pos)[0]):
+            head = later_and(self, self.pos)
+            if head is not None:
+                return parse_and(self, None, head, stop_tokens, stop_on_newline)
 
         if token.type == TT.NUMBER:
             self._advance()
@@ -105,7 +255,7 @@ class ExpressionParserMixin:
         if token.type == TT.SYMBOL and token.value == "!":
             self._advance()
             operand = self._parse_expression(50, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
-            return ast.UnaryOp(op="NOT", operand=operand, **loc)
+            return ast.UnaryOp(op="!" if self._expression_context in {"scalar", "dfm_property"} else "NOT", operand=operand, **loc)
 
         if token.type == TT.SYMBOL and token.value == "~":
             self._advance()
@@ -133,8 +283,14 @@ class ExpressionParserMixin:
             if chain is not None:
                 return chain
         self._advance()
-        expr = self._parse_expression(0, stop_tokens={")"}, stop_on_newline=False)
-        if self._cur().type == TT.IDENT and self._cur().value in (_MODIFIER_STARTERS | _DRC_MODIFIERS):
+        return self._parse_group_contents(")", loc)
+
+    def _parse_group_contents(self, close, loc, *, directed=False):
+        start = self.pos
+        expr = self._parse_expression(0, stop_tokens={close}, stop_on_newline=False,
+                                      context="layer" if directed else None)
+        closed = isinstance(expr, ast.DRCOp) and expr.op in single_layer_selection.OPS
+        if not closed and self._cur().type == TT.IDENT and self._cur().value in (_MODIFIER_STARTERS | _DRC_MODIFIERS):
             modifiers = self._parse_operation_modifiers()
             if isinstance(expr, ast.DRCOp):
                 expr = ast.DRCOp(
@@ -160,14 +316,18 @@ class ExpressionParserMixin:
                     modifiers=modifiers,
                     **loc,
                 )
-        self._expect(TT.SYMBOL, ")")
+        if directed:
+            self._finish_node(expr, start)
+            if not self._at(TT.SYMBOL, close):
+                self._field_error(f"Expected {close} after edge-directed layer")
+        self._expect(TT.SYMBOL, close)
         return expr
 
     def _try_nested_boolean_group(self):
         # Generated decks use A OR (B OR (...)). Explicit parentheses fix
         # the grouping, so these simple layers need no recursive Pratt calls.
         tokens = self.tokens
-        reserved = self._segmenter.config.expression_prefix_words | {"STAMP", "CMACRO", "FMACRO"}
+        reserved = self._segmenter.config.expression_prefix_words | {"CMACRO", "FMACRO"}
         frames = []
         i = self.pos
         while i + 3 < self.length:
@@ -231,12 +391,15 @@ class ExpressionParserMixin:
             tags.add("assignment_reference")
         if token.value in _MEASUREMENT_OPS:
             tags.add("measurement")
-        if self._is_text_selection_head():
+        kind, _, _ = self._segmenter.expression_head(self.pos)
+        if kind == "text":
             tags.add("text_selection")
-        if token.value in {"INSIDE", "OUTSIDE", "OUT"} and self._peek().type == TT.IDENT and self._peek().value == "CELL":
+        if kind == "cell":
             tags.add("inside_outside_cell")
-        if self._current_edge_binary_op_parts() is not None:
+        if kind == "edge":
             tags.add("edge_binary_prefix")
+        if kind == "rectangle":
+            tags.add("rectangle_prefix")
         if token.value in _PREFIX_BOOLEAN_OPS:
             tags.add("prefix_boolean")
         if token.value in _UNARY_OPS:
@@ -258,8 +421,6 @@ class ExpressionParserMixin:
             and token.value not in _GENERIC_PREFIX_OPS
         ):
             tags.add("plain_function_call")
-        if token.value == "STAMP":
-            tags.add("stamp")
         if token.value in _GENERIC_PREFIX_OPS:
             tags.add("generic_prefix_op")
         return frozenset(tags)
@@ -268,6 +429,18 @@ class ExpressionParserMixin:
         return PREFIX_EXPRESSION_SCHEMA_REGISTRY.match(self._collect_prefix_expression_tags(token))
 
     def _parse_ident_nud(self, token, loc, stop_tokens, stop_on_newline):
+        if self._expression_context == "layer" and token.value in extents.FIELDS:
+            primary = extents.primary_at(self, self.pos)
+            if primary is not None:
+                return extents.parse(self, primary)
+        if self._expression_context == "layer" and token.value in directional_sizing.FIELDS:
+            primary = directional_sizing.primary_at(self, self.pos)
+            if primary is not None:
+                return directional_sizing.parse(self, primary)
+        if self._expression_context == "layer" and token.value in push.FIELDS:
+            primary = push.primary_at(self, self.pos)
+            if primary is not None:
+                return push.parse(self, primary)
         if self._expression_context not in {"modifier", "dfm"} and token.value in OP_STARTS:
             hit = match_tokens(self.tokens, self.pos)
             if (hit and hit[0].route == "operation" and not self._segmenter.starts_assignment_at(self.pos)
@@ -276,12 +449,32 @@ class ExpressionParserMixin:
         if token.value in {"CMACRO", "FMACRO"} and self._peek().type in (TT.IDENT, TT.STRING):
             return self._parse_macro_invocation(inline=True)
         if token.value in {"INTERNAL", "EXTERNAL", "ENCLOSURE", "INTERACT"} and not self._can_start_expression_token(self._peek()):
+            if (token.value != "INTERACT" and self._peek().type == TT.NEWLINE
+                    and self._expression_context not in {"modifier", "dfm", "scalar"}):
+                i = self._next_non_newline_index(self.pos + 1)
+                if self._can_start_expression_token(self.tokens[i]) and not self._field_starts_statement(i):
+                    return self._parse_generic_operation()
             return self._parse_ident_layer_ref(token, loc, stop_tokens, stop_on_newline)
         if self._expression_context == "modifier":
             name, _ = self._peek_callable_name_before_paren()
             if name is not None:
                 return self._parse_function_call()
             return self._parse_ident_layer_ref(token, loc, stop_tokens, stop_on_newline)
+        if token.value in {"CUT", "TOUCH"} and self._expression_context != "dfm":
+            # These words are also infix operators and can be bare layer names.
+            i = self._next_non_newline_index(self.pos + 1)
+            nxt = self.tokens[i]
+            if (self._segmenter.expression_head(self.pos)[0] != "edge"
+                    and self._can_start_expression_token(nxt) and not (nxt.type == TT.IDENT and nxt.value in _INFIX_BP)
+                    and not self._segmenter.starts_assignment_at(i)
+                    and (i == self.pos + 1 or not self._segmenter.starts_line_statement_at(i))):
+                return self._parse_generic_operation()
+        if token.value in {"NOT", "NET"} and self._expression_context != "dfm" and not self._segmenter.starts_assignment_at(self.pos):
+            kind, _, _ = self._segmenter.expression_head(self.pos)
+            if kind == "net_names" and not (self._peek().type == TT.SYMBOL and self._peek().value in {":", "::"}):
+                return self._parse_net_names(None, loc, stop_tokens, stop_on_newline)
+            if kind in {"negative", "with"}:
+                return self._parse_compound_binary_prefix()
         schema = self._resolve_prefix_expression_schema(token)
         handler = getattr(self, schema.parser_method)
         return handler(token, loc, stop_tokens, stop_on_newline)
@@ -296,16 +489,19 @@ class ExpressionParserMixin:
 
     def _parse_inside_outside_cell_nud(self, token, loc, stop_tokens, stop_on_newline):
         del token
-        start = self._advance()
-        self._advance()
-        return self._parse_cell_selection(f"{start.value} CELL", None, loc, stop_tokens, stop_on_newline)
+        words = self._consume_expression_head()
+        return self._parse_cell_selection(" ".join(words), None, loc, stop_tokens, stop_on_newline)
 
     def _parse_prefix_edge_binary_nud(self, token, loc, stop_tokens, stop_on_newline):
         del token, loc, stop_tokens, stop_on_newline
-        return self._parse_prefix_edge_binary()
+        return self._parse_compound_binary_prefix()
+
+    def _parse_rectangle_nud(self, token, loc, stop_tokens, stop_on_newline):
+        return rectangles.rectangle(self, " ".join(self._consume_expression_head()), loc)
 
     def _parse_prefix_boolean_nud(self, token, loc, stop_tokens, stop_on_newline):
-        del token, loc, stop_tokens, stop_on_newline
+        if token.value == "AND" and self._expression_context == "layer":
+            return parse_and(self, None, self.pos, stop_tokens, stop_on_newline)
         return self._parse_prefix_boolean()
 
     def _parse_ident_unary_nud(self, token, loc, stop_tokens, stop_on_newline):
@@ -314,10 +510,6 @@ class ExpressionParserMixin:
     def _parse_function_call_nud(self, token, loc, stop_tokens, stop_on_newline):
         del token, loc, stop_tokens, stop_on_newline
         return self._parse_function_call()
-
-    def _parse_stamp_nud(self, token, loc, stop_tokens, stop_on_newline):
-        del token, loc, stop_tokens, stop_on_newline
-        return self._parse_stamp_operation()
 
     def _parse_generic_operation_nud(self, token, loc, stop_tokens, stop_on_newline):
         del token, loc, stop_tokens, stop_on_newline
@@ -339,12 +531,14 @@ class ExpressionParserMixin:
         if token.type != TT.IDENT:
             return frozenset(tags)
 
-        if (token.value == "NET" and self._expression_context not in {"modifier", "dfm"}
-                and self.tokens[self._next_non_newline_index(self.pos + 1)].value == "INTERACT"):
+        kind, words, end = self._segmenter.expression_head(self.pos)
+        if kind == "net" and self._expression_context not in {"modifier", "dfm"}:
             tags.add("net_interact")
-        if self._is_text_selection_head():
+        if kind == "net_names" and self._expression_context not in {"modifier", "dfm"} and not self._segmenter.starts_line_statement_at(self.pos):
+            tags.add("net_names")
+        if kind == "text":
             tags.add("text_selection")
-        if token.value in {"INSIDE", "OUTSIDE", "OUT"} and self._peek().type == TT.IDENT and self._peek().value == "CELL":
+        if kind == "cell":
             tags.add("inside_outside_cell")
         if token.value in _MEASUREMENT_OPS:
             tags.add("measurement")
@@ -352,19 +546,16 @@ class ExpressionParserMixin:
             tags.add("size")
         if token.value in {"HOLES", "DONUT"}:
             tags.add("holes_or_donut")
-        if token.value == "RECTANGLE":
-            nxt = self._peek()
-            if nxt.type == TT.SYMBOL and nxt.value in _COMPARISON_SYMBOLS:
-                tags.add("rectangle")
-            if nxt.type == TT.IDENT and nxt.value in (_MODIFIER_STARTERS | _DRC_MODIFIERS):
-                tags.add("rectangle")
-        if self._current_edge_binary_op_parts() is not None:
+        if ((token.value == "RECTANGLE" and rectangles.postfix(self, self.pos+1))
+                or kind == "rectangle" and ("ENCLOSE" in words or rectangles.postfix(self, end))):
+            tags.add("rectangle")
+        if kind == "edge":
             tags.add("edge_binary")
         if token.value == "WITH":
             tags.add("with")
-        if token.value in {"EXPAND", "CONVEX"} and self._peek().type == TT.IDENT and self._peek().value == "EDGE":
+        if kind == "geometry":
             tags.add("expand_or_convex_edge")
-        if token.value == "NOT" and self._peek().type == TT.IDENT and self._peek().value in _NOT_COMPOUND_OPS:
+        if kind == "negative":
             tags.add("not_compound")
         if token.value in _INFIX_BP:
             tags.add("generic_ident")
@@ -385,22 +576,26 @@ class ExpressionParserMixin:
         if schema.binding_power_source == "infix_ident":
             return _INFIX_BP.get(token.value, 0)
         if schema.binding_power_source == "edge_binary":
-            edge_op = self._current_edge_binary_op_parts()
-            if edge_op is None:
-                return 0
-            return _INFIX_BP.get(edge_op[0], 0)
+            return _INFIX_BP.get(token.value, 0)
         return 0
 
     def _led_binding_power(self):
         token = self._cur()
+        if self._expression_context == "dfm_property":
+            if token.type != TT.SYMBOL:
+                return 0
+            if token.value == "^":
+                return 45
+            return 5 if token.value in _COMPARISON_SYMBOLS else 1 if token.value == "?" else _ARITHMETIC_BP.get(token.value, 0)
         return self._binding_power_for_led_schema(self._resolve_led_expression_schema(), token)
 
     def _led(self, left, lbp, stop_tokens, stop_on_newline):
         token = self._cur()
         loc = self._loc(token)
-        if self._at_ident("NOT") and self._peek().value == "WITH" and self._peek(2).value == "EDGE":
-            self._advance()
-            return self._parse_with_led(left, loc, stop_tokens, stop_on_newline, negated=True)
+        if self._expression_context == "dfm_property" and token.value in _COMPARISON_SYMBOLS:
+            return self._parse_symbol_binary_led(left, lbp, loc, stop_tokens, stop_on_newline)
+        if self._at_ident("NOT") and self._segmenter.expression_head(self.pos)[0] == "with":
+            return self._parse_with_led(left, loc, stop_tokens, stop_on_newline)
         schema = self._resolve_led_expression_schema()
         handler = getattr(self, schema.parser_method)
         return handler(left, lbp, loc, stop_tokens, stop_on_newline)

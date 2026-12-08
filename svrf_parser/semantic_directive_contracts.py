@@ -10,6 +10,7 @@ DIRECTIVE_MIN_ARGUMENTS = {
     ("ERC",): 1,
     ("DRC", "INCREMENTAL", "CONNECT"): 1,
     ("LAYOUT", "PATH"): 1,
+    ("LAYER", "DIRECTORY"): 1,
     ("LAYOUT", "PRIMARY"): 1,
     ("LVS",): 1,
     ("LVS", "CHECK"): 1,
@@ -43,6 +44,8 @@ DIRECTIVE_MIN_ARGUMENTS = {
 }
 
 DIRECTIVE_ALLOWED_ARGUMENT_COUNTS = {
+    ("LAYER", "DIRECTORY"): frozenset({1}),
+    ("PRECISION",): frozenset({1, 2}),
     ("DRC", "INCREMENTAL", "CONNECT", "NO"): frozenset({0}),
     ("DRC", "INCREMENTAL", "CONNECT", "YES"): frozenset({0}),
     ("DRC", "KEEP", "EMPTY", "NO"): frozenset({0}),
@@ -87,9 +90,6 @@ LVS_REPORT_OPTION_CONTRACT = _directive_contract(("LVS", "REPORT", "OPTION"))
 LVS_SOFTCHK_CONTRACT = _directive_contract(("LVS", "SOFTCHK"))
 LVS_SPICE_STRICT_CONTRACT = _directive_contract(("LVS", "SPICE", "STRICT"))
 DRC_INCREMENTAL_CONNECT_CONTRACT = _directive_contract(("DRC", "INCREMENTAL", "CONNECT"))
-DRC_SUMMARY_REPORT_CONTRACT = _directive_contract(("DRC", "SUMMARY", "REPORT"))
-ERC_SUMMARY_REPORT_CONTRACT = _directive_contract(("ERC", "SUMMARY", "REPORT"))
-ERC_RESULTS_DATABASE_CONTRACT = _directive_contract(("ERC", "RESULTS", "DATABASE"))
 PEX_REPORT_NETSUMMARY_CONTRACT = _directive_contract(("PEX", "REPORT", "NETSUMMARY"))
 PEX_REPORT_POINT2POINT_CONTRACT = _directive_contract(("PEX", "REPORT", "POINT2POINT"))
 PEX_NETLIST_MUTUAL_RESISTANCE_CONTRACT = _directive_contract(
@@ -119,4 +119,3 @@ PEX_NETLIST_UNSHORT_DEVICE_PINS_CONTRACT = _directive_contract(
     ("PEX", "NETLIST", "UNSHORT", "DEVICE", "PINS")
 )
 PEX_NETLIST_LINEWRAP_CONTRACT = _directive_contract(("PEX", "NETLIST", "LINEWRAP"))
-DRC_RESULTS_DATABASE_CONTRACT = _directive_contract(("DRC", "RESULTS", "DATABASE"))

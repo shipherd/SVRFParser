@@ -5,7 +5,7 @@ from __future__ import annotations
 from . import ast
 from .diagnostics import Diagnostic, SEVERITY_WARNING
 from .exceptions import ParseError
-from .tokens import TokenType
+from .tokens import TokenType, verbatim_tokens
 
 TT = TokenType
 
@@ -94,7 +94,7 @@ class ParserCursorMixin:
             "end_col": token.end_col,
             "start_offset": token.offset,
             "end_offset": token.end_offset,
-            "source_text": self._slice(token.offset, token.end_offset),
+            "source_text": ast._span_text(self.source_text, token.offset, token.end_offset),
             "filename": self.filename,
         }
 
@@ -104,6 +104,9 @@ class ParserCursorMixin:
         start_offset = max(0, start_offset)
         end_offset = max(start_offset, end_offset)
         return self.source_text[start_offset:end_offset]
+
+    def _verbatim_tokens(self, start, end):
+        return verbatim_tokens(self.tokens, start, end, self.source_text)
 
     def _diagnostic(
         self,
@@ -204,6 +207,6 @@ class ParserCursorMixin:
             end_token.end_col,
             start_token.offset,
             end_token.end_offset,
-            self._slice(start_token.offset, end_token.end_offset),
+            ast._span_text(self.source_text, start_token.offset, end_token.end_offset),
         )
         return node

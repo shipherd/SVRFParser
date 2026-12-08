@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from . import ast
+import math
+import os
+import re
+
+from . import ast, results_database
+from .command_dictionary import GEOMETRY_TOLERANCES, NAMED_DIRECTIVES, property_name_count
+from .scalar_values import constant_number, scoped_lookup
 from .semantic_macros import enable_fmacro
 from .semantic_lvs_directives import LvsDirectiveValidationMixin
 from .semantic_pex_directives import PexDirectiveValidationMixin
-from .semantic_result_directives import ResultDirectiveValidationMixin
 from .semantic_directive_contracts import (
     DIRECTIVE_ALLOWED_ARGUMENT_COUNTS as _DIRECTIVE_ALLOWED_ARGUMENT_COUNTS,
     DIRECTIVE_MIN_ARGUMENTS as _DIRECTIVE_MIN_ARGUMENTS,
     DRC_INCREMENTAL_CONNECT_CONTRACT as _DRC_INCREMENTAL_CONNECT_CONTRACT,
-    DRC_SUMMARY_REPORT_CONTRACT as _DRC_SUMMARY_REPORT_CONTRACT,
-    ERC_SUMMARY_REPORT_CONTRACT as _ERC_SUMMARY_REPORT_CONTRACT,
     LVS_IGNORE_PORTS_CONTRACT as _LVS_IGNORE_PORTS_CONTRACT,
     LVS_REPORT_OPTION_CONTRACT as _LVS_REPORT_OPTION_CONTRACT,
     LVS_SOFTCHK_CONTRACT as _LVS_SOFTCHK_CONTRACT,
@@ -28,9 +31,22 @@ from .semantic_symbols import (
 class DirectiveValidationMixin(
     LvsDirectiveValidationMixin,
     PexDirectiveValidationMixin,
-    ResultDirectiveValidationMixin,
 ):
     """Directive-specific validation helpers used by SemanticValidator."""
+
+    @staticmethod
+    def _precision_argument(value, scope, integer):
+        if isinstance(value, str):
+            name = value.removeprefix("${")[:-1] if value.startswith("${") and value.endswith("}") else value.removeprefix("$")
+            if name.isascii() and name.isidentifier():
+                if scope.knows_variable(name.upper()):
+                    return True
+                value = os.environ.get(name, "").strip()
+            if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?", value):
+                return False
+            value = float(value)
+        return isinstance(value, (int, float)) and value > 0 and (
+            isinstance(value, int) or math.isfinite(value) and (not integer or value.is_integer()))
 
     def _normalized_argument_texts(self, node):
         normalized = []
@@ -119,7 +135,39 @@ class DirectiveValidationMixin(
     def _validate_directive_arguments(self, node, scope):
         keyword_tuple = tuple(node.keywords)
         args = node.arguments
+        if domain := GEOMETRY_TOLERANCES.get(keyword_tuple):
+            if len(args) == 1:
+                x = constant_number(args[0], lookup=scoped_lookup(self.scalar_values, scope, self.symbol_table.guards),
+                                    on_error=self.error)
+                if x is not None and (x < 0 or domain == "angle" and x > 180):
+                    self.error("semantic.drc_tolerance."+domain,
+                               "Expected an angle from 0 to 180 degrees" if domain == "angle" else "Expected a nonnegative distance",
+                               args[0])
+            return
+        named = NAMED_DIRECTIVES.get(" ".join(keyword_tuple))
+        if named:
+            if named == "property":
+                count = property_name_count(args)
+                if len(args) < count:
+                    self.error("semantic.directive.missing_argument", "SVRF PROPERTY needs an SVRF name and an OASIS name", node)
+                elif any(not isinstance(a, str) or not a for a in (args[0], args[count-1])):
+                    self.error("semantic.directive.invalid_value", "Property names cannot be empty", node)
+            elif any(not isinstance(a, str) or not a or type(a) is str and "*" in a for a in args):
+                self.error("semantic.directive.invalid_value", "Cell names must be nonempty and wildcard names must be quoted", node)
+            elif named == "cell_text" and (len(args) > 3 or len(args) >= 2 and type(args[1]) is str and args[1] == "LVS_SUPPLY"
+                                          or len(args) == 3 and not (type(args[2]) is str and args[2] == "LVS_SUPPLY")):
+                self.error("semantic.directive.argument_shape", "LVS_SUPPLY may follow a target cell or PRIMARY", node)
+            return
 
+        if keyword_tuple == ("#UNDEFINE",):
+            if len(args) != 1 or not isinstance(args[0], str) or args[0] in {"", "$"}:
+                self.error("semantic.preprocessor.undefine_name", "#UNDEFINE expects one control variable name", node)
+            return
+
+        if keyword_tuple == ("PRECISION",):
+            if len(args) in (1, 2) and not all(self._precision_argument(a, scope, len(args) == 2) for a in args):
+                self.error("semantic.directive.invalid_value", "PRECISION requires a positive number or two positive integers", node)
+            return
         if keyword_tuple == ("RESOLUTION",):
             if len(args) not in (1, 2) or not all(self._matches_numeric_argument(a, scope, positive=True, integer=True) for a in args):
                 self.error("semantic.directive.invalid_value", "RESOLUTION expects one or two positive grid integers", node)
@@ -297,28 +345,8 @@ class DirectiveValidationMixin(
                 )
             return
 
-        if keyword_tuple == ("DRC", "SUMMARY", "REPORT"):
-            self._validate_summary_report_arguments(node, _DRC_SUMMARY_REPORT_CONTRACT)
-            return
-
-        if keyword_tuple == ("DRC", "RESULTS", "DATABASE"):
-            self._validate_drc_results_database_arguments(node)
-            return
-
-        if keyword_tuple == ("ERC", "SUMMARY", "REPORT"):
-            self._validate_summary_report_arguments(node, _ERC_SUMMARY_REPORT_CONTRACT)
-            return
-
-        if keyword_tuple == ("ERC", "RESULTS", "DATABASE"):
-            self._validate_erc_results_database_arguments(node)
-            return
-
         if keyword_tuple == ("DRC", "RESULTS", "DATABASE", "PRECISION"):
-            self._validate_drc_results_database_precision_arguments(node, scope)
-            return
-
-        if keyword_tuple == ("DRC", "MAGNIFY", "RESULTS"):
-            self._validate_drc_magnify_results_arguments(node, scope)
+            results_database.validate_precision(self, node, scope)
             return
 
         if keyword_tuple == ("DRC", "MAGNIFY", "DENSITY") or keyword_tuple == ("DRC", "MAGNIFY", "NAR"):
@@ -328,18 +356,6 @@ class DirectiveValidationMixin(
                     f"{' '.join(node.keywords)} expects a positive numeric value or numeric variable",
                     node,
                 )
-            return
-
-        if keyword_tuple == ("DRC", "MAXIMUM", "RESULTS"):
-            self._validate_maximum_results_arguments(node, scope, allow_estimate=True)
-            return
-
-        if keyword_tuple == ("DRC", "MAXIMUM", "RESULTS", "NAR"):
-            self._validate_maximum_results_arguments(node, scope, allow_estimate=False)
-            return
-
-        if keyword_tuple == ("ERC", "MAXIMUM", "RESULTS"):
-            self._validate_maximum_results_arguments(node, scope, allow_estimate=False)
             return
 
         if keyword_tuple == ("PEX", "NETLIST"):

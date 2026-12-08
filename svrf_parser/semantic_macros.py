@@ -2,29 +2,25 @@
 
 from graphlib import CycleError, TopologicalSorter
 
-from .symbol_availability import Availability, guarded_availability
-
-
-def _compatible(left, right):
-    return all((key, not value) not in right for key, value in left)
+from .symbol_availability import Availability
 
 
 def enable_fmacro(validator, node, path):
-    if any(_compatible(path, other) for other in validator.fmacro_enable_paths):
+    if any(validator.symbol_table.paths_overlap(path, other) for other in validator.fmacro_enable_paths):
         validator.error("semantic.preprocessor.duplicate_using", "#USING KEYWORD FMACRO may only appear once", node)
     validator.fmacro_enable_paths.append(path)
 
 
 def check_fmacro_enablement(validator):
     for node, path in validator.fmacro_calls:
-        if guarded_availability(validator.fmacro_enable_paths, path) != Availability.DEFINITE:
+        if validator.symbol_table.cover(validator.fmacro_enable_paths, path) != Availability.DEFINITE:
             validator.warning("semantic.macro.fmacro_not_enabled", "FMACRO requires #USING KEYWORD FMACRO", node)
 
 
 def check_macro_call(validator, name, node, scope, device):
     table = validator.symbol_table
     choices = [(guard, macro) for guard, macro in table.macro_definitions.get(name.upper(), ())
-               if _compatible(guard, scope.branch_path)]
+               if table.paths_overlap(guard, scope.branch_path)]
     if not choices:
         return
     count = len(node.cmacro_args if device else node.arguments)
@@ -43,8 +39,8 @@ def check_macro_call(validator, name, node, scope, device):
         edges.extend((macro, node, guard | scope.branch_path) for guard, macro in choices)
 
 
-def check_macro_cycles(validator):
-    edges = validator.macro_calls
+def guarded_cycle_sites(edges, table):
+    """Yield references that can return to their owner on one reachable branch."""
     if not edges:
         return
     # Discard acyclic dependencies once. Only explore guard combinations in the
@@ -68,10 +64,15 @@ def check_macro_cycles(validator):
             while pending:
                 current, path = pending.pop()
                 if current is owner:
-                    validator.error("semantic.macro.recursive", f"Recursive expansion of DMACRO {owner.name}", call)
+                    yield owner, call
                     break
                 if current not in candidates or (current, path) in seen:
                     continue
                 seen.add((current, path))
                 pending.extend((target, path | guard) for target, _, guard in edges[current]
-                               if _compatible(guard, path))
+                                 if table.paths_overlap(guard, path))
+
+
+def check_macro_cycles(validator):
+    for owner, call in guarded_cycle_sites(validator.macro_calls, validator.symbol_table):
+        validator.error("semantic.macro.recursive", f"Recursive expansion of DMACRO {owner.name}", call)

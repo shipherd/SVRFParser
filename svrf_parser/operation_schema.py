@@ -9,6 +9,16 @@ from .tokens import TokenType
 
 TT = TokenType
 
+# Operation and option families identified by the connectivity extraction reference.
+CONNECTIVITY_DEPENDENCY = {
+    "DFM CRITICAL AREA": "critical_area",
+    **dict.fromkeys(("NET", "NOT NET", "NET AREA", "NET AREA RATIO", "NET AREA RATIO ACCUMULATE",
+                     "NET AREA RATIO COUPLED", "STAMP", "NET INTERACT"), "always"),
+    **dict.fromkeys(("CUT", "ENCLOSE", "INTERACT", "TOUCH", "NOT CUT", "NOT ENCLOSE",
+                     "NOT INTERACT", "NOT TOUCH"), "by_net"),
+    **dict.fromkeys(("AND", "INT", "EXT", "ENC", "WITH NEIGHBOR", "NOT WITH NEIGHBOR"), "filter"),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class OperationSchema:
@@ -132,10 +142,6 @@ class OperationSchemaRegistry:
                 "allow_nonstatement_expression_newline": True,
                 "bracket_modifier_mode": "expression",
             }
-            net_idx = next_non_newline_index(idx)
-            if net_idx < len(tokens) and tokens[net_idx].type == TT.IDENT and tokens[net_idx].value == "NET":
-                words = tuple(words) + ("NET",)
-                idx = net_idx + 1
         elif second == "RDB":
             updates = {
                 "parse_strategy": "dfm_rdb",
@@ -207,3 +213,8 @@ OPERATION_SCHEMAS = tuple(
 
 
 OPERATION_SCHEMA_REGISTRY = OperationSchemaRegistry(OPERATION_SCHEMAS, OPERATION_SCHEMA_SPEC.contracts)
+SELECTION_CONTRACTS = {c.name: c for c in OPERATION_SCHEMA_SPEC.contracts if c.selection_measure}
+LENGTH_SELECTIONS = frozenset(name for name, c in SELECTION_CONTRACTS.items()
+                              if c.selection_measure in {"edge_length", "path_length"})
+POLYGON_CONTRACTS = {name: c for name, c in SELECTION_CONTRACTS.items() if name not in LENGTH_SELECTIONS}
+SCALAR_SELECTION_MEASURES = frozenset({"AREA", "PERIMETER", "LENGTH"})

@@ -313,9 +313,9 @@ class TestManualExamples(unittest.TestCase):
         tree, warnings = parse_with_diagnostics("_T = M1 WITH WIDTH <= MIN_W")
         self.assertEqual(warnings, [])
         node = tree.statements[0]
-        self.assertIsInstance(node.expression, ast.ConstrainedExpr)
-        self.assertEqual(node.expression.expr.op, "WITH WIDTH")
-        self.assertIsNone(node.expression.expr.right)
+        self.assertIsInstance(node.expression, ast.DRCOp)
+        self.assertEqual(node.expression.op, "WITH WIDTH")
+        self.assertEqual([n.name for n in node.expression.operands], ["M1"])
         self.assertEqual(node.expression.constraints[0].op, "<=")
 
     def test_property_block_ternary_assignment(self):
@@ -393,12 +393,9 @@ class TestManualExamples(unittest.TestCase):
             ["SHAPE_SET", "SHAPE_SET_X", "SHAPE_SET_Y"],
             [operand.name for operand in assignment.expression.operands],
         )
-        self.assertEqual("OVERLAP", assignment.expression.modifiers[0])
-        self.assertIn("ABUT ALSO", assignment.expression.modifiers)
-        self.assertIn("MULTI", assignment.expression.modifiers)
-        self.assertTrue(
-            any(isinstance(modifier, ast.ConstrainedExpr) for modifier in assignment.expression.modifiers)
-        )
+        options, fields = assignment.expression.modifiers[:3], assignment.expression.modifiers[3:]
+        self.assertEqual([o.kind for o in options], ["OVERLAP", "ABUT ALSO", "MULTI"])
+        self.assertEqual([(f.name.value,f.constraints[0].op) for f in fields], [("LY",">"),("LX",">"),("-",">=")])
 
     def test_dfm_property_bracket_body_on_same_line_is_modifier(self):
         tree, warnings = parse_with_diagnostics("X = DFM PROPERTY MDV_sync [sid = GLOBALNETID(MDV_sync)]\n", strict=True)
@@ -408,7 +405,9 @@ class TestManualExamples(unittest.TestCase):
         self.assertEqual(node.expression.op, "DFM PROPERTY")
         self.assertEqual(["MDV_SYNC"], [operand.name for operand in node.expression.operands])
         self.assertEqual(1, len(node.expression.modifiers))
-        self.assertIsInstance(node.expression.modifiers[0], ast.BinaryOp)
+        field, = node.expression.modifiers
+        self.assertIsInstance(field, ast.DfmPropertyDefinition)
+        self.assertEqual((field.name.value, field.expression.name), ("sid", "GLOBALNETID"))
 
     def test_dfm_property_newline_stops_before_following_expression_statement(self):
         text = "X = DFM PROPERTY M1_LC\nALL_CPO_S1\n"
@@ -458,8 +457,8 @@ class TestManualExamples(unittest.TestCase):
         self.assertIsInstance(node, ast.LayerAssignment)
         self.assertIsInstance(node.expression, ast.DRCOp)
         self.assertEqual(node.expression.op, "WITH TEXT")
-        self.assertIn("PRIMARY", node.expression.modifiers)
-        self.assertIn("ONLY", node.expression.modifiers)
+        flag, = node.expression.modifiers
+        self.assertEqual((flag.kind, flag.source_text), ("PRIMARY ONLY", "PRIMARY ONLY"))
 
     def test_dollar_reference_expression(self):
         text = "_T = OFFGRID LAYER_A 0.001 * $PRECISION REGION 0.005"
@@ -547,7 +546,7 @@ class TestManualExamples(unittest.TestCase):
         self.assertEqual(len(tree.statements), 2)
         self.assertIsInstance(tree.statements[0], ast.TraceProperty)
         self.assertEqual(tree.statements[0].device, "DEV1")
-        self.assertEqual(tree.statements[0].args, ["P1"])
+        self.assertEqual([(f.kind, f.value.name) for f in tree.statements[0].args], [("SOURCE", "P1")])
         self.assertIsInstance(tree.statements[1], ast.Group)
         self.assertEqual(tree.statements[1].name, "G1")
         self.assertEqual(tree.statements[1].members, ["A"])
@@ -604,11 +603,11 @@ class TestManualExamples(unittest.TestCase):
         self.assertEqual(tree.statements[0].expression.op, "?:")
 
     def test_group_wildcard_pattern(self):
-        tree = parse("GROUP CHK_DENSITY_ONLY ?.DN.?")
+        tree = parse("GROUP Family ?.Band.?")
         node = tree.statements[0]
         self.assertIsInstance(node, ast.Group)
-        self.assertEqual(node.name, "CHK_DENSITY_ONLY")
-        self.assertIn("DN.?", [str(member) for member in node.members])
+        self.assertEqual(node.name, "FAMILY")
+        self.assertEqual(node.members, ["?.BAND.?"])
 
     def test_group_same_line_statement_boundary(self):
         tree, warnings = parse_with_diagnostics("GROUP G1 A B GROUP G2 C\n", strict=True)
@@ -746,7 +745,7 @@ class TestManualExamples(unittest.TestCase):
         node = tree.statements[0]
         self.assertIsInstance(node.expression, ast.BinaryOp)
 
-    def test_dfm_rdb_parenthesized_modifier(self):
+    def test_dfm_rdb_parenthesized_layer(self):
         text = "RULE1 {\n  DFM RDB (FLATTEN POST_DRIVER_ACT) LUP_2_INJ.RDB NOEMPTY NOPSEUDO MAXIMUM ALL\n}\n"
         tree, warnings = parse_with_diagnostics(text)
         self.assertEqual(warnings, [])
@@ -755,12 +754,12 @@ class TestManualExamples(unittest.TestCase):
         self.assertEqual(len(node.body), 1)
         self.assertIsInstance(node.body[0], ast.DRCOp)
         self.assertEqual(node.body[0].op, "DFM RDB")
-        self.assertEqual(
-            ["(FLATTEN POST_DRIVER_ACT)", "LUP_2_INJ.RDB", "NOEMPTY", "NOPSEUDO", "MAXIMUM", "ALL"],
-            node.body[0].modifiers,
-        )
+        op = node.body[0]
+        self.assertEqual(op.operands[0].op, "FLATTEN")
+        self.assertEqual(op.modifiers[0].value, "LUP_2_INJ.RDB")
+        self.assertEqual([c.keywords for c in op.modifiers[1:]], [["NOEMPTY"], ["NOPSEUDO"], ["MAXIMUM", "ALL"]])
 
-    def test_dfm_rdb_nested_parenthesized_modifier_in_strict_mode(self):
+    def test_dfm_rdb_nested_parenthesized_layer_in_strict_mode(self):
         text = (
             "RULE1 {\n"
             "  DFM RDB (FLATTEN (SIZE TRIGGER_SOURCE BY 45)) LUP_13_0_1_WIN.RDB NOEMPTY NOPSEUDO MAXIMUM ALL\n"
@@ -772,19 +771,19 @@ class TestManualExamples(unittest.TestCase):
         self.assertIsInstance(node, ast.RuleCheckBlock)
         self.assertEqual(len(node.body), 1)
         self.assertIsInstance(node.body[0], ast.DRCOp)
-        self.assertEqual(
-            node.body[0].modifiers,
-            ["(FLATTEN (SIZE TRIGGER_SOURCE BY 45))", "LUP_13_0_1_WIN.RDB", "NOEMPTY", "NOPSEUDO", "MAXIMUM", "ALL"],
-        )
+        op = node.body[0]
+        self.assertEqual(op.operands[0].source_text, "(FLATTEN (SIZE TRIGGER_SOURCE BY 45))")
+        self.assertEqual(op.modifiers[0].value, "LUP_13_0_1_WIN.RDB")
 
-    def test_dfm_rdb_names_are_not_layer_operands(self):
+    def test_dfm_rdb_filename_is_not_a_layer_operand(self):
         tree, warnings = parse_with_diagnostics("DFM RDB BAD_CHIP DTCD.R.9.1.TCDDMY_ALL NOEMPTY\n")
         self.assertEqual(warnings, [])
         node = tree.statements[0]
         self.assertIsInstance(node, ast.DRCOp)
         self.assertEqual("DFM RDB", node.op)
-        self.assertEqual([], node.operands)
-        self.assertEqual(["BAD_CHIP", "DTCD.R.9.1.TCDDMY_ALL", "NOEMPTY"], node.modifiers)
+        self.assertEqual([n.name for n in node.operands], ["BAD_CHIP"])
+        self.assertEqual((node.modifiers[0].kind, node.modifiers[0].value), ("FILE", "DTCD.R.9.1.TCDDMY_ALL"))
+        self.assertEqual(node.modifiers[1].keywords, ["NOEMPTY"])
 
     def test_dfm_dv_treats_dvparams_clause_as_modifiers(self):
         text = (
@@ -801,7 +800,9 @@ class TestManualExamples(unittest.TestCase):
         self.assertIsInstance(node.expression, ast.DRCOp)
         self.assertEqual(node.expression.op, "DFM DV")
         self.assertEqual([operand.name for operand in node.expression.operands[:2]], ["PSD", "PW_0"])
-        self.assertIn("DVPARAMS", node.expression.modifiers)
+        params, = [m for m in node.expression.modifiers if isinstance(m, ast.VoltageParameters)]
+        self.assertEqual((params.min_property.value, params.max_property.value, params.sync_property.value),
+                         ("min_vol", "max_vol", "syncID"))
 
     def test_bracket_plus_equals_expression(self):
         tree, warnings = parse_with_diagnostics("_T = [+= COUNT(A)] > 0")
@@ -912,6 +913,9 @@ class TestManualExamples(unittest.TestCase):
         node = tree.statements[0]
         self.assertIsInstance(node, ast.LayerAssignment)
         self.assertIsInstance(node.expression, ast.DRCOp)
+        selected = node.expression.operands[0]
+        self.assertIsInstance(selected, ast.DRCOp)
+        self.assertEqual((selected.op,selected.modifiers), ("INTERACT",["SINGULAR","ALSO"]))
 
     def test_region_extents_modifier_inside_parenthesized_operation(self):
         text = (
@@ -945,6 +949,14 @@ class TestManualExamples(unittest.TestCase):
         self.assertEqual(warnings, [])
         node = tree.statements[0]
         self.assertIsInstance(node, ast.LayerAssignment)
+        select = node.expression.right
+        self.assertIsInstance(select, ast.DRCOp)
+        self.assertEqual((select.op, select.operands[0].op), ("WITH NEIGHBOR", "INTERACT"))
+        count, = select.constraints
+        space, = select.modifiers
+        distance, = space.arguments
+        self.assertEqual((count.op, count.value.value, space.kind, distance.op, distance.value.value),
+                         ("==", 1, "SPACE", "<=", 0.5))
 
     def test_path_length_prefix_operation(self):
         text = "_T = EDGE_SET_A COIN EDGE (PATH LENGTH (EDGE_SET_B OR EDGE EDGE_SET_A) > 0.27)"
@@ -1209,9 +1221,10 @@ class TestManualExamples(unittest.TestCase):
         self.assertIsInstance(rule, ast.RuleCheckBlock)
         node = rule.body[0]
         self.assertIsInstance(node, ast.LayerAssignment)
-        self.assertIsInstance(node.expression, ast.ConstrainedExpr)
-        self.assertEqual(node.expression.expr.op, "LENGTH")
-        self.assertEqual(node.expression.constraints[0].op, "<")
+        self.assertIsInstance(node.expression, ast.DRCOp)
+        self.assertEqual(node.expression.op, "LENGTH")
+        self.assertEqual(node.expression.operands[0].op, "COIN EDGE")
+        self.assertEqual(node.expression.constraints[0].source_text, "< MIN_LENGTH")
 
     def test_rule_expression_newline_does_not_swallow_next_parenthesized_statement(self):
         text = (
@@ -1469,8 +1482,9 @@ class TestManualExamples(unittest.TestCase):
         self.assertEqual(warnings, [])
         node = tree.statements[0]
         self.assertIsInstance(node, ast.LayerAssignment)
-        self.assertIsInstance(node.expression, ast.ConstrainedExpr)
-        self.assertEqual(node.expression.expr.op, "PERIMETER")
+        self.assertIsInstance(node.expression, ast.DRCOp)
+        self.assertEqual(node.expression.op, "PERIMETER")
+        self.assertEqual(node.expression.operands[0].source_text, "M1")
 
     def test_documented_parallel_and_perpendicular_abbreviations(self):
         text = (

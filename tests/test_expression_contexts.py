@@ -3,6 +3,7 @@ import unittest
 from svrf_parser import ast, parse, validate_svrf
 from svrf_parser.expression_contexts import (
     LAYER_EXPRESSION,
+    LITERAL_STRING,
     PROPERTY_EXPRESSION,
     RULE_BODY_OPERATION,
     SCALAR_EXPRESSION,
@@ -53,6 +54,15 @@ class ExpressionContextAnnotationTests(unittest.TestCase):
 
         self.assertIn(SCALAR_EXPRESSION, annotations.get(value))
         self.assertEqual("scalar", annotations.semantic_context_for(value))
+
+    def test_explicit_layer_and_name_roles_override_a_scalar_parent(self):
+        source = 'X = (Missing NOT NET RailName) ? 1 : 0'
+        tree = parse(source, strict=True)
+        op = tree.statements[0].expression.left
+        tags = annotate_expression_contexts(tree)
+        self.assertEqual(tags.get(op.operands[0]), {LAYER_EXPRESSION})
+        self.assertEqual(tags.get(op.operands[1]), {LITERAL_STRING})
+        self.assertEqual([d.code for d in validate_svrf(source, strict=True).errors], ["semantic.reference.undefined"])
 
 
 if __name__ == "__main__":
