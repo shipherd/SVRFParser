@@ -54,6 +54,7 @@ print([s.name for s in result.program.statements if hasattr(s, "name")])
 ### Includes and symbol policy
 
 - Validation expands standalone `INCLUDE` and `#INCLUDE` **before parsing**. An include can supply part of an expression or a rule body. Relative paths, including nested ones, use `run_directory` or the process working directory, not the including file's directory. For anonymous text, provide `run_directory` to enable expansion. Use `follow_includes=False` to retain include nodes instead.
+- Python normally looks for unresolved layer names in sibling files when validating a named file. Set `classify_external=False` to skip that search and keep the original diagnostic and source location. This is independent of include expansion. For an isolated audit, use both `--no-includes` and `--no-classify-external` with `audit_sample_corpus.py`.
 - Both preprocessor branches remain in the AST. `#PRAGMA ENV` supplies a default for an unset environment variable in include paths; `#PRAGMA DEFENV` also covers empty values. Defaults follow source order without changing the process environment. Missing files and cycles carry source locations and include stacks.
 - By default, standalone include lines inside ordinary block comments can expand. Set `include_in_block_comments=False` to disable this. Line comments, TVF function scripts, embedded filename-list arguments, and opaque or partially parsed protected blocks do not trigger include reads.
 - Inside a protected macro conditional, both `INCLUDE` and `#INCLUDE` can expand. If the payload needs its enclosing macro to be understood, the resolver checks that occurrence against already-read text, without opening a file to decide whether the payload is plaintext. Including the same fragment at top level does not inherit the macro's decision.
@@ -124,6 +125,10 @@ The Python registry reads its directive option contracts from the packaged speci
 
 A declared `SOURCE SYSTEM` requires a `SOURCE PATH` and may appear only once in a given preprocessor configuration. SPICE accepts multiple filenames on one or more statements; CNET accepts one database directory. Quoted and unquoted source filenames retain their original case and source ranges. Validation does not open the netlist or expand environment variables in its name.
 
+`VIRTUAL CONNECT NAME` and `VIRTUAL CONNECT BOX NAME` preserve bare net names as `TraceName` and quoted names as `StringLiteral`. For example, `Rail:2` stays one name; `"OPEN"` is a name, not a flag. Cell and port selectors are ordered `GeometryOption` fields with source spans. `PORTS ONLY` must be last and cannot accompany `CELL`, `CELL LIST` or `OPEN`. A cell selector needs `DEPTH ALL` in the same configuration, and its named list must be an `LVS CELL LIST`, not a layout list. Either provider may follow the use. A known non-string variable cannot supply a net name. Report validation distinguishes `NO` from `YES [UNSATISFIED]` and checks known maximum counts against the positive-integer requirement. The parser does not simulate connectivity or resolve physical hcells.
+
+For AST consumers, `VIRTUAL CONNECT REPORT` now stores `YES`, `NO` and `UNSATISFIED` as ordered option arguments rather than extra directive keywords. `LVS CELL LIST` stores side qualifiers first, followed by the list name and its members. Two active lists cannot declare the same concrete cell spelling. These checks do not expand wildcards against a layout or execute macro calls to discover global settings.
+
 `LVS REPORT PINSWAPPED` keeps each device element and optional model together in a `DeviceSelector` (`component_type`, `component_subtype`). Unquoted names are `TraceName` nodes; quoted names are `StringLiteral` nodes. `ORIGINAL SUBTYPE` requires an explicit `CCI`, `QUERY` or `XDB` option on an active `MASK SVDB DIRECTORY`. Match the full `MASK SVDB DIRECTORY` keyword sequence, not a generic `MASK` directive: the first argument is a case-preserving `StringLiteral` path, followed by `GeometryOption` flags or preprocessor branches. A directory named `QUERY` alone does not qualify. Conditional database options retain their branches; mutually exclusive options on separate branches do not conflict. The parsers do not run LVS or create a database.
 
 In a partial deck, an explicit declaration is checked as written; a known incompatible `LAYOUT SYSTEM` suppresses preservation-dependent type findings. Write `LAYOUT PATH "LAYER"` when the input filename is literally `LAYER`.
@@ -176,11 +181,11 @@ To reproduce the inventory against an extracted reference without writing a repo
 python -B coverage_analysis.py reference/toc.json --worked-examples --no-write
 ```
 
-The reference dictionary contains 2,112 marked example blocks across 714 topics. With `SVRF_MANUAL_ROOT` set, the suite checks **846 whole blocks (40.1%) in 427 topics (59.8%)**. The other 287 example-bearing topics have no whole block selected: 46 layer operations and 241 specifications. An unselected block can be a fragment, report output or another language; it is not a parser failure. Another 115 dictionary topics have no marked example block: 57 have a local usage line for deriving tests and 58 do not.
+The reference dictionary contains 2,112 marked example blocks across 714 topics. With `SVRF_MANUAL_ROOT` set, the suite checks **865 whole blocks (41.0%) in 435 topics (60.9%)**. The other 279 example-bearing topics have no whole block selected: 46 layer operations and 233 specifications. An unselected block can be a fragment, report output or another language; it is not a parser failure. Another 115 dictionary topics have no marked example block: 57 have a local usage line for deriving tests and 58 do not.
 
-- 475 curated examples from 195 topics must parse and round-trip; 176 self-contained cases must also validate without diagnostics. The source-input, layout-rename and LVS supply-abort examples are checked against the fields and positions in the reference text. The deliberately invalid negative `SNAP` grid is checked for the expected diagnostic rather than counted as valid. See [the manual evidence inventory](BENCHMARK.md#direct-manual-evidence-2026-12-08) for the breakdown.
+- 498 curated examples from 205 topics must parse and round-trip; 198 self-contained cases must also validate without diagnostics. Tests check fields and source positions for virtual connections, source inputs, layout rename controls and LVS supply-abort settings. The forbidden `PORTS ONLY` combinations and the negative `SNAP` grid are checked for their diagnostics, not counted as valid. See [the manual evidence inventory](BENCHMARK.md#direct-manual-evidence-2026-12-10).
 - 107 blocks from 90 topics contain only documented closed keyword forms. Each row must produce one directive with the expected fields and pass strict validation. Another 275 single-line blocks from 153 topics check the statement kind, argument spellings and order for simple open-ended directives. These checks use the source examples as expectations, not the other parser. Eleven positional blocks also appear in the curated suite.
-- Set `SVRF_NATIVE_EXE` to compare C against the same inputs. Separate tests cover fragments and negative cases. **427/714 measures direct example evidence, not complete grammar or semantic conformance.** The optional inventory command counts test selections without running them or distributing reference text.
+- Set `SVRF_NATIVE_EXE` to compare C against the same inputs. Four closed-choice blocks also appear in the curated suite. **435/714 measures direct example evidence, not complete grammar or semantic conformance.** The optional inventory command counts test selections without running them or distributing reference text.
 
 To run the layout-input, original-layer and extraction-warning suites together:
 
@@ -199,20 +204,21 @@ For parallel verification, configure the companion C build with `SVRF_PYTHON_REF
 | `reference.selection` | Original-layer declarations, guarded aliases and cycles, rule names and check selection |
 | `reference.results` | Warning types and label counts, cell-list scopes, output files, result maps and report settings |
 | `reference.measurements` | Primary and secondary layout inputs, placement, numeric expressions, transforms, layout windows and preserving layers |
+| `reference.virtual` | Net-name spelling, cell selectors, guarded providers, report options and positive limits |
 
 ```sh
-ctest --preset msvc -R "reference[.](selection|results|measurements)" --parallel 3 --output-on-failure
+ctest --preset msvc -R "reference[.](selection|results|measurements|virtual)" --parallel 4 --output-on-failure
 ```
 
-To run the six worked topics concurrently in three independent groups:
+To run the sixteen worked topics concurrently in four independent groups:
 
 ```sh
-ctest --preset msvc -L worked-controls --parallel 3 --output-on-failure
+ctest --preset msvc -L worked-controls --parallel 4 --output-on-failure
 ```
 
 Use the `gcc` preset for GCC. The groups are `reference.worked.source`,
-`reference.worked.layout` and `reference.worked.supply`. Without
-`SVRF_MANUAL_ROOT` these three tests are reported as skipped, not passed.
+`reference.worked.layout`, `reference.worked.supply` and `reference.worked.virtual`. Without
+`SVRF_MANUAL_ROOT` these four tests are reported as skipped, not passed.
 
 Substitute the `gcc` preset for a GCC build. The measurements group also checks
 one deck where a single `MAG` has two independent findings and a path-width
@@ -319,7 +325,7 @@ Zero is a valid tolerance. `STRING` excludes numeric tolerances and parenthesize
 
 For `DENSITY`, `STEP 4 -1` is one subtraction; `STEP 4 (-1)` supplies a separate, invalid negative second axis. `DensityDimensions.values` preserves this difference through formatting. Validation checks positivity and even division on each statically known axis; it does not infer unknown variable values. `DensityReport.destination` preserves case in filenames and treats quoted pipe commands as data. These checks do not evaluate geometry or certify all density formulas and options.
 
-A separate [screen of all 1,266 unselected blocks](BENCHMARK.md#screening-the-remaining-topics) found 778 with matching trees and stable formatted output, 474 rejected by all builds, and 14 discrepancies across 12 topics. Each discrepancy is in output, a script or an illustration rather than a standalone rule. Of the 287 topics without a selected example, 239 already have at least one mechanically matching block. This screen is not counted as proof of correct interpretation.
+An [earlier screen of the 1,266 blocks then unselected](BENCHMARK.md#screening-the-remaining-topics) found 778 with matching trees and stable formatted output, 474 rejected by all builds, and 14 discrepancies across 12 topics. Each discrepancy was in output, a script or an illustration rather than a standalone rule. Agreement alone is not proof of correct interpretation.
 
 The private-corpus check grades polygon coordinates against the source, not just against the other parser. Across 1,242 recognizable `POLYFILL` lists, formatting and reparsing preserved all 117,590 coordinate fields, including 888 negative values. The corpus contains no physical `PEX XACT CONTROL` declaration; its positive tests come from the manual and synthetic cases.
 

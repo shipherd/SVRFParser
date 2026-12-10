@@ -1,5 +1,103 @@
 # Python and C corpus benchmark
 
+## Direct manual evidence: 2026-12-10
+
+The suite now selects **865/2,112 whole example blocks (41.0%) in
+435/714 example-bearing topics (60.9%)**. This is direct example coverage,
+not a language-conformance percentage. The 279 topics with no selected
+example comprise 233 specification statements and 46 operations.
+Another 115 dictionary topics have no marked examples.
+
+| Evidence | Blocks | Topics |
+| --- | ---: | ---: |
+| Curated whole decks, including specified negative cases | 498 | 205 |
+| Closed keyword choices | 107 | 90 |
+| Simple positional statements | 275 | 153 |
+| Union | 865 | 435 |
+
+Of the curated blocks, 198 are standalone positive validation cases.
+Eleven positional and four closed-choice blocks also belong to the curated
+set. Relative to the December 8 inventory this adds **19 distinct blocks
+and eight topics**. Nine virtual connection settings and LVS cell lists
+contribute 23 curated blocks. The source-driven tests check net spellings,
+quoted names, selectors, flags, count values and source ranges. Twenty-two
+blocks validate as written. The other block deliberately mixes `PORTS ONLY`
+with incompatible options in two statements; both diagnostics must point
+at the prohibited option. The incomplete incremental example with an
+ellipsis is excluded. A duplicate concrete cell name in the description
+of LVS cell lists is a separate negative test, not a 24th marked block.
+
+**Independent configuration checks.** For both diagnostic modes a
+four-world oracle grades two independently guarded providers (depth and
+list declaration), a guarded use and both declaration orders: 500
+mode/deck pairs. Another 50 check duplicate literal membership in
+overlapping and disjoint branches. The reference grammar does not supply
+physical hierarchy or wildcard expansion results; these checks make no
+claim about connectivity in an actual layout.
+
+One adjacent limitation is verified: both implementations still accept
+the separate prose example that disallows two `TRACE PROPERTY` overrides
+of the same source property in one LVS cell list. Detecting duplicated
+cell members is not the same check as detecting duplicated overrides.
+
+**Isolated validation.** Python now has an explicit `classify_external=False`
+option in addition to `follow_includes=False`. The matching C CLI options
+are `--no-classify-external --no-includes`. The distinction matters: on a
+named file, disabling only includes in Python can still turn an undefined
+reference into a companion or external candidate without moving the error.
+The isolated mode preserves the real input filename and source coordinates
+without scanning siblings.
+
+In 24 real files a source scan found 22 candidate `VIRTUAL CONNECT COLON`
+and five candidate `VIRTUAL CONNECT NAME` lines. The positioned MSVC and
+GCC trees both contained 20 active colon settings and three active name
+statements with six net-name fields. Their values and ranges matched the
+source rows; four textual hits were not active directives. These inputs
+do not exercise all selectors or options.
+
+The two Release C builds emitted identical positioned trees for all
+1,559,148 top-level statements in all 205 files. Compared with the
+previous native release, exactly three files changed. Removing only the
+`VIRTUAL CONNECT NAME` argument representation from the three changed
+statements made their old and new positioned trees identical.
+
+Python's recovery parse also matched GCC's normalized statement trees
+for every file. In a separate strict pass with include following and
+sibling classification both disabled, Python, MSVC and GCC agreed on
+all 818,493 diagnostics, in order, by code, severity and source range
+(lines, columns and offsets). This is cross-implementation agreement,
+not a claim that the real inputs validate cleanly in isolation.
+
+The Python suite passed 1,549 tests with the manual, native executable
+and representative integration input enabled; none were skipped. MSVC
+and GCC each passed 13/13 CTest groups. Without the manual, CTest marked
+all four manual-dependent control groups skipped in both builds.
+
+**Cost of the extra checks.** Median process CPU milliseconds per synthetic
+deck, comparing the published parser to this revision:
+
+| Input | Python before / after | MSVC before / after | GCC before / after |
+| --- | ---: | ---: | ---: |
+| 128 layer declarations and 128 single-copy rules | 93.75 / 89.84 | 1.95 / 1.95 | 3.42 / 3.42 |
+| 128 LVS lists, 128 scoped net selections and three controls | 101.56 / 117.19 | 2.44 / 1.95 | 3.91 / 3.42 |
+
+Both inputs validated cleanly. Five measured batches alternated revision
+order after warm-up. Each Python batch timed four in-memory strict
+validations; native Release CLIs processed the same file 32 times per
+batch with includes and classification off. Native timings include startup
+and I/O. Other verification ran concurrently. The virtual-heavy Python
+case took about 15% more CPU with located fields and guarded validation;
+the native differences are within one timer increment per batch. These
+figures do not establish a general speedup.
+
+Two real files under 64 KiB containing active `VIRTUAL CONNECT NAME`
+statements also validated without diagnostics on both revisions. Median
+CPU milliseconds per file (before / after) were 4.883 / 4.883 for Python,
+0.229 / 0.244 for MSVC and 0.488 / 0.488 for GCC. Five batches after
+warm-up alternated revision order, with 32 in-memory validations per
+Python batch and 1,024 file validations per native CLI batch. These two
+small files are not a timing sample for the full corpus.
+
 ## Direct manual evidence: 2026-12-08
 
 This audit uses two separate denominators. The dictionary indexes 760 distinct

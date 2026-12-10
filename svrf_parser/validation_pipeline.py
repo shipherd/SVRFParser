@@ -48,9 +48,9 @@ def validate_svrf(
     unresolved_policy="strict",
     symbol_manifest=None,
     run_directory=None,
-    *, include_in_block_comments=True,
+    *, include_in_block_comments=True, classify_external=True,
 ):
-    """Validate whether *text* is a valid SVRF file."""
+    """Validate *text*. Disable classify_external to leave unresolved names unclassified without scanning siblings."""
 
     try:
         unresolved_policy = normalize_unresolved_policy(unresolved_policy)
@@ -109,7 +109,7 @@ def validate_svrf(
         str(Path(doc.filename).resolve())
         for doc in documents
         if is_pathlike_filename(doc.filename)
-    )
+    ) if classify_external else frozenset()
     companion_file_cache = {}
     companion_pattern_cache = {}
     policy_summary = new_policy_summary(
@@ -121,13 +121,12 @@ def validate_svrf(
         symbol_table=symbol_pass.symbol_table,
     )
     for doc in documents:
-        semantic_diags = reclassify_unresolved_reference_diagnostics(
-            doc,
-            [diag for diag in semantic_pass.diagnostics if diag.filename == doc.filename],
-            known_doc_paths,
-            file_cache=companion_file_cache,
-            pattern_cache=companion_pattern_cache,
-        )
+        semantic_diags = [diag for diag in semantic_pass.diagnostics if diag.filename == doc.filename]
+        if classify_external:
+            semantic_diags = reclassify_unresolved_reference_diagnostics(
+                doc, semantic_diags, known_doc_paths, file_cache=companion_file_cache,
+                pattern_cache=companion_pattern_cache,
+            )
         semantic_diags = apply_unresolved_symbol_policy(
             semantic_diags,
             strict=strict,
@@ -213,7 +212,7 @@ def is_valid_svrf(
     unresolved_policy="strict",
     symbol_manifest=None,
     run_directory=None,
-    *, include_in_block_comments=True,
+    *, include_in_block_comments=True, classify_external=True,
 ):
     """Return ``True`` if *text* is a valid SVRF file, ``False`` otherwise."""
 
@@ -225,7 +224,7 @@ def is_valid_svrf(
         unresolved_policy=unresolved_policy,
         symbol_manifest=symbol_manifest,
         run_directory=run_directory,
-        include_in_block_comments=include_in_block_comments,
+        include_in_block_comments=include_in_block_comments, classify_external=classify_external,
     ).valid
 
 
@@ -236,7 +235,7 @@ def is_valid_svrf_file(
     unresolved_policy="strict",
     symbol_manifest=None,
     run_directory=None,
-    *, include_in_block_comments=True,
+    *, include_in_block_comments=True, classify_external=True,
 ):
     """Return ``True`` if the file at *path* is a valid SVRF file."""
 
@@ -252,7 +251,7 @@ def is_valid_svrf_file(
         unresolved_policy=unresolved_policy,
         symbol_manifest=symbol_manifest,
         run_directory=run_directory,
-        include_in_block_comments=include_in_block_comments,
+        include_in_block_comments=include_in_block_comments, classify_external=classify_external,
     )
 
 
@@ -263,7 +262,7 @@ def validate_svrf_file(
     unresolved_policy="strict",
     symbol_manifest=None,
     run_directory=None,
-    *, include_in_block_comments=True,
+    *, include_in_block_comments=True, classify_external=True,
 ):
     """Validate the file at *path* and return a ``ValidationResult``."""
 
@@ -300,5 +299,5 @@ def validate_svrf_file(
         unresolved_policy=normalized_policy,
         symbol_manifest=symbol_manifest,
         run_directory=run_directory,
-        include_in_block_comments=include_in_block_comments,
+        include_in_block_comments=include_in_block_comments, classify_external=classify_external,
     )

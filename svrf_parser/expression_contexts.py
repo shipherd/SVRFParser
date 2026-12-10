@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from . import ast, dfm_analyze, dfm_property, directional_grid, net_ratio, offgrid
 from . import dfm_edge_geometry, layout_exceptions, layout_extents, layout_preservation, layout_windows, rectangles, result_magnification, transforms, measurement_table
 from . import layout_inputs, pin_reports, report_warnings, result_limits, result_reporting, results_database, rule_selection
+from . import virtual_connect
+from .name_syntax import ascii_name_key
 from .cell_selection import argument_role
 from .command_dictionary import GEOMETRY_TOLERANCES
 from .layout_cell_lists import HEADS as CELL_LIST_HEADS
@@ -52,6 +54,7 @@ class ExpressionContextAnnotations:
     _tags_by_id: dict[int, set[str]] = field(default_factory=dict)
     scalar_bound_names: set[str] = field(default_factory=set)
     top_cell_names: set[str] = field(default_factory=set)
+    virtual_net_names: set[str] = field(default_factory=set)
     grid_layer_names: set[str] = field(default_factory=set)
     grid_shared: dict[int, list] = field(default_factory=dict)
     needs_database_units: bool = False
@@ -172,6 +175,19 @@ def _push_statement_contexts(pending, annotations, node, context):
         return
     if isinstance(node, ast.Directive):
         words = tuple(node.keywords)
+        if words[:3] == virtual_connect.DEPTH or words[:4] == virtual_connect.BOX_COLON:
+            annotations.has_result_controls = True
+        if words in virtual_connect.HEADS:
+            annotations.has_result_controls = True
+            if words in (virtual_connect.NAME, virtual_connect.BOX_NAME):
+                annotations.virtual_net_names.update(ascii_name_key(f.name) for f in virtual_connect.bare_nets(node))
+            for f in node.arguments:
+                if isinstance(f, ast.GeometryOption):
+                    annotations.add(f, DIRECTIVE_ARGUMENT)
+                    pending.append(("value", f.arguments, LITERAL_STRING))
+                else:
+                    pending.append(("value", f, LITERAL_STRING))
+            return
         if words[:2] in layout_inputs.CONFIG_SYSTEMS:
             annotations.has_result_controls = True
         if words in layout_inputs.HEADS:

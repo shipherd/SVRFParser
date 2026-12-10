@@ -119,7 +119,7 @@ class ReferenceTrace(unittest.TestCase):
                             self.assertEqual(head[:3],["LVS","CELL","LIST"])
                             local.add(head[3])
                         base += len(line)
-                    declared = "".join(f"LVS CELL LIST {name} testCell\n" for name in sorted(lists-local))+s
+                    declared = "".join(f"LVS CELL LIST {name} testCell{i}\n" for i, name in enumerate(sorted(lists-local)))+s
                     tree = parse(s,strict=True)
                     trees, outputs = [tree.to_dict(True)], [SvrfPrinter().emit(tree)]
                     self.assertFalse(validate_svrf(declared,strict=True,follow_includes=False).diagnostics)

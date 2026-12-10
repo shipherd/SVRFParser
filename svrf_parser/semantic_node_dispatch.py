@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from . import ast, layout_cell_lists, layout_exceptions, layout_preservation, layout_windows, net_ratio, result_magnification, rule_groups
 from . import layer_map, layout_inputs, pin_reports, report_warnings, result_limits, result_reporting, results_database, rule_selection
+from . import virtual_connect
 from .boolean_geometry import validate_and
 from .command_dictionary import match_words
 from .density import validate_fields as validate_density_fields
@@ -219,6 +220,9 @@ def validate_semantic_node(validator, node, scope, pending):
     if isinstance(node, ast.Directive):
         before = len(validator.diagnostics)
         keyword_tuple = tuple(node.keywords)
+        if keyword_tuple in virtual_connect.HEADS:
+            virtual_connect.validate(validator, node)
+            return
         if keyword_tuple[:2] in layout_inputs.SYSTEMS:
             layout_inputs.validate_system(validator, node)
             return

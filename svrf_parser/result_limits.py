@@ -6,7 +6,7 @@ from .result_limit_schema import LIMITS, VERTEX
 from .scalar_values import constant_number, scoped_lookup
 
 DRC_HEADS = frozenset(k for k, spec in LIMITS.items() if spec.scope == "drc_map")
-GLOBAL_HEADS = frozenset(k for k, spec in LIMITS.items() if spec.scope != "operation")
+GLOBAL_HEADS = frozenset(k for k, spec in LIMITS.items() if spec.scope in {"deck", "drc_map"})
 HEADS = frozenset(LIMITS)
 _FLAGS = {"ALL", "ESTIMATE"}
 ALL = object()

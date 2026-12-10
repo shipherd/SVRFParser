@@ -14,7 +14,7 @@ from .clause_cst import (
     StatementClauseCst,
     TypedDirectiveCst,
 )
-from . import layout_inputs
+from . import layout_inputs, virtual_connect
 from .command_dictionary import match_tokens
 from .exceptions import ParseError
 from .keywords import _CONNECT_OPTIONS
@@ -70,9 +70,10 @@ class ClauseCstBuilder:
 
     def build(self, statement_cst: StatementCst) -> StatementClauseCst:
         typed = None
-        if statement_cst.parse_kind == "directive" and statement_cst.head_words[:1] in (("LAYOUT",), ("SOURCE",)):
+        if statement_cst.parse_kind == "directive" and statement_cst.head_words[:1] in (("LAYOUT",), ("SOURCE",), ("VIRTUAL",), ("LVS",)):
             hit = match_tokens(self.tokens, statement_cst.start)
-            if hit and (tuple(hit[0].name.split()) in layout_inputs.HEADS or
+            if hit and (tuple(hit[0].name.split()) in virtual_connect.HEADS or hit[0].name == "VIRTUAL CONNECT REPORT MAXIMUM" or
+                        tuple(hit[0].name.split()) in layout_inputs.HEADS or
                         hit[0].name.startswith("LAYOUT PATH ") or tuple(hit[0].name.split()) in layout_inputs.SYSTEMS):
                 # Reuse the token stream and its indexes. Generic operand clauses fold
                 # case and can end before a filename on a continuation line.

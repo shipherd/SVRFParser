@@ -7,6 +7,10 @@ NAME_PART_TYPES = (TT.IDENT, TT.STRING, TT.NUMBER)
 _FOLD = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 
+def ascii_name_key(value):
+    return value.translate(_FOLD)
+
+
 class SpelledName(str):
     """An identifier with its original token spelling for the formatter."""
     __slots__ = ("spelling",)
@@ -40,7 +44,7 @@ def in_layer_range(digits):
 
 def layer_name_key(value):
     if isinstance(value, str) and value and not any(c in value for c in "$*?"):
-        return False, value.translate(_FOLD)
+        return False, ascii_name_key(value)
     return None
 
 

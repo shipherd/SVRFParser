@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import ast, rule_groups, text_selection, top_cell_names, via_redundancy
+from . import ast, rule_groups, string_name_variables, text_selection, via_redundancy
 from .database_units import DatabaseUnits
 from .layout_cell_lists import CellLists
 from .layout_preservation import Declarations
@@ -87,8 +87,10 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
             self.preservation.check_settings(self)
         if self.expression_contexts and self.expression_contexts.has_result_controls:
             result_configuration.finish(self, program.statements)
-        if self.expression_contexts and self.expression_contexts.top_cell_names:
-            top_cell_names.validate(self, program.statements, self.expression_contexts.top_cell_names)
+        if self.expression_contexts:
+            names = self.expression_contexts.top_cell_names | self.expression_contexts.virtual_net_names
+            if names:
+                string_name_variables.validate(self, program.statements, names)
         self.cell_lists.finish(self)
         rule_groups.finish(self)
         via_redundancy.finish(self)

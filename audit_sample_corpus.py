@@ -106,7 +106,8 @@ def audit_validation_result(path, result):
     )
 
 
-def audit_path(path, *, unresolved_policy="strict", symbol_manifest=None, run_directory=None):
+def audit_path(path, *, unresolved_policy="strict", symbol_manifest=None, run_directory=None,
+               follow_includes=True, classify_external=True):
     return audit_validation_result(
         path,
         validate_svrf_file(
@@ -115,11 +116,13 @@ def audit_path(path, *, unresolved_policy="strict", symbol_manifest=None, run_di
             unresolved_policy=unresolved_policy,
             symbol_manifest=symbol_manifest,
             run_directory=run_directory,
+            follow_includes=follow_includes, classify_external=classify_external,
         ),
     )
 
 
-def audit_corpus(root, *, unresolved_policy="strict", symbol_manifest=None, run_directory=None):
+def audit_corpus(root, *, unresolved_policy="strict", symbol_manifest=None, run_directory=None,
+                 follow_includes=True, classify_external=True):
     files = list(iter_sample_files(Path(root)))
     return [
         audit_path(
@@ -127,6 +130,7 @@ def audit_corpus(root, *, unresolved_policy="strict", symbol_manifest=None, run_
             unresolved_policy=unresolved_policy,
             symbol_manifest=symbol_manifest,
             run_directory=run_directory,
+            follow_includes=follow_includes, classify_external=classify_external,
         )
         for path in files
     ]
@@ -247,6 +251,9 @@ def main(argv=None):
         "--run-directory",
         help="Resolve all relative INCLUDE paths from this directory (default: current directory).",
     )
+    parser.add_argument("--no-includes", action="store_true", help="Do not expand INCLUDE files.")
+    parser.add_argument("--no-classify-external", action="store_true",
+                        help="Do not scan sibling files to classify unresolved symbols.")
     parser.add_argument(
         "--summary-only",
         action="store_true",
@@ -279,6 +286,7 @@ def main(argv=None):
             unresolved_policy=args.unresolved_policy,
             symbol_manifest=symbol_manifest,
             run_directory=args.run_directory,
+            follow_includes=not args.no_includes, classify_external=not args.no_classify_external,
         )
     except Exception as error:
         raise SystemExit(f"Cannot audit the requested input: {privacy.exception(error)}") from None

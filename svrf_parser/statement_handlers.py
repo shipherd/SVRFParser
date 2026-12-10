@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from . import ast
 from . import layout_inputs, pin_reports, report_warnings, result_limits, result_reporting, results_database, rule_selection
+from . import virtual_connect
 from . import directional_sizing, extents, layout_cell_lists, layout_exceptions, layout_preservation, layout_windows, neighbor, result_magnification, single_layer_selection, push, width_selection
 from .command_dictionary import GEOMETRY_TOLERANCES, LAYOUT_FORMATS, NAMED_DIRECTIVES, OPENACCESS_FORMATS, PROPERTY_MATCH, STMT_STARTS, match_tokens, property_name_count
 from .measurement_fields import argument as measure_argument, no_extra_field
@@ -29,6 +30,7 @@ _OUTPUT_CONTROLS = {" ".join(k) for k in layout_exceptions.HEADS | result_magnif
 _OUTPUT_CONTROLS.add(" ".join(report_warnings.HEAD))
 _OUTPUT_CONTROLS.update(" ".join(k) for k in pin_reports.HEADS)
 _OUTPUT_CONTROLS.update(" ".join(k) for k in layout_inputs.HEADS)
+_OUTPUT_CONTROLS.update(virtual_connect.TYPED_COMMANDS)
 
 
 class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, PatternMatchParserMixin, PercParserMixin, RatioClauseParserMixin):
@@ -156,9 +158,10 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
         if self._cur().type == TT.PREPROCESSOR and mode in {"rule", "macro", "top"} and self._rdb_choice_at(self.pos):
             return self._parse_rdb_choice()
         local_control = mode in {"rule", "property"} and self._cur().value in {"DRC", "LAYOUT"}
-        if mode in {"rule","property"} and self._cur().value in {"ERC","DFM"}:
+        if mode in {"rule","property"} and self._cur().value in {"ERC","DFM","LVS","VIRTUAL"}:
             candidate = match_tokens(self.tokens,self.pos)
-            local_control = candidate and candidate[0].name in rule_selection.CHECK_SELECTIONS
+            local_control = candidate and (candidate[0].name in rule_selection.CHECK_SELECTIONS or
+                                           candidate[0].name in virtual_connect.TYPED_COMMANDS)
         if ((mode in {"top", "macro"} or mode == "rule" and self._cur().value == "DFM" or local_control)
                 and self._cur().type == TT.IDENT and self._cur().value in STMT_STARTS
                 and not self._segmenter.starts_assignment_at(self.pos) and not self._segmenter.starts_rule_check_at(self.pos, "top")):
@@ -271,6 +274,8 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
     def _parse_dictionary_directive(self, command, end):
         start = self._cur()
         head = command.name.split()
+        if tuple(head) in virtual_connect.HEADS:
+            return virtual_connect.parse(self, head, end)
         if tuple(head) in layout_inputs.HEADS:
             return layout_inputs.parse(self, head, end)
         if tuple(head) in rule_selection.HEADS:

@@ -1,10 +1,15 @@
-"""Check string-variable substitution at source and layout top-cell names."""
+"""Check string-variable substitution in literal top-cell and net name fields."""
 
 from . import ast
 from .layout_inputs import PRIMARIES, SOURCE_PRIMARY
+from .name_syntax import ascii_name_key
 from .preprocessor_guards import coverage, coverage_excluding
+from . import virtual_connect
 
-_OTHER, _LAYOUT_INVALID, _NON_STRING = range(3)
+_OTHER, _EMPTY, _WHITESPACE, _NON_STRING = range(4)
+_STRING = {_NON_STRING}
+_NET = {_NON_STRING, _EMPTY}
+_LAYOUT = {_NON_STRING, _EMPTY, _WHITESPACE}
 _WS = frozenset(" \t\r\n\v\f")
 _CODE = "semantic.input.top_cell_variable"
 
@@ -15,11 +20,13 @@ def _shape(node, scope, region):
             return _NON_STRING
         x = node.values[0]
         if isinstance(x, ast.StringLiteral):
-            if not x.value or not _WS.isdisjoint(x.value):
-                return _LAYOUT_INVALID
+            if not x.value:
+                return _EMPTY
+            if not _WS.isdisjoint(x.value):
+                return _WHITESPACE
         elif isinstance(x, (ast.NumberLiteral, ast.UnaryOp, ast.BinaryOp, ast.FuncCall)):
             return _NON_STRING
-        elif isinstance(x, ast.LayerRef) and scope.level(x.name.upper(), region, False) == 2:
+        elif isinstance(x, ast.LayerRef) and scope.level(x.name.upper(), region, _STRING) == 2:
             return _NON_STRING
     # An environment value or unresolved substitution is not provably invalid.
     return _OTHER
@@ -33,7 +40,7 @@ class _Scope:
     def bind(self, name, kind, region):
         self.names.setdefault(name, {}).setdefault(kind, set()).add(region)
 
-    def level(self, name, query, layout):
+    def level(self, name, query, invalid):
         hidden = set()
         bad = safe = False
         scope = self
@@ -41,7 +48,7 @@ class _Scope:
             rows = scope.names.get(name, {})
             for kind, owners in rows.items():
                 if coverage_excluding(owners, hidden, query):
-                    if kind == _NON_STRING or layout and kind == _LAYOUT_INVALID:
+                    if kind in invalid:
                         bad = True
                     else:
                         safe = True
@@ -51,7 +58,7 @@ class _Scope:
                 if coverage(hidden, query) == 2:
                     return 2 if bad and not safe else int(bad)
             scope = scope.parent
-        return int(bad)  # An unbound bare name is a literal cell name.
+        return int(bad)  # An unbound bare name is a literal, not an unresolved variable.
 
 
 def validate(v, statements, watched):
@@ -68,9 +75,16 @@ def validate(v, statements, watched):
             if name in watched:
                 scope.bind(name, _shape(n, scope, region), region)
         elif isinstance(n, ast.Directive):
-            if tuple(n.keywords) in PRIMARIES and n.arguments and isinstance(site := n.arguments[0], ast.TraceName):
-                layout = tuple(n.keywords) != SOURCE_PRIMARY
-                level = scope.level(site.name.upper(), region, layout)
+            head = tuple(n.keywords)
+            if head in (virtual_connect.NAME, virtual_connect.BOX_NAME):
+                for site in virtual_connect.bare_nets(n):
+                    level = scope.level(ascii_name_key(site.name), region, _NET)
+                    if level:
+                        (v.error if level == 2 else v.warning)(virtual_connect.PREFIX + "net_variable",
+                                                              "Expected one nonempty string for the net name", site)
+            elif head in PRIMARIES and n.arguments and isinstance(site := n.arguments[0], ast.TraceName):
+                layout = head != SOURCE_PRIMARY
+                level = scope.level(site.name.upper(), region, _LAYOUT if layout else _STRING)
                 if level:
                     message = ("Expected one nonempty string without whitespace for the layout top cell" if layout
                                else "Expected one string for the source top cell")

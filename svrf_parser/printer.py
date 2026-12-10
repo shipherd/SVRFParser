@@ -14,6 +14,7 @@ from .layout_exceptions import HEADS as EXCEPTION_HEADS
 from .result_magnification import HEADS as RESULT_CONTROL_HEADS
 from .layout_inputs import HEADS as LAYOUT_INPUT_HEADS, SOURCE_PATH
 from .result_limits import HEADS as RESULT_LIMIT_HEADS
+from .virtual_connect import HEADS as VIRTUAL_HEADS
 from .result_reporting import HEADS as RESULT_REPORTING_HEADS
 from .rule_selection import HEADS as RULE_SELECTION_HEADS
 from .results_database import HEADS as RESULTS_DATABASE_HEADS
@@ -290,7 +291,7 @@ class SvrfPrinter:
             return " ".join([*parts, *(self._operand(arg) for arg in node.arguments)])
         if tuple(parts) in LAYER_WINDOW_HEADS:
             return " ".join([*parts, *(self._grouped_layer(arg) for arg in node.arguments)])
-        if tuple(parts) in CELL_LIST_HEADS or tuple(parts) in WINDOW_HEADS or tuple(parts) in PRESERVATION_HEADS:
+        if tuple(parts) in VIRTUAL_HEADS or tuple(parts) in CELL_LIST_HEADS or tuple(parts) in WINDOW_HEADS or tuple(parts) in PRESERVATION_HEADS:
             return " ".join([*parts, *(self.emit(arg) for arg in node.arguments)])
         named = " ".join(parts) in NAMED_DIRECTIVES
         if parts == ["TVF", "FUNCTION"] and node.arguments:

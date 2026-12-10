@@ -4,6 +4,7 @@ from . import ast, layout_exceptions, layout_inputs, pin_reports, report_warning
 from .layout_configuration import LayoutConfiguration
 from .preprocessor_guards import configuration_rows, coverage, guarded_fields
 from .result_files import ResultFiles
+from . import virtual_connect
 
 _TRACKED = {layout_exceptions.SEVERITY, report_warnings.HEAD, *result_magnification.HEADS, *results_database.HEADS,
             results_database.PRECISION, result_reporting.EXECUTE_ERC, *result_reporting.CELL_NAMES, *result_limits.GLOBAL_HEADS}
@@ -15,10 +16,16 @@ def finish(v, statements):
     svdb, possible_svdb = set(), set()
     has_maps = False
     layout = LayoutConfiguration()
+    virtual = virtual_connect.Configuration()
     for order, (node, region, certain) in enumerate(configuration_rows(statements, v.symbol_table.guards)):
         if not isinstance(node, ast.Directive):
             continue
         words = tuple(node.keywords)
+        if words[:1] == ("VIRTUAL",) or words == virtual_connect.LIST:
+            key = virtual.collect(node, words, region, certain)
+            if key:
+                rows.append((node, region, certain, key, order))
+            continue
         if words[:2] in layout_inputs.CONFIG_SYSTEMS:
             words = words[:2]
         if words in layout_inputs.HEADS or words in layout_inputs.CONFIG_SYSTEMS:
@@ -59,6 +66,9 @@ def finish(v, statements):
     seen, directions, arrays = {}, set(), set()
     for node, region, certain, words, _ in rows:
         args = node.arguments
+        if words in (virtual_connect.NAME, virtual_connect.DEPTH, virtual_connect.BOX_COLON, virtual_connect.LIST):
+            virtual.check(v, node, words, region, certain)
+            continue
         if words in layout_inputs.HEADS or words in layout_inputs.CONFIG_SYSTEMS:
             layout.check(v, node, words, region, certain)
             continue

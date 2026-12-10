@@ -29,10 +29,18 @@ RUN_CONTROL_EXAMPLES = {head: (1,) for head in (
     "SOURCE PATH", "SOURCE SYSTEM", "LAYOUT RENAME CLONE", "LAYOUT RENAME ICV",
     "LVS ABORT ON SUPPLY ERROR", "LVS ABORT ON SUPPLY SHORT",
 )}
+VIRTUAL_EXAMPLES = {
+    "VIRTUAL CONNECT NAME": tuple(range(1, 9)), "VIRTUAL CONNECT BOX NAME": (1,),
+    "VIRTUAL CONNECT REPORT": (1, 2), "VIRTUAL CONNECT REPORT MAXIMUM": (1,),
+    "VIRTUAL CONNECT COLON": (1, 2, 3), "VIRTUAL CONNECT BOX COLON": (1, 2, 3),
+    "VIRTUAL CONNECT DEPTH": (1,), "VIRTUAL CONNECT SEMICOLON AS COLON": (1,),
+    "VIRTUAL CONNECT INCREMENTAL": (2,), "LVS CELL LIST": (1, 2),
+}
 REPORT_CONTROL_EXAMPLES["LVS REPORT WARNINGS"] = (1, 2, 3, 4, 5)
 REPORT_CONTROL_EXAMPLES["LVS REPORT PINSWAPPED"] = (1,)
 REPORT_CONTROL_EXAMPLES["MASK SVDB DIRECTORY"] = (1, 2, 3, 4, 5)
 DECKS = {
+    **VIRTUAL_EXAMPLES,
     **CHECK_EXAMPLES,
     **ERC_OUTPUT_EXAMPLES,
     **REPORT_CONTROL_EXAMPLES,
@@ -111,6 +119,7 @@ DECKS = {
 
 # These examples provide their own inputs. Others refer to layers or macros from surrounding prose.
 VALIDATE = {
+    **VIRTUAL_EXAMPLES, "VIRTUAL CONNECT NAME": tuple(range(1, 8)),  # Block 8 documents forbidden combinations.
     **ERC_OUTPUT_EXAMPLES,
     **REPORT_CONTROL_EXAMPLES,
     **ORIGINAL_LAYER_EXAMPLES,
@@ -182,7 +191,7 @@ class ExampleBlocks(HTMLParser):
             self.blocks[-1].append(data)
 
 # These statement families have dedicated AST fields, not Directive arguments.
-_TYPED = frozenset({*CHECK_EXAMPLES, *ERC_OUTPUT_EXAMPLES, *REPORT_CONTROL_EXAMPLES, *ORIGINAL_LAYER_EXAMPLES, *PATH_MULTIPLE_EXAMPLES, *DUAL_INPUT_EXAMPLES, *TOP_CELL_EXAMPLES, "LAYOUT PATH", "LAYOUT PRIMARY", "LAYOUT MAGNIFY", "LAYOUT PATH2", "LAYOUT PRIMARY2", "CONNECT", "DEVICE", "GROUP", "LAYOUT MULTIGON LAYER", "LAYOUT PATH LAYER",
+_TYPED = frozenset({*VIRTUAL_EXAMPLES, *CHECK_EXAMPLES, *ERC_OUTPUT_EXAMPLES, *REPORT_CONTROL_EXAMPLES, *ORIGINAL_LAYER_EXAMPLES, *PATH_MULTIPLE_EXAMPLES, *DUAL_INPUT_EXAMPLES, *TOP_CELL_EXAMPLES, "LAYOUT PATH", "LAYOUT PRIMARY", "LAYOUT MAGNIFY", "LAYOUT PATH2", "LAYOUT PRIMARY2", "CONNECT", "DEVICE", "GROUP", "LAYOUT MULTIGON LAYER", "LAYOUT PATH LAYER",
                    "LAYOUT INPUT EXCEPTION SEVERITY", "LAYOUT INPUT EXCEPTION RDB", "DRC MAGNIFY RESULTS", "DRC CHECK MAP",
                    "DRC RESULTS DATABASE", "DRC RESULTS DATABASE LIBNAME",
                    "DRC MAXIMUM RESULTS", "DRC MAXIMUM VERTEX",
@@ -226,13 +235,13 @@ class WorkedInventory:
         return None, ()
 
 
-def reference_pages(root, *, titles=None):
+def reference_pages(root, *, titles=None, all_pre=False):
     toc = json.loads((root / "toc.json").read_text(encoding="utf-8-sig"))
     for page in dictionary_leaves(toc):
         title = " ".join(page["title"].upper().split())
         if titles is not None and title not in titles:
             continue
-        html = ExampleBlocks()
+        html = ExampleBlocks(all_pre=all_pre)
         html.feed((root / page["href"].replace("\\", "/")).read_text(encoding="utf-8"))
         html.close()
         yield title, ["".join(block).replace("\xa0", " ") for block in html.blocks]

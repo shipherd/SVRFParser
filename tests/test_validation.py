@@ -5,8 +5,9 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from svrf_parser import parse, parse_with_diagnostics, validate_svrf, validate_svrf_file
+from svrf_parser import is_valid_svrf, is_valid_svrf_file, parse, parse_with_diagnostics, validate_svrf, validate_svrf_file
 from svrf_parser.diagnostic_postprocess import undefined_symbol_name
 from svrf_parser.ast_nodes import Attach, BinaryOp, IfDef, LayerAssignment, LayerDef, Program
 from svrf_parser.diagnostics import Diagnostic
@@ -445,6 +446,28 @@ class ValidationTests(unittest.TestCase):
             )
             self.assertEqual("EXTERNAL_NET", diagnostic.metadata["symbol"])
             self.assertEqual("EXTERNAL_NET", undefined_symbol_name(diagnostic))
+
+    def test_sibling_classification_is_independent_of_include_expansion(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "entry"
+            src = 'INCLUDE "layers"\nR { COPY Known\nCOPY Elsewhere }'
+            target.write_bytes(src.encode())
+            (root / "layers").write_text("LAYER Known 1", encoding="utf-8")
+            (root / "sibling.15a").write_text("LAYER Elsewhere 2", encoding="utf-8")
+            opts = dict(run_directory=root, strict=True, classify_external=False)
+            with patch("svrf_parser.validation_pipeline.reclassify_unresolved_reference_diagnostics",
+                       side_effect=AssertionError("unexpected sibling scan")):
+                result = validate_svrf_file(target, **opts)
+                diagnostic, = result.errors
+                self.assertTrue(diagnostic.filename == str(target))
+                self.assertEqual((diagnostic.code, diagnostic.start_offset, diagnostic.end_offset),
+                                 ("semantic.reference.undefined", src.index("Elsewhere"), src.index("Elsewhere") + 9))
+                self.assertNotIn("sibling.15a", diagnostic.message)
+                alone = validate_svrf(src, filename=str(target), follow_includes=False, **opts)
+                self.assertEqual([d.code for d in alone.errors], ["semantic.reference.undefined"] * 2)
+                self.assertFalse(is_valid_svrf_file(target, **opts))
+                self.assertFalse(is_valid_svrf(src, filename=str(target), **opts))
 
     def test_validate_reclassifies_any_regular_sibling_file_as_companion_candidate(self):
         companion_names = ("setup.13a", "setup.15a", "setup.custom", "setup")

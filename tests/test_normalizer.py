@@ -20,6 +20,14 @@ def _make_clause_cst(text, *, mode="top", token_value=None):
 
 
 class NormalizerTests(unittest.TestCase):
+    def test_virtual_connection_fields_and_boundaries(self):
+        for text in ('VIRTUAL CONNECT NAME MiXeD:3 ? CELL\nLIST id\nLAYER W 1',
+                     'VIRTUAL CONNECT BOX NAME "OPEN" Core:Supply', 'VIRTUAL CONNECT REPORT YES\nUNSATISFIED',
+                     'VIRTUAL CONNECT REPORT MAXIMUM (2 + 3)', 'LVS CELL LIST LAYOUT SOURCE Id "Part*"'):
+            with self.subTest(text=text):
+                normalized = normalize_statement_clause_cst(_make_clause_cst(text))
+                self.assertTrue(normalized.structurally_equal(parse(text, strict=True).statements[0]))
+
     def test_normalize_directive_matches_parser_ast(self):
         text = 'LVS IGNORE PORTS YES "dev"\n'
         normalized = normalize_statement_clause_cst(_make_clause_cst(text))

@@ -20,5 +20,6 @@ LIMITS = {
     ("LVS", "REPORT", "MAXIMUM"): CountLimit(1, "deck"),
     ("PERC", "REPORT", "MAXIMUM"): CountLimit(1, "deck"),
     ("PERC", "REPORT", "PLACEMENT", "LIST", "MAXIMUM"): CountLimit(1, "deck"),
+    ("VIRTUAL", "CONNECT", "REPORT", "MAXIMUM"): CountLimit(1, "report"),
 }
 COMMANDS = frozenset(" ".join(head) for head in LIMITS)

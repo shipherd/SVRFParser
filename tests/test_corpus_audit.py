@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,6 +19,7 @@ from audit_sample_corpus import (
     extract_undefined_symbol_name,
     has_audit_failures,
     iter_sample_files,
+    main,
 )
 
 
@@ -46,6 +50,19 @@ class _FakeAuditRoot:
 
 
 class CorpusAuditTests(unittest.TestCase):
+    def test_cli_isolated_file_audit(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deck = root / "entry.15a"
+            deck.write_bytes(b'INCLUDE "absent"\nX = COPY Other\n')
+            (root / "sibling").write_bytes(b"LAYER Other 1")
+            output = StringIO()
+            with redirect_stdout(output):
+                rc = main([str(deck), "--no-includes", "--no-classify-external", "--summary-only", "--fail-on-errors"])
+            self.assertEqual(rc, 0)
+            self.assertIn("semantic_unresolved_symbol=1", output.getvalue())
+            self.assertNotIn("sibling", output.getvalue())
+
     def test_audit_path_forwards_run_directory(self):
         path = Path("sample.15a")
         directory = Path("run")
@@ -53,17 +70,17 @@ class CorpusAuditTests(unittest.TestCase):
             audit_path(path, run_directory=directory)
         validate.assert_called_once_with(
             path, strict=False, unresolved_policy="strict", symbol_manifest=None,
-            run_directory=directory,
+            run_directory=directory, follow_includes=True, classify_external=True,
         )
 
     def test_audit_corpus_forwards_run_directory_to_each_file(self):
         path = Path("sample.13a")
         directory = Path("run")
         with patch("audit_sample_corpus.iter_sample_files", return_value=[path]), patch("audit_sample_corpus.audit_path") as audit:
-            audit_corpus(Path("samples"), run_directory=directory)
+            audit_corpus(Path("samples"), run_directory=directory, follow_includes=False, classify_external=False)
         audit.assert_called_once_with(
             path, unresolved_policy="strict", symbol_manifest=None,
-            run_directory=directory,
+            run_directory=directory, follow_includes=False, classify_external=False,
         )
 
     def test_iter_sample_files_includes_all_regular_files(self):
