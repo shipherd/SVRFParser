@@ -81,6 +81,7 @@ class StatementSegmenter:
         self.config = config
         self.source_text = source_text
         self._slice_cache = {}
+        self._trace_brackets = None
         self._unit_cache = {}
         self._cst_cache = {}
         self._clause_cst_cache = {}

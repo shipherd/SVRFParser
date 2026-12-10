@@ -8,6 +8,7 @@ from pathlib import Path
 
 from svrf_parser import parse, validate_svrf
 from svrf_parser.printer import SvrfPrinter
+from tests.parser_checks import CrossParserChecks
 from tests.reference_tree import offsets
 from tests.reference_worked import DECKS, ExampleBlocks, reference_pages
 
@@ -52,7 +53,56 @@ def observed(n):
 
 
 @unittest.skipUnless(os.environ.get("SVRF_MANUAL_ROOT"), "external reference not configured")
-class ReferenceTrace(unittest.TestCase):
+class ReferenceTrace(CrossParserChecks):
+    def test_macro_program_keeps_selector_parameters_and_body(self):
+        pages = reference_pages(Path(os.environ["SVRF_MANUAL_ROOT"]),titles={"TRACE PROPERTY"},all_pre=True)
+        seen = 0
+        for _, blocks in pages:
+            for src in blocks:
+                if not re.match(r"(?i)\s*DMACRO\s",src):
+                    continue
+                tree, _ = self.trees(src)
+                macro, first, second = tree.statements
+                statement, = macro.body
+                head = re.search(r"(?i)TRACE\s+PROPERTY\s+(\w+)\((\w+)\)",src)
+                self.assertEqual((statement.selector.component_type.name,statement.selector.component_subtype.name),
+                                 head.groups())
+                self.assertEqual(statement.args[0].value,src[src.index("["):src.rindex("]")+1])
+                self.assertEqual((first.name,second.name),(macro.name,macro.name))
+                self.check(src)
+                # Replay a known call. The program conflicts at its actual device argument.
+                repeated = src + "\n" + first.source_text
+                index = macro.params.index(statement.selector.component_type.name.upper())
+                arg = first.arguments[index]
+                start = len(src) + 1 + arg.start_offset - first.start_offset
+                self.check_diagnostics(repeated,[("semantic.trace_property.duplicate_rule","error",start,
+                                                  start + arg.end_offset - arg.start_offset)])
+                seen += 1
+        self.assertEqual(seen,1)
+
+    def test_prose_examples_rejected_at_the_later_rule(self):
+        pages = reference_pages(Path(os.environ["SVRF_MANUAL_ROOT"]), titles={"TRACE PROPERTY", "LVS CELL LIST"}, all_pre=True)
+        counts = {"duplicate_rule": 0, "mixed_program": 0}
+        for title, blocks in pages:
+            for src in blocks:
+                rows = list(re.finditer(r"(?im)^\s*TRACE\s+PROPERTY\s+(?P<device>\w+(?:\(\w+\))?)\s+(?P<next>\w+|\[)",src))
+                if len(rows) != 2:
+                    continue
+                if title == "LVS CELL LIST" and "disallowed" in src.lower():
+                    self.assertEqual((rows[0]["device"],rows[0]["next"]),(rows[1]["device"],rows[1]["next"]))
+                    scopes = re.findall(r"(?im)^\s*TRACE[^\n]*?CELL LIST\s+(\w+)",src)
+                    self.assertTrue(len(scopes)==2 and scopes[0]==scopes[1])
+                    kind, site = "duplicate_rule", "next"
+                elif title == "TRACE PROPERTY" and sum(m["next"]=="[" for m in rows)==1:
+                    self.assertEqual(rows[0]["device"].split("(")[0],rows[1]["device"].split("(")[0])
+                    kind, site = "mixed_program", "device"
+                else:
+                    continue
+                self.trees(src)
+                self.check_diagnostics(src,[("semantic.trace_property."+kind,"error",*rows[1].span(site))])
+                counts[kind] += 1
+        self.assertEqual(counts, {"duplicate_rule":1, "mixed_program":2})
+
     def test_numbered_program_preserves_all_body_text(self):
         root = Path(os.environ["SVRF_MANUAL_ROOT"])
         todo = json.loads((root/"toc.json").read_text(encoding="utf-8-sig"))["topics"][:]

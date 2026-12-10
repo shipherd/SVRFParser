@@ -1,6 +1,6 @@
 # SVRFParser
 
-A dependency-free Python 3.10+ parser, formatter, and static validator for Calibre Standard Verification Rule Format (SVRF) decks. Use it to extract rule checks, inspect layer expressions, or audit references across includes. It does not read layout geometry, execute Tcl or macros, decrypt data, or replace a Calibre signoff run.
+A dependency-free Python 3.10+ parser, formatter, and static validator for Calibre Standard Verification Rule Format (SVRF) decks. Use it to extract rule checks, inspect layer expressions, or audit references across includes. It does not read layout geometry, execute Tcl, provide a general macro processor, decrypt data, or replace a Calibre signoff run.
 
 This checkout contains the Python implementation. The C17 library and `svrfparse` CLI are distributed separately. Neither parser needs the other at runtime.
 
@@ -127,7 +127,7 @@ A declared `SOURCE SYSTEM` requires a `SOURCE PATH` and may appear only once in 
 
 `VIRTUAL CONNECT NAME` and `VIRTUAL CONNECT BOX NAME` preserve bare net names as `TraceName` and quoted names as `StringLiteral`. For example, `Rail:2` stays one name; `"OPEN"` is a name, not a flag. Cell and port selectors are ordered `GeometryOption` fields with source spans. `PORTS ONLY` must be last and cannot accompany `CELL`, `CELL LIST` or `OPEN`. A cell selector needs `DEPTH ALL` in the same configuration, and its named list must be an `LVS CELL LIST`, not a layout list. Either provider may follow the use. A known non-string variable cannot supply a net name. Report validation distinguishes `NO` from `YES [UNSATISFIED]` and checks known maximum counts against the positive-integer requirement. The parser does not simulate connectivity or resolve physical hcells.
 
-For AST consumers, `VIRTUAL CONNECT REPORT` now stores `YES`, `NO` and `UNSATISFIED` as ordered option arguments rather than extra directive keywords. `LVS CELL LIST` stores side qualifiers first, followed by the list name and its members. Two active lists cannot declare the same concrete cell spelling. These checks do not expand wildcards against a layout or execute macro calls to discover global settings.
+For AST consumers, `VIRTUAL CONNECT REPORT` stores `YES`, `NO` and `UNSATISFIED` as ordered option arguments rather than extra directive keywords. `LVS CELL LIST` stores side qualifiers first, followed by the list name and its members. Two active lists cannot declare the same concrete cell spelling. These checks include whole directives introduced by standalone macro calls; they do not match wildcards against a layout.
 
 `LVS REPORT PINSWAPPED` keeps each device element and optional model together in a `DeviceSelector` (`component_type`, `component_subtype`). Unquoted names are `TraceName` nodes; quoted names are `StringLiteral` nodes. `ORIGINAL SUBTYPE` requires an explicit `CCI`, `QUERY` or `XDB` option on an active `MASK SVDB DIRECTORY`. Match the full `MASK SVDB DIRECTORY` keyword sequence, not a generic `MASK` directive: the first argument is a case-preserving `StringLiteral` path, followed by `GeometryOption` flags or preprocessor branches. A directory named `QUERY` alone does not qualify. Conditional database options retain their branches; mutually exclusive options on separate branches do not conflict. The parsers do not run LVS or create a database.
 
@@ -205,20 +205,21 @@ For parallel verification, configure the companion C build with `SVRF_PYTHON_REF
 | `reference.results` | Warning types and label counts, cell-list scopes, output files, result maps and report settings |
 | `reference.measurements` | Primary and secondary layout inputs, placement, numeric expressions, transforms, layout windows and preserving layers |
 | `reference.virtual` | Net-name spelling, cell selectors, guarded providers, report options and positive limits |
+| `reference.trace` | Located device selectors, property identity, programmed comparisons, case settings and the tracing cutoff |
 
 ```sh
-ctest --preset msvc -R "reference[.](selection|results|measurements|virtual)" --parallel 4 --output-on-failure
+ctest --preset msvc -R "reference[.](selection|results|measurements|virtual|trace)$" --parallel 5 --output-on-failure
 ```
 
-To run the sixteen worked topics concurrently in four independent groups:
+To run the manual-dependent groups concurrently:
 
 ```sh
-ctest --preset msvc -L worked-controls --parallel 4 --output-on-failure
+ctest --preset msvc -L worked-controls --parallel 5 --output-on-failure
 ```
 
 Use the `gcc` preset for GCC. The groups are `reference.worked.source`,
-`reference.worked.layout`, `reference.worked.supply` and `reference.worked.virtual`. Without
-`SVRF_MANUAL_ROOT` these four tests are reported as skipped, not passed.
+`reference.worked.layout`, `reference.worked.supply`, `reference.worked.virtual`
+and `reference.worked.trace`. Without `SVRF_MANUAL_ROOT` these tests are reported as skipped, not passed.
 
 Substitute the `gcc` preset for a GCC build. The measurements group also checks
 one deck where a single `MAG` has two independent findings and a path-width
@@ -315,7 +316,13 @@ When two alternative operation headers share following rows, `GridDirectionChoic
 
 `DFM CRITICAL AREA` keeps its primary input in `DRCOp.operands`. Each `S` clause becomes a `DefectRadius` with its own scalar `value` and optional `output` marker. Without a marker the default is the largest radius; the AST does not invent an `OUTPUT` token. The optional `OPENVIA` enclosure and `EXCLUDE EDGE` input are layers, not scalar parameters. Validation checks known radii, ordering, depth, mode-specific options and connectivity dependence for non-polygonal `SHORT`. It does not compute critical areas or inspect layout geometry.
 
-`TraceProperty.device` retains the component spelling and optional subtype. Its `args` now contain ordered `TraceField` nodes instead of loose words. `SOURCE`, `LAYOUT`, `TOLERANCE1` and `TOLERANCE2` each own their `value` and optional parenthesized `parameter`. Property names preserve case and are not layer references. The standalone `TRACE PROPERTY NO` is valid. The computation form retains the original bracketed program, including spaces and comments, without validating or executing the embedded language. Validation checks local option combinations, not cell-list membership or the result of LVS comparison.
+`TraceProperty.device` retains its original string interface. The additional `selector` is a located `DeviceSelector` with separate component type and optional subtype; it is null for `TRACE PROPERTY NO`. Its ordered `TraceField` arguments keep each source property, layout property and tolerance with its own optional parameter. A balanced bracketed computation remains opaque, including statement-looking lines.
+
+Whole-deck validation distinguishes numeric and string comparisons, and basic rules from list-specific overrides. A duplicate uses the device type, subtype, source property and optional source SPICE parameter, not the destination or tolerance. Programs with subtypes are supported. A program and a built-in comparison for the same device type can coexist only when both name different cell lists. List declarations and case settings may follow their use. Device type and subtype case follow the respective LVS comparison options with both inputs case-sensitive; primitive device names and property names compare without case. A reachable `TRACE PROPERTY NO` cuts off later comparisons on that branch.
+
+For trace and virtual-connection checks, a standalone `CMACRO` or enabled `FMACRO` contributes whole `TRACE PROPERTY`, `LVS CELL LIST`, `VIRTUAL CONNECT` and related case settings at its call site. Arguments retain their case and quoting through nested calls; an unused definition contributes no global rule. For example, a macro that installs a comparison followed by the same explicit comparison is diagnosed at the later property. Macro declarations and calls remain separate in the AST and formatter. This check does not expand arbitrary syntax fragments, run macros inside rule checks, execute bracketed programs or infer physical cell membership.
+
+Quote a name argument if it would otherwise start another statement. For example, `CMACRO AddTrace "Dev" Width` passes a device named `Dev`; bare `Dev` can be read as the start of a `DEVICE` declaration.
 
 Zero is a valid tolerance. `STRING` excludes numeric tolerances and parenthesized SPICE parameters; `NO CELL LIST` excludes tolerances and computations. A scale requires both a positive factor and a quoted `UNITS` label. Only literal numeric values are range-checked.
 

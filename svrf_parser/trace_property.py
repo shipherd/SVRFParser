@@ -7,9 +7,25 @@ OPTIONS = frozenset({"ABSOLUTE", "STRING", "NO", "CELL", "SCALE", "UNITS"})
 _POSITIONAL = ("SOURCE", "LAYOUT", "TOLERANCE1", "TOLERANCE2")
 
 
+def _closing_bracket(seg, opening):
+    # Needed only when a statement-looking line occurs inside a computation.
+    if seg._trace_brackets is None:
+        stack, pairs = [], {}
+        for i, token in enumerate(seg.tokens):
+            if token.type == T.SYMBOL:
+                if token.raw == "[":
+                    stack.append(i)
+                elif token.raw == "]" and stack:
+                    pairs[stack.pop()] = i
+        seg._trace_brackets = pairs
+    return seg._trace_brackets.get(opening)
+
+
 def extent(seg, i):
     first = True
     bracket = paren = 0
+    opening = None
+    completed = False
     while True:
         j = seg.next_non_newline_index(i)
         t = seg._token_at(j)
@@ -20,9 +36,16 @@ def extent(seg, i):
         next_trace = (t.type == T.IDENT and t.value == "TRACE" and
                       seg._token_at(j+1).type == T.IDENT and seg._token_at(j+1).value == "PROPERTY")
         if j != i and next_trace:
-            return j
+            close = _closing_bracket(seg, opening) if bracket else None
+            if close is None:
+                return j
+            i, bracket, first, completed = close + 1, 0, False, True
+            continue
         if not bracket and (not paren or j != i):
             option = t.type == T.IDENT and t.value in OPTIONS
+            if (completed and j != i and not option and t.type == T.IDENT and
+                    t.value in seg.config.expression_prefix_words and seg._token_at(i-1).value != "LIST"):
+                return j
             if not paren and t.type == T.SYMBOL and t.raw in {")", "]", "}", "{"}:
                 return j
             if not option and (not first or j != i) and (
@@ -32,9 +55,12 @@ def extent(seg, i):
                 return j
         if t.type == T.SYMBOL:
             if t.raw == "[":
+                if not bracket:
+                    opening = j
                 bracket += 1
             elif bracket:
                 bracket -= t.raw == "]"
+                completed |= not bracket
             elif t.raw == "(":
                 paren += 1
             elif t.raw == ")":
@@ -88,13 +114,16 @@ def parse(p, end):
 
     i = peek()
     device = ""
+    selector = None
     if i < end:
-        atom()
+        element = atom()
         device = p.tokens[i].raw
         sub_index = p._next_non_newline_index(peek()+1) if symbol("(") else None
         sub = parameter()
         if sub is not None:
             device += "(" + p.tokens[sub_index].raw + ")"
+        if device.upper() != "NO":
+            selector = p._finish_node(ast.DeviceSelector(element, sub), i)
     args = []
     count = 0
     while (i := peek()) < end:
@@ -132,7 +161,7 @@ def parse(p, end):
             param = parameter()
             count += 1
         args.append(p._finish_node(ast.TraceField(kind, value, param), i))
-    return ast.TraceProperty(device, args)
+    return ast.TraceProperty(device, args, selector)
 
 
 def validate(v, n):
@@ -178,10 +207,7 @@ def validate(v, n):
         if k == "UNITS" and not isinstance(a, ast.StringLiteral):
             error("units", "UNITS requires a quoted label", a)
     tol = "TOLERANCE1" in found
-    if computation:
-        if n.device.endswith(")"):
-            error("computation_subtype", "A trace computation does not take a device subtype", found["COMPUTATION"])
-    elif "LAYOUT" not in found:
+    if not computation and "LAYOUT" not in found:
         error("missing_args", "TRACE PROPERTY needs both source and layout properties", n)
     if "ABSOLUTE" in found and not tol:
         error("absolute", "ABSOLUTE requires a tolerance", found["ABSOLUTE"])

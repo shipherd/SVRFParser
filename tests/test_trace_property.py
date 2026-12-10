@@ -24,7 +24,7 @@ class TracePropertyTests(unittest.TestCase):
         for f, spelling in zip(n.args[:4], ("src(wire)", '"layout name"(Width)', "0 (below)", "limit(above)")):
             self.assertEqual(s[f.start_offset:f.end_offset], spelling)
             self.assertEqual(f.parameter.source_text, f.parameter.name)
-        self.assertFalse(validate_svrf(s, strict=True).diagnostics)
+        self.assertFalse(validate_svrf(s+"\nLVS CELL LIST groupA One", strict=True).diagnostics)
         self.assertTrue(t.structurally_equal(parse(SvrfPrinter().emit(t), strict=True)))
 
     def test_disable_string_and_computation(self):
@@ -67,7 +67,6 @@ class TracePropertyTests(unittest.TestCase):
             ('X a b UNITS "V" SCALE 2', "order", "SCALE 2"),
             ("X a b CELL LIST one CELL LIST two", "duplicate", "CELL LIST two"),
             ("X [ a ] NO CELL LIST one", "computation_option", "NO CELL LIST one"),
-            ("X(y) [ a ]", "computation_subtype", "[ a ]"),
         ]
         for tail, code, site in cases:
             s = "TRACE PROPERTY "+tail

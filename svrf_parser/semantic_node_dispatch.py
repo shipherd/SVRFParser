@@ -221,7 +221,9 @@ def validate_semantic_node(validator, node, scope, pending):
         before = len(validator.diagnostics)
         keyword_tuple = tuple(node.keywords)
         if keyword_tuple in virtual_connect.HEADS:
-            virtual_connect.validate(validator, node)
+            from .configuration_macros import depends_on_formals
+            if not depends_on_formals(node, scope.macro_owner):
+                virtual_connect.validate(validator, node)
             return
         if keyword_tuple[:2] in layout_inputs.SYSTEMS:
             layout_inputs.validate_system(validator, node)
@@ -472,8 +474,10 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.TraceProperty):
+        from .configuration_macros import depends_on_formals
         from .trace_property import validate
-        validate(validator, node)
+        if not depends_on_formals(node, scope.macro_owner):
+            validate(validator, node)
         return
 
     if isinstance(node, ast.Device):

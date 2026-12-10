@@ -1,5 +1,77 @@
 # Python and C corpus benchmark
 
+## Trace comparison validation: 2026-12-10
+
+The two implementations now reject the duplicate override in the LVS Cell
+List discussion, at the second source-property field. They also reject
+the two Trace Property examples that mix programmed and built-in rules for
+one device, at the later selector. A fourth prose block puts a typed
+program inside a macro; it parses without treating its parameters as
+layer references. These are additional checks on prose examples, not
+additional *marked* examples in the coverage inventory below. Separate
+tests retain the 19 selected comparison blocks (35 statements) and the
+numbered program from the trace-language chapter.
+
+An independent four-world matrix varies the preceding rule, a tracing
+cutoff and a case-sensitive comparison setting. The expected conflict is
+computed by set subtraction, not from either parser. Each implementation
+is checked on 125 configurations in permissive and strict modes. Separate
+cases cover scoped versus basic rules, source SPICE parameters, subtype
+and primitive case, list declarations, mixed programs, includes and
+recovery without interpreting balanced program text as SVRF.
+
+Across 205 real inputs, 19 contained a textual trace-statement candidate.
+On these files, Python and both Release C builds agreed on the fields
+and positions of all 8,173 parsed trace statements. An independent
+source-slice check covered 13,344 device-type and subtype fields. The
+10,395 strict diagnostics also matched by code, severity and range with
+includes and sibling classification disabled; none were trace findings.
+The remaining 186 files produced 1,555,082 top-level statements in an
+MSVC recovery parse, with no trace node at any depth. The corpus shows no
+new trace findings; it cannot stand in for the negative manual examples.
+
+The full Python suite passed 1,561 tests, with no skips when the external
+reference, native executable and representative integration input were
+configured. CTest passed 15/15 groups on each of MSVC and GCC. Without
+the reference, both builds marked the five worked-control groups skipped.
+
+Median process CPU milliseconds per file, before / after this change:
+
+| Input | Python | MSVC Release | GCC Release |
+| --- | ---: | ---: | ---: |
+| 96 layers and 96 single-copy checks | 29.948 / 29.948 | 0.610 / 0.610 | 0.854 / 0.854 |
+| 128 basic comparisons and 128 list-specific overrides | 84.635 / 100.260 | 1.099 / 1.343 | 1.343 / 1.465 |
+| Smallest real file with a textual trace candidate | 210.938 / 210.938 | 4.883 / 4.557 | 4.557 / 4.883 |
+
+Baselines were Python `338b55f` and C `1033367`, built from clean source
+archives. Five measured batches after warm-up alternated revision order;
+the regression suites were not running. Each Python batch performed 12
+in-memory strict validations per synthetic input, or four for the real
+file. Each native CLI process validated the synthetic file 128 times or
+the real file 48 times, including startup and file I/O. Both revisions
+produced no diagnostics on the synthetic decks and the same two on the
+real timing input. The trace-heavy case cost about 18% more CPU in
+Python. The native differences are one or two timer increments per batch;
+the real-file measurement is not a corpus-wide performance estimate.
+
+The measurements above predate invocation-aware validation. At that
+checkpoint both implementations missed a duplicate introduced by a macro.
+The regression now compares an unused definition, a call before an
+explicit comparison and a forwarded call after it. Repeating the first
+call in the reference's complete macro example must report a duplicate at
+the new call's device argument. A separate four-world oracle checks guarded
+calls and tracing cutoffs in 25 combinations in each of two strictness
+modes. The source AST is not expanded. None of these probes changes the
+marked-example coverage counts below.
+
+With the call checks enabled, the Python suite passed 1,566 tests without
+skips. A follow-up smoke test selected all three real files under 350,000
+bytes containing both a textual macro call and a trace, virtual-connect or
+LVS cell-list candidate. Python, MSVC and GCC agreed on the order, code,
+severity and offsets of all 123 strict diagnostics with includes and
+external classification disabled. This subset is not a new timing result
+or proof that each file invokes a configuration-producing macro.
+
 ## Direct manual evidence: 2026-12-10
 
 The suite now selects **865/2,112 whole example blocks (41.0%) in
@@ -35,10 +107,10 @@ overlapping and disjoint branches. The reference grammar does not supply
 physical hierarchy or wildcard expansion results; these checks make no
 claim about connectivity in an actual layout.
 
-One adjacent limitation is verified: both implementations still accept
+At the virtual-connection checkpoint both implementations still accepted
 the separate prose example that disallows two `TRACE PROPERTY` overrides
-of the same source property in one LVS cell list. Detecting duplicated
-cell members is not the same check as detecting duplicated overrides.
+of the same source property in one LVS cell list. That separate check is
+now covered in the [trace comparison results](#trace-comparison-validation-2026-12-10).
 
 **Isolated validation.** Python now has an explicit `classify_external=False`
 option in addition to `follow_includes=False`. The matching C CLI options

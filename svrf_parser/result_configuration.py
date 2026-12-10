@@ -5,6 +5,9 @@ from .layout_configuration import LayoutConfiguration
 from .preprocessor_guards import configuration_rows, coverage, guarded_fields
 from .result_files import ResultFiles
 from . import virtual_connect
+from .trace_configuration import TraceConfiguration
+from .configuration_macros import Projection
+from . import trace_property
 
 _TRACKED = {layout_exceptions.SEVERITY, report_warnings.HEAD, *result_magnification.HEADS, *results_database.HEADS,
             results_database.PRECISION, result_reporting.EXECUTE_ERC, *result_reporting.CELL_NAMES, *result_limits.GLOBAL_HEADS}
@@ -17,11 +20,25 @@ def finish(v, statements):
     has_maps = False
     layout = LayoutConfiguration()
     virtual = virtual_connect.Configuration()
+    trace = TraceConfiguration()
+    macros = Projection(statements) if v.symbol_table.macro_definitions else None
+    projected = macros is not None and macros.active
     for order, (node, region, certain) in enumerate(configuration_rows(statements, v.symbol_table.guards)):
+        if isinstance(node, ast.TraceProperty):
+            if projected:
+                continue
+            if node.args and isinstance(node.args[0], ast.TraceField) and node.args[0].kind == "COMPUTATION":
+                trace.has_programs = True
+            rows.append((node, region, certain, None, order))
+            continue
         if not isinstance(node, ast.Directive):
             continue
         words = tuple(node.keywords)
+        if words[:2] in {("LAYOUT", "CASE"), ("SOURCE", "CASE"), ("LVS", "COMPARE")}:
+            trace.case(node, words, region, certain)
         if words[:1] == ("VIRTUAL",) or words == virtual_connect.LIST:
+            if projected:
+                continue
             key = virtual.collect(node, words, region, certain)
             if key:
                 rows.append((node, region, certain, key, order))
@@ -65,6 +82,9 @@ def finish(v, statements):
                 files.policies.maximum(v, node, region)
     seen, directions, arrays = {}, set(), set()
     for node, region, certain, words, _ in rows:
+        if words is None:
+            trace.check(v, node, virtual.lists, region, certain)
+            continue
         args = node.arguments
         if words in (virtual_connect.NAME, virtual_connect.DEPTH, virtual_connect.BOX_COLON, virtual_connect.LIST):
             virtual.check(v, node, words, region, certain)
@@ -119,3 +139,30 @@ def finish(v, statements):
             report = v.error if level == 2 else v.warning
             report("semantic.results.array_magnification", "An array output cannot inherit directional magnification", node)
         own.add(region)
+    if projected:
+        _connections(v, macros)
+
+
+def _connections(v, macros):
+    virtual, trace, rows = virtual_connect.Configuration(), TraceConfiguration(), []
+    for node, region, certain, instance in macros.events(v):
+        if isinstance(node, ast.TraceProperty):
+            if instance:
+                trace_property.validate(v,node)
+            if node.args and node.args[0].kind == "COMPUTATION":
+                trace.has_programs = True
+            rows.append((node,region,certain,None))
+        else:
+            words = tuple(node.keywords)
+            if words[:2] == ("VIRTUAL","CONNECT") or words == virtual_connect.LIST:
+                if instance and words in virtual_connect.HEADS:
+                    virtual_connect.validate(v,node)
+                if key := virtual.collect(node,words,region,certain):
+                    rows.append((node,region,certain,key))
+            else:
+                trace.case(node,words,region,certain)
+    for node,region,certain,key in rows:
+        if key is None:
+            trace.check(v,node,virtual.lists,region,certain)
+        else:
+            virtual.check(v,node,key,region,certain)

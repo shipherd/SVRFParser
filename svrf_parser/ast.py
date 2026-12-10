@@ -953,12 +953,13 @@ class Attach(AstNode):
 
 
 class TraceProperty(AstNode):
-    __slots__ = ("device", "args")
+    __slots__ = ("device", "args", "selector")
 
-    def __init__(self, device="", args=None, **kw):
+    def __init__(self, device="", args=None, selector=None, **kw):
         super().__init__(**kw)
         self.device = device
         self.args = args or []
+        self.selector = selector
 
 
 class DeviceSelector(AstNode):

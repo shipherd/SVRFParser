@@ -120,6 +120,8 @@ def annotate_expression_contexts(program):
 
 
 def _push_statement_contexts(pending, annotations, node, context):
+    if isinstance(node, ast.TraceProperty):
+        annotations.has_result_controls = True
     if isinstance(node, (ast.GeometryOption, ast.DensityDimensions, ast.DefectRadius, ast.SizeRestriction)):
         pending.append(("value", node, context))
         return
