@@ -48,6 +48,8 @@ class SvrfPrinter:
         return '"' + escaped + '"'
 
     def _name(self, name):
+        if isinstance(name, SpelledName):
+            return name.spelling
         if name == name.upper() and re.fullmatch(r"[A-Z_][A-Z0-9_.]*", name):
             return name
         return self._quote(name)
@@ -412,9 +414,9 @@ class SvrfPrinter:
             parts.extend(("BY", node.connection_mode))
         if node.cmacro:
             parts.append("CMACRO")
-            parts.append(node.cmacro)
+            parts.append(self._name(node.cmacro))
             for a in node.cmacro_args:
-                parts.append(self._operand(a) if isinstance(a, ast.AstNode) else str(a))
+                parts.append(self._operand(a) if isinstance(a, ast.AstNode) else getattr(a, "spelling", str(a)))
         for kind, name in node.netlist_options:
             parts.extend(("NETLIST", kind, self._name(name)))
         if node.text_model_layer:
@@ -449,6 +451,9 @@ class SvrfPrinter:
         if node.kind == "FMACRO":
             return f"FMACRO {self._name(node.name)}({args})"
         return f"{node.kind} {self._name(node.name)} {args}".rstrip()
+
+    def _emit_MacroNumericArgument(self, node):
+        return "(" + self.emit(node.expression) + ")"
 
     # ---- Property Block ----
 
@@ -530,7 +535,7 @@ class SvrfPrinter:
         return f"{node.op} {operand}"
 
     def _emit_LayerRef(self, node):
-        return node.name
+        return getattr(node.name, "spelling", node.name)
 
     def _emit_NumberLiteral(self, node):
         return str(node.value)

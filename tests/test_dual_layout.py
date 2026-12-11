@@ -68,8 +68,9 @@ class DualLayout(CrossParserChecks):
             for expr in ("1", "(4 / 2)", "MAX(3, 6)", "+2"):
                 self.trees(lead + head + " " + expr)
                 self.check(lead + head + " " + expr)
-            for expr in ("0", "-1", "1.5", "(7 / 2)", "(2 / 0)", "Count", "(Count + 2)"):
+            for expr in ("0", "-1", "1.5", "(7 / 2)", "Count", "(Count + 2)"):
                 self.check("VARIABLE Count 4\n" + lead + head + " " + expr, BAD, expr)
+            self.check(lead + head + " (2 / 0)", "semantic.numeric.domain", "(2 / 0)")
             self.check(lead + head, "semantic.directive.missing_argument", head)
             self.check(lead + head + ' "3"', "validation.parse_error", '"3"')
             self.check(lead + head + " 1 Extra", "validation.parse_error", "Extra")

@@ -8,7 +8,7 @@ from .clause_cst import DelimitedGroupClause, ModifierClause, OperandClause
 from .cst_builder import build_statement_clause_cst
 from .exceptions import ParseError
 from .include_syntax import EMBEDDED_INCLUDE_HEADS
-from .name_syntax import NAME_PART_TYPES
+from .name_syntax import NAME_PART_TYPES, spelled_name
 from .modifiers import QuotedScalar
 from .normalizer import normalize_statement_clause_cst
 from .statement_shape import STATEMENT_SHAPE_REGISTRY
@@ -217,7 +217,7 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         pins = []
         aux_layers = []
         cmacro = None
-        cmacro_args = []
+        cmacro_args, cmacro_sites = [], []
         netlist_options = []
         connection_mode = text_model_layer = None
         text_property_layers = []
@@ -296,13 +296,29 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                 continue
             if self._cur().type == TT.IDENT and self._cur().value == "CMACRO":
                 self._advance()
-                cmacro = self._parse_name()
+                cmacro = self._parse_macro_name()
+                arity = self._macro_arities.get(cmacro)
                 while not option_at(self.pos) and not self._at_statement_limit(
                     "top",
                     allow_same_line_statement=False,
                     use_active_unit=False,
                 ):
-                    cmacro_args.append(self._parse_signed_scalar_argument())
+                    if self._at_symbol("(") and (self._peek().value == "[" or arity is not None and len(cmacro_args) >= arity):
+                        break  # A DEVICE pin swap list, not a macro argument.
+                    a = self.pos
+                    if self._cur().type in NAME_PART_TYPES or self._cur().value in ("(", "-", "+", "!", "~"):
+                        arg = site = self._parse_macro_argument()
+                        if isinstance(arg, ast.LayerRef):
+                            arg = arg.name
+                        elif isinstance(arg, ast.StringLiteral):
+                            arg = spelled_name(self.tokens, a, self.pos, arg.value)
+                        elif isinstance(arg, ast.NumberLiteral):
+                            arg = arg.value
+                    else:
+                        arg = self._parse_signed_scalar_argument()
+                        site = self._finish_node(ast.StringLiteral(str(arg)), a)
+                    cmacro_args.append(arg)
+                    cmacro_sites.append(site)
                 continue
             if self._at_statement_boundary("top", allow_same_line_statement=True):
                 break
@@ -326,7 +342,7 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                 continue
             break
 
-        return ast.Device(
+        device = ast.Device(
             device_type=device_type,
             device_name=device_name,
             seed_layer=seed_layer,
@@ -341,16 +357,18 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
             swap_lists=swap_lists, signature=signature, template=template,
             **self._loc(start),
         )
+        device._cmacro_sites = tuple(cmacro_sites)
+        return device
 
     def _parse_statement_shape_dmacro(self, shape):
         del shape
         start, keywords = self._consume_head_from_statement_cst(("DMACRO",))
         if keywords is None:
             start = self._expect(TT.IDENT, "DMACRO")
-        name = self._parse_name()
+        name = self._parse_macro_name()
         params = []
         while self._cur().type in (TT.IDENT, TT.STRING, TT.NUMBER):
-            params.append(self._parse_name())
+            params.append(self._parse_macro_name())
         # Alternative conditional definitions need not have the same signature.
         arity = len(params)
         self._macro_arities[name] = arity if self._macro_arities.get(name, arity) == arity else None
@@ -364,12 +382,17 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         del shape
         return self._parse_macro_invocation(inline=False)
 
+    def _parse_macro_name(self):
+        start = self.pos
+        name = self._parse_name()
+        return spelled_name(self.tokens, start, self.pos, name)
+
     def _parse_macro_invocation(self, *, inline, stop_words=()):
         previous = self._segmenter.previous_non_newline_index(self.pos-1)
         assignment_rhs = inline and previous >= 0 and self.tokens[previous].value == "="
         start = self._advance()
         kind = start.value
-        name = self._parse_name()
+        name = self._parse_macro_name()
         arguments = []
 
         if kind == "FMACRO":
@@ -398,10 +421,15 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         return ast.MacroCall(kind=kind, name=name, arguments=arguments, **self._loc(start))
 
     def _parse_macro_argument(self):
+        start = self.pos
+        if self._match(TT.SYMBOL, "("):
+            expr = self._parse_expression(stop_tokens={")"}, stop_on_newline=False, context="scalar")
+            self._skip_newlines()
+            self._expect(TT.SYMBOL, ")", "Expected ')' after macro numeric expression")
+            return self._finish_node(ast.MacroNumericArgument(expr), start)
         if self._at(TT.IDENT):
-            start = self.pos
             token = self._cur()
-            return self._finish_node(ast.LayerRef(name=self._parse_name(), **self._loc(token)), start)
+            return self._finish_node(ast.LayerRef(name=self._parse_macro_name(), **self._loc(token)), start)
         # Whitespace separates arguments. Only parentheses group infix arithmetic.
         return self._parse_expression(50, stop_tokens={")", ","}, stop_on_newline=True, context="scalar")
 

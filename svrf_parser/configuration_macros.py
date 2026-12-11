@@ -10,9 +10,10 @@ from dataclasses import dataclass
 
 from . import ast, virtual_connect
 from .lexer import Lexer
+from .macro_arguments import signed_literal
 from .name_syntax import ascii_name_key as fold
 from .numeric_expression import constant_number
-from .preprocessor_guards import GuardIndex, compatible, configuration_rows, coverage, guaranteed, split_query
+from .preprocessor_guards import GuardIndex, compatible, configuration_rows, coverage, guaranteed, intersection, split_query
 from .tokens import TokenType as T
 
 
@@ -89,12 +90,11 @@ class _Event:
     limit: bool = False
 
 
-def _join(region, guard):
-    for test, side in guard.choices.items():
-        region = region.arm(test, side)
-        if region is None:
-            break
-    return region
+@dataclass(slots=True)
+class _Arg:
+    text: str
+    site: object
+    number: float | None = None
 
 
 def _enabled(owners, region):
@@ -164,7 +164,8 @@ class Projection:
         pieces, spans, pos, length = [], [], 0, 0
         for t in tokens:
             if t.type == T.IDENT and fold(t.raw) in frame.args:
-                value, site = frame.args[fold(t.raw)]
+                arg = frame.args[fold(t.raw)]
+                value, site = arg.text, arg.site
             elif t.type == T.STRING and fold(t.value).startswith("LOCAL(") and t.value.endswith(")") and t.value[6:-1]:
                 value, site = self._local(frame, t.value[6:-1]), frame.call
             else:
@@ -179,13 +180,26 @@ class Projection:
         return "".join(pieces), spans
 
     def _argument(self, n, outer):
+        if outer and isinstance(n, ast.LayerRef) and fold(n.name) in outer.args:
+            return outer.args[fold(n.name)]
         text, spans = self._render(n, outer) if outer else (n.source_text or "", ())
         site = spans[0][2] if spans else outer.call if outer else n
-        if not isinstance(n, (ast.LayerRef, ast.StringLiteral, ast.NumberLiteral)):
-            value = constant_number(n)
+        value = None
+        if isinstance(n, ast.MacroNumericArgument) or signed_literal(n):
+            def lookup(ref):
+                arg = outer.args.get(fold(ref.name)) if outer else None
+                return arg.number if arg else None
+            expr = n.expression if isinstance(n, ast.MacroNumericArgument) else n
+            value = constant_number(expr, lookup=lookup)
             if value is not None:
                 text = format(value, ".17g")
-        return text, site
+            else:
+                return None
+        elif isinstance(n, ast.NumberLiteral):
+            value = constant_number(n)
+        elif not isinstance(n, (ast.LayerRef, ast.StringLiteral)):
+            return None
+        return _Arg(text, site, value)
 
     def _build(self, statements):
         out = []
@@ -209,7 +223,7 @@ class Projection:
                     for k in ("name","value"):
                         old = getattr(h,k)
                         if old and fold(old) in frame.args:
-                            setattr(h,k,frame.args[fold(old)][0])
+                            setattr(h,k,frame.args[fold(old)].text)
                 dest.append(h)
                 stack.extend((iter(body),new,frame) for body,new in reversed(list(zip(arms,bodies))) if body)
             elif isinstance(n, ast.DMacro):
@@ -245,6 +259,8 @@ class Projection:
                     left -= 1
                     self.serial += 1
                     args = {fold(p): self._argument(a,frame) for p,a in zip(d.params,n.arguments)}
+                    if any(arg is None for arg in args.values()):
+                        continue
                     child = _Frame(d,frame,frame.call if frame else n,args,self.serial,n.kind=="FMACRO")
                     choices.append((iter(d.body),dest,child))
                 stack.extend(reversed(choices))
@@ -253,11 +269,11 @@ class Projection:
             elif _barrier(n):
                 if frame and isinstance(n, ast.Define) and fold(n.name) in frame.args:
                     n = copy(n)
-                    n.name = frame.args[fold(n.name)][0]
+                    n.name = frame.args[fold(n.name)].text
                 elif (frame and isinstance(n, ast.Directive) and n.keywords == ["#UNDEFINE"]
                       and len(n.arguments) == 1 and fold(n.arguments[0]) in frame.args):
                     n = copy(n)
-                    n.arguments = [frame.args[fold(n.arguments[0])][0]]
+                    n.arguments = [frame.args[fold(n.arguments[0])].text]
                 dest.append(n)
         return out
 
@@ -301,7 +317,7 @@ class Projection:
                     r = None
                     break
                 owner, sure = found[d]
-                r = _join(r,owner)
+                r = intersection(r,owner)
                 if r is not None and any(other is not d and other in found and compatible(found[other][0],r)
                                          for other in self.defs[fold(d.name)]):
                     r = None  # A duplicate definition is already diagnosed; do not execute both.

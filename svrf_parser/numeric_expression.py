@@ -44,14 +44,23 @@ def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
         result = None
         try:
             if arity:
+                site, item = item
                 right = values.pop()
+                left = values.pop() if arity == 2 else None
+                if on_error and right is not None and (
+                    item in (operator.truediv, _modulus) and right == 0
+                    or item is math.sqrt and right < 0 or item is math.log and right <= 0
+                    or item is math.pow and left is not None and
+                    (left == 0 and right < 0 or left < 0 and not right.is_integer())
+                ):
+                    on_error("semantic.numeric.domain", "Numeric operation is undefined for these operands", site)
+                    return None
                 if arity == 1:
                     if right is not None:
                         result = item(right)
                         if item is math.exp and result == 0:
                             result = None
                 else:
-                    left = values.pop()
                     if left is not None and right is not None:
                         result = item(left, right)
                         if result == 0 and left and right and item in (operator.mul, operator.truediv, math.pow):
@@ -61,10 +70,10 @@ def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
             elif isinstance(item, ast.LayerRef) or (on_error is None or quoted_refs) and isinstance(item, ast.StringLiteral):
                 result = lookup(item) if lookup else None
             elif isinstance(item, ast.UnaryOp) and item.op in _UNARY:
-                work.extend(((_UNARY[item.op], 1), (item.operand, 0)))
+                work.extend((((item, _UNARY[item.op]), 1), (item.operand, 0)))
                 continue
             elif isinstance(item, ast.BinaryOp) and item.op in _BINARY:
-                work.extend(((_BINARY[item.op], 2), (item.right, 0), (item.left, 0)))
+                work.extend((((item, _BINARY[item.op]), 2), (item.right, 0), (item.left, 0)))
                 continue
             elif isinstance(item, ast.FuncCall):
                 entry = FUNCTIONS.get(item.name.upper())
@@ -73,7 +82,7 @@ def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
                 elif len(item.args) != entry[0]:
                     issue = ("semantic.numeric.arity", "Wrong number of arguments for numeric function")
                 else:
-                    work.append((entry[1], entry[0]))
+                    work.append(((item, entry[1]), entry[0]))
                     work.extend((arg, 0) for arg in reversed(item.args))
                     continue
             else:

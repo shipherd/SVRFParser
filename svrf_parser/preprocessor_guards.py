@@ -42,9 +42,12 @@ class _Test(NamedTuple):
 
 
 def _test(n, epoch, version):
-    value = n.value
-    name = control_key(n.name)
-    if (value and name != "CALIBRE_VERSION" and n.directive != "#IFDEF_EXP" and len(value) >= 2 and value[0] in "'\""
+    return _test_parts(n.name, n.value, n.directive, epoch, version)
+
+
+def _test_parts(name, value, directive, epoch, version):
+    name = control_key(name)
+    if (value and name != "CALIBRE_VERSION" and directive != "#IFDEF_EXP" and len(value) >= 2 and value[0] in "'\""
             and value[-1] == value[0] and not any(c in value[1:-1] for c in (value[0], "\\", "$"))):
         value = value[1:-1]
         quoted = True
@@ -52,13 +55,17 @@ def _test(n, epoch, version):
         quoted = False
     if value is None:
         kind = 1
-    elif n.directive == "#IFDEF_EXP":
+    elif directive == "#IFDEF_EXP":
         kind = 3
     elif name != "CALIBRE_VERSION" and (quoted or all(c.isascii() and (c.isalnum() or c in "_.-") for c in value)):
         kind, value = 2, value.translate(_ASCII_CASE)
     else:
         kind = 4
     return _Test(name, value, kind, epoch, version)
+
+
+def immutable_arm(region, header, yes, name, value):
+    return region.arm(_test_parts(name, value, header.directive, 0, 0), yes != header.negated)
 
 
 def control_key(name):
@@ -121,6 +128,14 @@ def compatible(owner, query):
 
 def guaranteed(owner, query):
     return all(_known(query.choices, p) == side for p, side in owner.choices.items())
+
+
+def intersection(query, owner):
+    for test, side in owner.choices.items():
+        query = query.arm(test, side)
+        if query is None:
+            break
+    return query
 
 
 def split_query(query, owner):

@@ -1,5 +1,43 @@
 # Python and C corpus benchmark
 
+## Numeric macro arguments: 2026-12-10
+
+Five examples from the Macros chapter distinguish numbers, bare names,
+parenthesized constant expressions and a deliberately invalid use of a
+variable inside an expression. The test reads these examples from the
+optional reference at runtime; it uncomments the indicated negative call.
+They supplement, but do not increase, the marked dictionary counts.
+
+A four-world truth table checks which of two guarded definitions a call
+can reach in 100 cases across both validation modes. Other regressions
+cover expression grouping after formatting, caller locations across an
+include, and a 64-level chain that forwards every argument twice at each
+level. The latter expects one finding without enumerating all call paths.
+
+A same-line text scan across 205 real files found no candidate for a
+parenthesized numeric macro argument. All three files of at most 350,000
+bytes with a textual macro call were also parsed: they contained 72
+`MacroCall` nodes but no `MacroNumericArgument` nodes. Python and both
+native builds agreed on the codes, severities and offsets of their 123
+strict diagnostics with include expansion and external classification
+off. This subset checks compatibility, not real-file coverage of numeric
+macro arguments; a text scan alone cannot rule out multiline cases.
+
+Median process CPU milliseconds per generated deck, before / after:
+
+| Input | Python | MSVC Release | GCC Release |
+| --- | ---: | ---: | ---: |
+| 96 layers and 96 single-copy checks | 36.458 / 36.458 | 0.814 / 0.814 | 1.302 / 1.302 |
+| 96 calls forwarding a grouped constant into a division | 23.438 / 31.250 | 0.488 / 0.814 | 0.814 / 1.139 |
+
+Baselines were Python `2b4b9ee` and C `f84ae26`. Five measured batches
+after warm-up alternated revision order. Each Python batch ran six
+in-memory strict validations; each native process read and validated the
+input 96 times. Neither version reported diagnostics on these inputs.
+Regression tests ran concurrently. The additional checks cost CPU on the
+macro-heavy deck; the unchanged control and the coarse process timer do
+not establish a general speed change.
+
 ## Trace comparison validation: 2026-12-10
 
 The two implementations now reject the duplicate override in the LVS Cell

@@ -63,6 +63,7 @@ class ExpressionContextAnnotations:
     has_dfm_copy: bool = False
     has_preservation: bool = False
     has_result_controls: bool = False
+    has_macro_numbers: bool = False
     has_length_selection: bool = False
     needs_selection_layer_kinds: bool = False
 
@@ -103,6 +104,8 @@ def annotate_expression_contexts(program):
         kind, node, context = pending.pop()
         if node is None:
             continue
+        if isinstance(node, ast.MacroNumericArgument):
+            annotations.has_macro_numbers = True
         if isinstance(node, (ast.AstNode, list, tuple)):
             visit_key = (kind, id(node), context)
             if visit_key in visited:

@@ -153,6 +153,10 @@ class SourceMap:
                 elif isinstance(node, ast.Group):
                     for site in node._field_sites:
                         remap(site)
+                elif isinstance(node, ast.Device):
+                    for arg, site in zip(node.cmacro_args, node._cmacro_sites):
+                        if arg is not site:  # Expression arguments are visited by walk().
+                            remap(site)
                 elif isinstance(node, ast.Directive):
                     for site in node._argument_sites:
                         remap(site)

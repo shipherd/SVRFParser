@@ -206,20 +206,21 @@ For parallel verification, configure the companion C build with `SVRF_PYTHON_REF
 | `reference.measurements` | Primary and secondary layout inputs, placement, numeric expressions, transforms, layout windows and preserving layers |
 | `reference.virtual` | Net-name spelling, cell selectors, guarded providers, report options and positive limits |
 | `reference.trace` | Located device selectors, property identity, programmed comparisons, case settings and the tracing cutoff |
+| `reference.macro-numbers` | Numeric macro arguments, nested forwarding, guard combinations and error locations |
 
 ```sh
-ctest --preset msvc -R "reference[.](selection|results|measurements|virtual|trace)$" --parallel 5 --output-on-failure
+ctest --preset msvc -R "reference[.](selection|results|measurements|virtual|trace|macro-numbers)$" --parallel 6 --output-on-failure
 ```
 
 To run the manual-dependent groups concurrently:
 
 ```sh
-ctest --preset msvc -L worked-controls --parallel 5 --output-on-failure
+ctest --preset msvc -L worked-controls --parallel 6 --output-on-failure
 ```
 
 Use the `gcc` preset for GCC. The groups are `reference.worked.source`,
-`reference.worked.layout`, `reference.worked.supply`, `reference.worked.virtual`
-and `reference.worked.trace`. Without `SVRF_MANUAL_ROOT` these tests are reported as skipped, not passed.
+`reference.worked.layout`, `reference.worked.supply`, `reference.worked.virtual`,
+`reference.worked.trace` and `reference.worked.macro-numbers`. The last checks five examples from the Macros chapter, including its commented-out negative case. These prose examples are separate from the marked dictionary coverage above. Without `SVRF_MANUAL_ROOT` these groups are reported as skipped, not passed.
 
 Substitute the `gcc` preset for a GCC build. The measurements group also checks
 one deck where a single `MAG` has two independent findings and a path-width
@@ -323,6 +324,10 @@ Whole-deck validation distinguishes numeric and string comparisons, and basic ru
 For trace and virtual-connection checks, a standalone `CMACRO` or enabled `FMACRO` contributes whole `TRACE PROPERTY`, `LVS CELL LIST`, `VIRTUAL CONNECT` and related case settings at its call site. Arguments retain their case and quoting through nested calls; an unused definition contributes no global rule. For example, a macro that installs a comparison followed by the same explicit comparison is diagnosed at the later property. Macro declarations and calls remain separate in the AST and formatter. This check does not expand arbitrary syntax fragments, run macros inside rule checks, execute bracketed programs or infer physical cell membership.
 
 Quote a name argument if it would otherwise start another statement. For example, `CMACRO AddTrace "Dev" Width` passes a device named `Dev`; bare `Dev` can be read as the start of a `DEVICE` declaration.
+
+Pass a variable name directly: `CMACRO Take Width` is a name argument, whereas `CMACRO Take (Width * 2)` is invalid even if `VARIABLE Width 4` is in scope. A parenthesized numeric argument such as `(MAX(2, 3))` is one `MacroNumericArgument`. Its span includes the parentheses; its `expression` has its own span. The outer parentheses in `FMACRO Take((MAX(2, 3)))` delimit the argument list, not a second numeric argument. Formatting preserves the argument grouping and the original spelling of names.
+
+A macro formal inside a numeric argument is checked after substitution. For example, if `Relay P` passes `(12 / P)` to another macro, calling `Relay` with `2` is valid, with a variable name is not, and with `0` reports `semantic.numeric.domain` at the caller. The same checks apply to inline calls and `DEVICE ... CMACRO`. In ordinary numeric fields, this diagnostic covers provable division or modulo by zero, an invalid real power, a negative square root, or a nonpositive logarithm. It does not evaluate property programs or guess a value for an unknown operand.
 
 Zero is a valid tolerance. `STRING` excludes numeric tolerances and parenthesized SPICE parameters; `NO CELL LIST` excludes tolerances and computations. A scale requires both a positive factor and a quoted `UNITS` label. Only literal numeric values are range-checked.
 

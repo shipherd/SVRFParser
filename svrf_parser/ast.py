@@ -825,7 +825,8 @@ class Connect(AstNode):
 class Device(AstNode):
     __slots__ = ("device_type", "device_name", "seed_layer",
                  "pins", "aux_layers", "cmacro", "cmacro_args", "netlist_options",
-                 "connection_mode", "text_model_layer", "text_property_layers", "swap_lists", "signature", "template")
+                 "connection_mode", "text_model_layer", "text_property_layers", "swap_lists", "signature", "template",
+                 "_cmacro_sites")
 
     def __init__(self, device_type=None, device_name=None,
                  seed_layer="", pins=None, aux_layers=None,
@@ -846,6 +847,10 @@ class Device(AstNode):
         self.swap_lists = swap_lists or []
         self.signature = signature
         self.template = template
+        self._cmacro_sites = ()
+
+    def cmacro_argument_site(self, index):
+        return self._cmacro_sites[index] if self._cmacro_sites else self
 
 
 class DeviceAuxLayers(AstNode):
@@ -887,6 +892,15 @@ class DMacro(AstNode):
     @property
     def parameters(self):
         return self.params
+
+
+class MacroNumericArgument(AstNode):
+    """One explicitly parenthesized macro argument, not an FMACRO argument list."""
+    __slots__ = ("expression",)
+
+    def __init__(self, expression, **kw):
+        super().__init__(**kw)
+        self.expression = expression
 
 
 class MacroCall(AstNode):

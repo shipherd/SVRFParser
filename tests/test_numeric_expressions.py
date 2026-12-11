@@ -58,8 +58,9 @@ def cases():
     yield "VARIABLE Unused MIN(7)", [("semantic.numeric.arity", "MIN(7)")]
     yield BASE+"Out=PATH LENGTH (ABS(2)) < 3", [("semantic.path_length.layer_kind", "(ABS(2))")]
     yield BASE+"Out=LENGTH (ABS(-2)) < !0", []
-    for expr in ("SQRT(-1)", "1 / 0", "2 % 0", "LOG(0)", "EXP(10000)", "10 ^ 9999",
-                 "0 ^ -1", "(-2) ^ .5", "-5 % 2", "5 % -2"):
+    for expr in ("SQRT(-1)", "1 / 0", "2 % 0", "LOG(0)", "0 ^ -1", "(-2) ^ .5"):
+        yield ANGLE+f"(181 + 0 * ({expr}))", [("semantic.numeric.domain", f"({expr})")]
+    for expr in ("EXP(10000)", "10 ^ 9999", "-5 % 2", "5 % -2"):
         yield ANGLE+f"(181 + 0 * ({expr}))", []
     for pre, expected in (
         ("VARIABLE A 180\nVARIABLE B (A + !0)", True),

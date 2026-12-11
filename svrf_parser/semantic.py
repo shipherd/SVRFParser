@@ -6,6 +6,7 @@ from . import ast, rule_groups, string_name_variables, text_selection, via_redun
 from .database_units import DatabaseUnits
 from .layout_cell_lists import CellLists
 from .layout_preservation import Declarations
+from .macro_arguments import NumericCalls, check_arguments
 from . import result_configuration
 from .diagnostics import SEVERITY_ERROR, SEVERITY_WARNING
 from .expression_contexts import annotate_expression_contexts
@@ -44,6 +45,7 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         self.ascii_outputs = {}
         self.def_settings = {}
         self.macro_calls = {}
+        self.numeric_calls = NumericCalls() if expression_contexts is None or expression_contexts.has_macro_numbers else None
         self.layer_alias_edges = {}
         self.fmacro_calls = []
         self.fmacro_enable_paths = []
@@ -100,6 +102,8 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         self._check_connectivity(program.statements, True)
         check_fmacro_enablement(self)
         check_macro_cycles(self)
+        if self.numeric_calls:
+            self.numeric_calls.finish(self, program.statements)
         check_alias_cycles(self)
         return self.diagnostics
 
@@ -160,6 +164,8 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         nested._check_connectivity(node.body, False)
         check_fmacro_enablement(nested)
         check_macro_cycles(nested)
+        if nested.numeric_calls:
+            nested.numeric_calls.finish(nested, node.body)
         self.diagnostics.extend(nested.diagnostics)
 
     def _warn_conditional_symbol(self, kinds, name, node, scope, context="generic"):
@@ -178,6 +184,10 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         return True
 
     def _validate_macro_reference(self, name, node, scope, *, device=False):
+        before = len(self.diagnostics)
+        dependent = check_arguments(self, node.cmacro_args if device else node.arguments, scope.macro_owner)
+        if self.numeric_calls and len(self.diagnostics) == before:
+            self.numeric_calls.record(node, name, scope.macro_owner, scope.branch_path, dependent)
         if scope.knows_macro(name):
             check_macro_call(self, name, node, scope, device)
             return
