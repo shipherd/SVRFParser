@@ -12,9 +12,10 @@ from .clause_cst import (
     OperandClause,
     ScalarClause,
     StatementClauseCst,
+    TypedDeviceCst,
     TypedDirectiveCst,
 )
-from . import layout_inputs, virtual_connect
+from . import device_layers, layout_inputs, typed_directives, text_controls, virtual_connect
 from .command_dictionary import match_tokens
 from .exceptions import ParseError
 from .keywords import _CONNECT_OPTIONS
@@ -68,27 +69,56 @@ class ClauseCstBuilder:
         self.source_text = source_text
         self._field_cursor = None
 
+    def _cursor_at(self, start):
+        if self._field_cursor is None:
+            from .parser import Parser
+            self._field_cursor = Parser(self.tokens, source_text=self.source_text)
+        self._field_cursor.pos = start
+        return self._field_cursor
+
+    def _device_layer_statement(self, statement):
+        if statement.mode == "property":
+            return False
+        i = statement.start
+        if statement.parse_kind == "assignment":
+            end = scan_name_end(self.tokens, i, statement.end)
+            if end is None or end >= statement.end or self.tokens[end].raw != "=":
+                return False
+            i = self._next_non_newline_index(end + 1)
+        elif statement.parse_kind != "expression_statement":
+            return False
+        return i < statement.end and device_layers.starts_at(self.tokens, i)
+
     def build(self, statement_cst: StatementCst) -> StatementClauseCst:
         typed = None
-        if statement_cst.parse_kind == "directive" and statement_cst.head_words[:1] in (("LAYOUT",), ("SOURCE",), ("VIRTUAL",), ("LVS",)):
+        parse_kind = self._parse_kind(statement_cst)
+        if parse_kind == "device" or self._device_layer_statement(statement_cst):
+            cursor = self._cursor_at(statement_cst.start)
+            if parse_kind == "device":
+                node = cursor._parse_device()
+            elif parse_kind == "assignment":
+                node = cursor._parse_assignment()
+            else:
+                node = cursor._parse_expression(context="layer")
+            typed = cursor._finish_node(node, statement_cst.start)
+        elif statement_cst.parse_kind == "directive" and statement_cst.head_words[:1] in (
+                ("LAYOUT",), ("SOURCE",), ("VIRTUAL",), ("LVS",), ("TEXT",), ("PORT",), ("DRC",),
+                ("PEX",), ("PERC",), ("HCELL",), ("DFM",)):
             hit = match_tokens(self.tokens, statement_cst.start)
-            if hit and (tuple(hit[0].name.split()) in virtual_connect.HEADS or hit[0].name == "VIRTUAL CONNECT REPORT MAXIMUM" or
-                        tuple(hit[0].name.split()) in layout_inputs.HEADS or
-                        hit[0].name.startswith("LAYOUT PATH ") or tuple(hit[0].name.split()) in layout_inputs.SYSTEMS):
+            words = tuple(hit[0].name.split()) if hit else ()
+            if hit and (words in virtual_connect.HEADS or hit[0].name == "VIRTUAL CONNECT REPORT MAXIMUM" or
+                        words in layout_inputs.HEADS or words in text_controls.HEADS or typed_directives.typed(words) or
+                        hit[0].name.startswith("LAYOUT PATH ") or words in layout_inputs.SYSTEMS):
                 # Reuse the token stream and its indexes. Generic operand clauses fold
                 # case and can end before a filename on a continuation line.
-                if self._field_cursor is None:
-                    from .parser import Parser
-                    self._field_cursor = Parser(self.tokens, source_text=self.source_text)
-                cursor = self._field_cursor
-                cursor.pos = statement_cst.start
+                cursor = self._cursor_at(statement_cst.start)
                 typed = cursor._finish_node(cursor._parse_dictionary_directive(*hit), statement_cst.start)
-                statement_cst = replace(statement_cst, end=cursor.pos)
+        if typed is not None:
+            statement_cst = replace(statement_cst, end=cursor.pos)
         header_clauses = list(self._build_header_clauses(statement_cst))
         body_start = self._body_start(statement_cst)
         body_end = self._body_end(statement_cst, body_start)
 
-        parse_kind = self._parse_kind(statement_cst)
         if parse_kind == "group":
             entries = list(group_fields(self.tokens, body_start, body_end))
             if entries:
@@ -120,7 +150,8 @@ class ClauseCstBuilder:
                                  if isinstance(c,DelimitedGroupClause) and c.open_symbol == "[" else c
                                  for c in body_clauses)
         if typed is not None:
-            return TypedDirectiveCst(statement_cst, tuple(header_clauses), tuple(body_clauses), typed)
+            cls = TypedDirectiveCst if parse_kind == "directive" else TypedDeviceCst
+            return cls(statement_cst, tuple(header_clauses), tuple(body_clauses), typed)
         return StatementClauseCst(
             statement=statement_cst,
             header_clauses=tuple(header_clauses),
@@ -227,28 +258,7 @@ class ClauseCstBuilder:
             and token.value in {"}", "]"}
         ):
             return end
-        if parse_kind == "device":
-            return self._extend_device_tail(statement_cst.end)
         return statement_cst.end
-
-    def _extend_device_tail(self, end):
-        idx = self._next_non_newline_index(end)
-        if idx >= self.length:
-            return end
-        token = self.tokens[idx]
-        if token.type not in {TT.IDENT, TT.PREPROCESSOR}:
-            return end
-        if token.value not in {"CMACRO", "ELEMENT", "LAYER", "NETLIST", "PIN", "PORT", "PROPERTY"}:
-            return end
-        line = token.line
-        while idx < self.length:
-            token = self.tokens[idx]
-            if token.type in {TT.EOF, TT.NEWLINE}:
-                break
-            if token.line != line:
-                break
-            idx += 1
-        return idx
 
     def _build_block_body_clauses(self, parse_kind, body_start, body_end):
         delimiter = "{" if parse_kind == "rule_check" else "["

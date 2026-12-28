@@ -2,6 +2,7 @@
 
 from . import ast
 from .measurement_fields import argument, head, no_extra_field
+from .numeric_expression import integral_operand
 from .results_database import FORMATS as _FORMATS, compact_path as _compact_path
 from .scalar_values import constant_number, scoped_lookup
 from .tokens import TokenType as T
@@ -173,20 +174,31 @@ def validate(v, node, scope):
     lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
     for role, value in fields(node):
         v._validate_value(value, scope, context="scalar")
-        x = constant_number(value, lookup=lookup, on_error=v.error)
-        if role in {"MAXIMUM RESULTS", "MAXIMUM VERTICES"} or "AREF" in seen and role in {"LAYER", "AREF", "SUBSTITUTE"}:
+        integer = role in {"LAYER", "ARRAY COUNT", "MAXIMUM RESULTS", "MAXIMUM VERTICES"}
+        x = constant_number(value, lookup=lookup, on_error=v.error, require_finite=integer)
+        if "AREF" in seen and role in {"AREF", "SUBSTITUTE"}:
             v.output_numbers[id(value)] = x
-        if not global_mode and (role in {"PREC", "MAG", "MAGX", "MAGY"} or
-                                role == "LAYER" and explicit is None and x is not None and 65535 < x <= 4294967295 and x.is_integer()):
+        if not global_mode and role in {"PREC", "MAG", "MAGX", "MAGY"}:
             # Keep the value visible at this statement, not at the end of the deck.
             v.output_numbers[id(value)] = x if x is not None and x > 0 else None
         if x is None:
             continue
-        if role in {"X", "Y", "MAG", "MAGX", "MAGY", "PREC", "AREF"} and x <= 0:
-            v.error("semantic.directive.invalid_value", "Expected a positive dimension or results factor", value)
-        elif role == "ARRAY COUNT" and (not x.is_integer() or x <= 0):
-            v.error("semantic.directive.invalid_value", "Expected a positive integer array count", value)
-        elif role in {"MAXIMUM RESULTS", "MAXIMUM VERTICES"} and (not x.is_integer() or x < (4 if role.endswith("VERTICES") else 0)):
+        if not integer:
+            if role in {"X", "Y", "MAG", "MAGX", "MAGY", "PREC", "AREF"} and x <= 0:
+                v.error("semantic.directive.invalid_value", "Expected a positive dimension or results factor", value)
+            continue
+        # Only valid integer operands can establish facts for other maps.
+        integral = x.is_integer() and integral_operand(value, lookup)
+        if role == "LAYER":
+            limit = 65535 if {"GDS", "GDSII", "GDS2"}.intersection(keys) else 4294967295
+            if not integral or not 0 <= x <= limit:
+                v.error("semantic.directive.invalid_value", "Invalid output layer or datatype", value)
+            elif "AREF" in seen or explicit is None and x > 65535:
+                v.output_numbers[id(value)] = x
+        elif role == "ARRAY COUNT":
+            if not integral or x <= 0:
+                v.error("semantic.directive.invalid_value", "Expected a positive integer array count", value)
+        elif not integral or x < (4 if role == "MAXIMUM VERTICES" else 0):
             v.error("semantic.directive.invalid_value", "Invalid results or vertex count", value)
-        elif role == "LAYER" and (not x.is_integer() or x < 0 or x > (65535 if {"GDS", "GDSII", "GDS2"}.intersection(keys) else 4294967295)):
-            v.error("semantic.directive.invalid_value", "Invalid output layer or datatype", value)
+        else:
+            v.output_numbers[id(value)] = x

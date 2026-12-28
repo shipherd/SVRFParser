@@ -1,11 +1,13 @@
 """Parse layout database inputs and source/layout top-cell names."""
 
-from . import ast
-from .command_dictionary import layout_system_contract
-from .measurement_fields import argument, atom_end, head, no_extra_field
+from . import ast, directive_scalars
+from .command_dictionary import layout_system_contract, match_tokens
+from .exceptions import ParseError
+from .measurement_fields import argument, atom_end, head, no_extra_field, scalar_end
 from .modifiers import QuotedScalar
+from .numeric_expression import constant_number, integral_literal, integral_operand
 from .result_magnification import magnification_arguments
-from .scalar_values import constant_number, scoped_lookup
+from .scalar_values import scoped_lookup
 from .tokens import TokenType as T
 
 PATH, PRIMARY, MAGNIFY, SYSTEM = (("LAYOUT", k) for k in ("PATH", "PRIMARY", "MAGNIFY", "SYSTEM"))
@@ -44,14 +46,18 @@ def _input_name_end(p, i, path):
     return i+1 if t.type == T.STRING else p._compact_field_end(i, path=path)
 
 
-def _name(p, i, *, path):
+def _name(p, i, *, path, required):
     end = _input_name_end(p, i, path)
     if end is None:
         return None
     t = p.tokens[i]
     if (end == i+1 and t.type == T.IDENT and p._field_starts_statement(i)) or _next_expression(p, i):
-        # A same-line file option disambiguates an otherwise reserved filename.
-        if not (path and i == p.pos and t.type == T.IDENT and _key(p, end, _FILE_KEYS - {"STDIN"})):
+        # A required compact name like 23-Die can wrap without becoming subtraction.
+        # After a complete path, require a file option to distinguish it from arithmetic.
+        option = path and _key(p, end, _FILE_KEYS - {"STDIN"})
+        compact = t.type == T.NUMBER and end > i+1 and (
+            option or required and any(k.type == T.IDENT or (not path and k.raw == "*") for k in p.tokens[i+1:end]))
+        if not compact and not (option and i == p.pos and t.type == T.IDENT):
             return None
     p.pos = end
     name = ast.StringLiteral(t.value) if t.type == T.STRING else ast.TraceName("".join(k.raw for k in p.tokens[i:end]))
@@ -69,9 +75,19 @@ def _file_option(p, i, keys):
         return True
     # BUMP -2 continues the file; a separate subtraction (BUMP - 2) need not.
     sign = p.tokens[i+1]
-    return (p.tokens[i].value not in {"STDIN", "GOLDEN"} and sign.raw in {"+", "-"}
-            and sign.end_offset == p.tokens[i+2].offset and
-            (p.tokens[i+2].type in {T.NUMBER, T.IDENT} or p.tokens[i+2].raw in {"(", "$"}))
+    if p.tokens[i].value in {"STDIN", "GOLDEN"} or sign.raw not in {"+", "-"}:
+        return False
+    operand = p.tokens[i+2]
+    if operand.type != T.NEWLINE and sign.end_offset == operand.offset:
+        return operand.type in {T.NUMBER, T.IDENT} or operand.raw in {"(", "$"}
+    # A second operand on the same row disambiguates a wrapped PREC with a split sign.
+    if p.tokens[i].value != "PREC":
+        return False
+    j = p._next_non_newline_index(i+2)
+    if p.tokens[j].type != T.NUMBER and p.tokens[j].raw != "(":
+        return False
+    end = atom_end(p, j)
+    return end is not None and p.tokens[end].raw not in {"+", "-"} and _precision_tail(p, end)
 
 
 def _precision_tail(p, i):
@@ -82,6 +98,37 @@ def _precision_tail(p, i):
     if t.type == T.NUMBER:
         return p._compact_field_end(i, path=True) == i+1
     return t.raw in {"(", "+", "-"} and (t.raw == "(" or p.tokens[i+1].type == T.NUMBER)
+
+
+def _unit_statement(p, i):
+    if p.tokens[i].type != T.IDENT or p.tokens[i+1].raw in {":", "::"}:
+        return False
+    if p.tokens[i-1].type == T.NEWLINE:
+        return p._field_starts_statement(i)
+    # An inline single keyword can itself be the name of a scalar.
+    command = match_tokens(p.tokens, i)
+    return command is not None and command[1] > i+1
+
+
+def _unit_value(p, keys, op, *, required=False):
+    i = p._next_non_newline_index()
+    t = p.tokens[i]
+    if required and (_unit_statement(p, i) or p._field_definition(i)):
+        directive_scalars.issue(p, i, "PREC requires a numeric value")
+    # Bound recovery for a dangling sign or a malformed numeric group.
+    end = None
+    if (t.type == T.NUMBER or t.raw in {"(", "+", "-"}) and not p._field_definition(i) and (
+            i == p.pos or not p._segmenter.starts_infix_line(i)):
+        end = scalar_end(p, i, _unit_statement)
+        if end is None:
+            j = p._next_non_newline_index(i+1) if t.raw in {"+", "-"} else i
+            directive_scalars.issue(p, j if p.tokens[j].raw == "(" else i, "Expected a numeric layout value")
+    try:
+        return argument(p, keys, op, "a numeric value", numeric=True, keep_next=True, optional=not required)
+    except ParseError as error:
+        if end is not None:
+            error.recovery_end = error.recovery_limit = end
+        raise
 
 
 def _paths(p, node, keys):
@@ -98,12 +145,14 @@ def _paths(p, node, keys):
                 if k == "MAG" and _key(p, j, {"AUTO"}):
                     p.pos = j+1
                     k = "MAG AUTO"
-                else:
-                    vals.append(argument(p, keys | {"AUTO"}, k, "a numeric value", numeric=True, keep_next=True))
-                    if k == "PREC" and _precision_tail(p, p._next_non_newline_index()):
-                        value = argument(p, keys, k, "a denominator", numeric=True, keep_next=True, optional=True)
+                elif k == "PREC":
+                    vals.append(_unit_value(p, keys | {"AUTO"}, k, required=True))
+                    if _precision_tail(p, p._next_non_newline_index()):
+                        value = _unit_value(p, keys, k)
                         if value is not None:
                             vals.append(value)
+                else:
+                    vals.append(argument(p, keys | {"AUTO"}, k, "a numeric value", numeric=True, keep_next=True))
             f = p._finish_node(ast.GeometryOption(k, vals), i)
             if k == "STDIN":
                 current = None
@@ -113,7 +162,7 @@ def _paths(p, node, keys):
                 current.options.append(f)
                 p._finish_node(current, first)
         else:
-            name = _name(p, i, path=True)
+            name = _name(p, i, path=True, required=not args)
             if name is None:
                 break
             first = i
@@ -145,7 +194,7 @@ def parse(p, words, end):
         _source_paths(p, node)
     elif words in CONSTANT_UNITS:
         op = " ".join(words)
-        value = argument(p, (), op, "a database-unit multiple", numeric=True, optional=True, keep_next=True)
+        value = _unit_value(p, (), op)
         if value is not None:
             node.arguments.append(value)
         no_extra_field(p, op)
@@ -153,7 +202,7 @@ def parse(p, words, end):
         node.arguments = magnification_arguments(p, "LAYOUT MAGNIFY", allow_auto=True)
         no_extra_field(p, "LAYOUT MAGNIFY")
     elif words in PRIMARIES:
-        if (name := _name(p, p._next_non_newline_index(), path=False)) is not None:
+        if (name := _name(p, p._next_non_newline_index(), path=False, required=words != SOURCE_PRIMARY)) is not None:
             node.arguments.append(name)
         no_extra_field(p, " ".join(words))
     else:
@@ -164,12 +213,11 @@ def parse(p, words, end):
 
 def fields(node):
     for item in node.arguments:
-        if isinstance(item, ast.LayoutInputFile):
-            for f in item.options:
+        if isinstance(item, (ast.LayoutInputFile, ast.GeometryOption)):
+            options = item.options if isinstance(item, ast.LayoutInputFile) else (item,)
+            for f in options:
                 role = "RATIO" if f.kind == "PREC" and len(f.arguments) == 2 else f.kind
                 yield from ((role, x) for x in f.arguments)
-        elif isinstance(item, ast.GeometryOption):
-            yield from ((item.kind, x) for x in item.arguments)
         elif tuple(node.keywords) == MAGNIFY:
             yield "MAG", item
         elif tuple(node.keywords) in CONSTANT_UNITS and not isinstance(item, ast.Include):
@@ -195,7 +243,8 @@ def validate(v, node, scope):
         value = args[0]
         previous = len(v.diagnostics)
         number = constant_number(value, on_error=v.error)
-        if len(v.diagnostics) == previous and (number is None or number <= 0 or not number.is_integer()):
+        if len(v.diagnostics) == previous and (
+                number is None or number <= 0 or not number.is_integer() or not integral_literal(value)):
             v.error(_BAD, "Expected a positive integer constant in database units", value)
         return
     if words in PRIMARIES:
@@ -240,9 +289,11 @@ def validate(v, node, scope):
     lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
     for role, value in fields(node):
         v._validate_value(value, scope, context="scalar")
-        x = constant_number(value, lookup=lookup, on_error=v.error)
-        if x is not None and role != "BUMP" and (x <= 0 or role == "RATIO" and not x.is_integer()):
-            msg = "Expected a positive integer precision ratio" if role == "RATIO" else "Expected a positive layout factor"
+        ratio = role == "RATIO"
+        x = constant_number(value, lookup=lookup, on_error=v.error, require_finite=ratio)
+        if x is not None and role != "BUMP" and (
+                x <= 0 or ratio and (not x.is_integer() or not integral_operand(value, lookup))):
+            msg = "Expected a positive integer precision ratio" if ratio else "Expected a positive layout factor"
             v.error(_BAD, msg, value)
 
 

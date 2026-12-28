@@ -1,6 +1,6 @@
 """Static macro signatures and branch-compatible recursion checks."""
 
-from graphlib import CycleError, TopologicalSorter
+from collections import defaultdict
 
 from .symbol_availability import Availability
 
@@ -34,31 +34,79 @@ def check_macro_call(validator, name, node, scope, device):
     elif not device and len(counts) > 1 and count in counts:
         validator.warning("semantic.macro.conditional_argument_count",
                           f"The {count} supplied argument(s) do not fit every reachable definition of {name}", node)
+    elif (not device and node.kind == "CMACRO" and scope.macro_owner is None and not choices[0][0]
+          and len(table.macro_definitions[name.upper()]) == 1):
+        from .dfm_assert import validate_call
+        validate_call(validator, choices[0][1], node, scope)
     if scope.macro_owner is not None:
         edges = validator.macro_calls.setdefault(scope.macro_owner, [])
         edges.extend((macro, node, guard | scope.branch_path) for guard, macro in choices)
+
+
+def _components(edges):
+    """Iterative Kosaraju traversal, including long chains feeding a small cycle."""
+    reverse = defaultdict(list)
+    order, seen = [], set()
+    for root in edges:
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [(root, iter(edges[root]))]
+        while stack:
+            node, outgoing = stack[-1]
+            edge = next(outgoing, None)
+            if edge is None:
+                order.append(node)
+                stack.pop()
+                continue
+            target = edge[0]
+            if target not in edges:
+                continue
+            reverse[target].append(node)
+            if target not in seen:
+                seen.add(target)
+                stack.append((target, iter(edges[target])))
+    component = {}
+    for root in reversed(order):
+        if root in component:
+            continue
+        component[root] = root
+        pending = [root]
+        while pending:
+            for node in reverse.get(pending.pop(), ()):
+                if node not in component:
+                    component[node] = root
+                    pending.append(node)
+    return component
 
 
 def guarded_cycle_sites(edges, table):
     """Yield references that can return to their owner on one reachable branch."""
     if not edges:
         return
-    # Discard acyclic dependencies once. Only explore guard combinations in the
-    # remaining subgraph, where a return to the calling definition is possible.
-    sorter = TopologicalSorter({src: {dst for dst, _, _ in calls} for src, calls in edges.items()})
-    try:
-        sorter.prepare()
-        return
-    except CycleError:
-        pass
-    candidates = set(edges)
-    while ready := sorter.get_ready():
-        candidates.difference_update(ready)
-        sorter.done(*ready)
-    for owner in edges:
-        if owner not in candidates:
+    component = _components(edges)
+    # A single reachable path covering every internal edge proves the whole
+    # component at once. Otherwise check each reference on its own path.
+    witness = {}
+    for src, calls in edges.items():
+        group = component[src]
+        common = witness.get(group, frozenset())
+        if common is None:
             continue
+        for dst, _, path in calls:
+            if component.get(dst) is group and not path <= common:
+                common = path if common <= path else None
+                if common is None:
+                    break
+        witness[group] = common
+    for owner in edges:
+        group = component[owner]
         for dest, call, conditions in edges[owner]:
+            if component.get(dest) is not group:
+                continue
+            if witness[group] is not None:
+                yield owner, call
+                continue
             pending = [(dest, conditions)]
             seen = set()
             while pending:
@@ -66,11 +114,11 @@ def guarded_cycle_sites(edges, table):
                 if current is owner:
                     yield owner, call
                     break
-                if current not in candidates or (current, path) in seen:
+                if (current, path) in seen:
                     continue
                 seen.add((current, path))
                 pending.extend((target, path | guard) for target, _, guard in edges[current]
-                                 if table.paths_overlap(guard, path))
+                               if component.get(target) is group and table.paths_overlap(guard, path))
 
 
 def check_macro_cycles(validator):

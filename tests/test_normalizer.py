@@ -20,6 +20,35 @@ def _make_clause_cst(text, *, mode="top", token_value=None):
 
 
 class NormalizerTests(unittest.TestCase):
+    def test_normalize_device_declarations_and_layer_operations(self):
+        for src, kind in (
+            ('DEVICE "LAYER"(MN) G P', "device"),
+            ("DEVICE MN(M) G S(S) D(D)\n[PROPERTY X X=1]", "device"),
+            ("DEVICE LAYER M", "expression_statement"),
+            ("DEVICE LAYER M AND B", "expression_statement"),
+            ("DEVICE LAYER M ANNOTATE P\n[PROPERTY W W=1]", "expression_statement"),
+            ("D:5 = DEVICE LAYER Mn(Model) ANNOTATE P\n[PROPERTY W W=1]", "assignment"),
+            ("LVS ANNOTATE DEVICES D", "directive"),
+            ("LVS LARGE DEVICE LAYER A", "directive"),
+            ("LVS PUSH DEVICES YES LDE", "directive"),
+        ):
+            with self.subTest(src=src):
+                text = src + "\nNext = COPY A"
+                cst = _make_clause_cst(text)
+                self.assertEqual(cst.parse_kind, kind)
+                normalized = normalize_statement_clause_cst(cst)
+                first, _ = parse(text, strict=True).statements
+                self.assertTrue(normalized.structurally_equal(first))
+                self.assertEqual((normalized.start_offset, normalized.end_offset), (0, len(src)))
+                self.assertIsNot(normalized, normalize_statement_clause_cst(cst))
+
+    def test_normalize_reduction_and_text_controls(self):
+        for src in ("TEXT LAYER A\n B", "PORT DEPTH (1 + 2)", "DRC MAP TEXT LAYER A IGNORE 7",
+                    "LVS REDUCE R(mod) SERIES P N YES [ EFFECTIVE W W = SUM(W) ]"):
+            with self.subTest(src=src):
+                normalized = normalize_statement_clause_cst(_make_clause_cst(src + "\nNext = COPY A"))
+                self.assertTrue(normalized.structurally_equal(parse(src, strict=True).statements[0]))
+
     def test_virtual_connection_fields_and_boundaries(self):
         for text in ('VIRTUAL CONNECT NAME MiXeD:3 ? CELL\nLIST id\nLAYER W 1',
                      'VIRTUAL CONNECT BOX NAME "OPEN" Core:Supply', 'VIRTUAL CONNECT REPORT YES\nUNSATISFIED',

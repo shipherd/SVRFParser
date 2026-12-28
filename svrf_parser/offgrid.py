@@ -2,10 +2,11 @@
 
 from math import ulp
 
-from . import ast, dfm_copy, dimensional_operands, polygon_merge_state
+from . import ast, dfm_copy, dfm_or, dimensional_operands, polygon_merge_state
 from .command_dictionary import DRAWN_CHECKS
+from .edge_selection import MODES as EDGE_SELECTIONS
 from .measurement_fields import argument, head, phrase
-from .numeric_expression import FUNCTIONS
+from .numeric_expression import FUNCTIONS, integral_operand
 from .operation_schema import LENGTH_SELECTIONS, POLYGON_CONTRACTS
 from .preprocessor_guards import coverage, guarded_fields
 from .scalar_values import constant_number, numeric_layer_kind, remember_fact, scoped_lookup
@@ -109,9 +110,18 @@ def output_kind(expr, guards, region, shared=()):
     op = getattr(expr, "op", None)
     if op in DRAWN_CHECKS:
         return "error"
+    if op == "DFM EMPTY" and isinstance(expr, ast.DRCOp):
+        selector = expr.operands[0] if expr.operands else None
+        if isinstance(selector, ast.NumberLiteral) and type(selector.value) is int:
+            return {1: "polygon", 2: "edge", 3: "error"}.get(selector.value)
+        return None
     if isinstance(expr, ast.DRCOp) and op in dimensional_operands.OPS:
         return dimensional_operands.output_kind(expr)
-    if op in {"STAMP", "RECTANGLES", "DFM PROPERTY SINGLETON", "DFM PROPERTY NET"}:
+    if op == "DFM SPACE":
+        if any(isinstance(x, ast.EdgeDirectedLayer) for x in expr.operands):
+            return "edge"
+        return "polygon" if any(f.kind == "REGION" for f in expr.modifiers) else "error"
+    if op in {"STAMP", "RECTANGLES", "DFM RECTANGLES", "RECTANGLE ENCLOSURE", "DFM FILL", "DFM PROPERTY SINGLETON", "DFM PROPERTY NET"}:
         return "polygon"
     if op == "DFM DIRECTION":
         return "edge"
@@ -122,9 +132,14 @@ def output_kind(expr, guards, region, shared=()):
     if op in {"WITH NEIGHBOR", "NOT WITH NEIGHBOR"}:
         return "error" if any(isinstance(f, ast.GeometryOption) and f.kind == "CENTERS" and
                               any(c.kind == "TIE" for c in f.arguments) for f in expr.modifiers) else "polygon"
-    if op in {"ANGLE", "NOT ANGLE", "INSIDE EDGE", "NOT INSIDE EDGE", "OUTSIDE EDGE", "NOT OUTSIDE EDGE",
-              "CONVEX EDGE", "COIN EDGE", "COINCIDENT EDGE", "OR EDGE"}:
+    if op in EDGE_SELECTIONS:
+        return "polygon" if EDGE_SELECTIONS[op] == "count" else "edge"
+    if op in {"ANGLE", "NOT ANGLE", "CONVEX EDGE", "DFM OR EDGE", "DFM SEGMENT"}:
         return "edge"
+    if op in {"EXPAND EDGE", "DFM CONTOUR", "DFM MERGE", "DFM DEANGLE", "DFM PARTITION",
+              "DFM CREATE LAYER POLYGONS", "DFM CIRCLE GENERATE", "DFM GCA", "DFM JOGCLEAN",
+              "DFM STRIPE", "DFM TRANSFORM"}:
+        return "polygon"
     if op in {"MAGNIFY", "DEANGLE", "EXPAND TEXT", "DFM EXPAND EDGE", "SHIFT", "SNAP", "DFM GROW", "RECTANGLE", "NOT RECTANGLE", "SIZE", "OR", "INSIDE CELL", "DFM ANALYZE", "DFM PITCH", "DFM SIZE", "DFM WRAP", "DFM READ",
               "DFM TEXT", "DFM PROPERTY MERGE", "PUSH", "GROW", "SHRINK", "EXTENTS", "EXTENT", "EXTENT CELL", "EXTENT DRAWN", "WITH WIDTH", "NOT WITH WIDTH"}:
         return "polygon"
@@ -166,6 +181,8 @@ def remember_layer(v, n, scope):
         guards = v.symbol_table.guards
         expr = getattr(n, "expression", None)
         kind = "original" if isinstance(n, ast.LayerDef) else layer_type(v, scope, expr, remember=True)
+        if v.expression_contexts.has_dfm_or:
+            dfm_or.remember_source(v, scope, n)
         remember_fact(v.selection_layer_kinds, name, kind, scope, guards)
     if v.expression_contexts and name in v.expression_contexts.grid_layer_names:
         expr = getattr(n, "expression", None)
@@ -190,7 +207,7 @@ def _resolve_kind(fact, owner, query):
 def _copy_or_alias(expr):
     return (isinstance(expr, (ast.LayerRef, ast.StringLiteral)) or
             isinstance(expr, ast.UnaryOp) and expr.op == "COPY" or
-            isinstance(expr, ast.DRCOp) and expr.op in {"ROTATE", dfm_copy.OP})
+            isinstance(expr, ast.DRCOp) and expr.op in {"ROTATE", "DFM SHIFT", dfm_copy.OP, dfm_or.OP})
 
 
 def _grid_type(kind):
@@ -223,7 +240,7 @@ def layer_type(v, scope, layer, *, remember=False):
     """Unlike a direct alias, an explicit COPY of an original produces a derived polygon."""
     derived = copied = False
     while ((isinstance(layer, ast.UnaryOp) and layer.op == "COPY") or
-           (isinstance(layer, ast.DRCOp) and layer.op == "ROTATE")):
+           (isinstance(layer, ast.DRCOp) and layer.op in {"ROTATE", "DFM SHIFT"})):
         derived = True
         copied |= isinstance(layer, ast.UnaryOp)
         layer = layer.operand if isinstance(layer, ast.UnaryOp) else layer.operands[0]
@@ -234,11 +251,14 @@ def layer_type(v, scope, layer, *, remember=False):
     elif (isinstance(layer, ast.NumberLiteral) or isinstance(layer, ast.FuncCall) and layer.name.upper() in FUNCTIONS or
           isinstance(layer, ast.UnaryOp) and layer.op in {"+","-","~","!"} or
           isinstance(layer, ast.BinaryOp) and layer.op in {"+","-","*","/","%","^","&&","||"}):
-        kind = numeric_layer_kind(constant_number(layer,lookup=scoped_lookup(v.scalar_values,scope,guards)))
+        number = constant_number(layer, lookup=scoped_lookup(v.scalar_values, scope, guards))
+        kind = numeric_layer_kind(layer, number)
     elif region is None:
         return None
     elif isinstance(layer, ast.DRCOp) and layer.op == dfm_copy.OP:
         kind = copy_kind(v, scope, layer)
+    elif isinstance(layer, ast.DRCOp) and layer.op == dfm_or.OP:
+        kind = dfm_or.result_kind(v, scope, layer)
     else:
         kind = output_kind(layer, guards, region, v.expression_contexts.grid_shared.get(id(layer), ()))
         if not remember or derived:
@@ -254,11 +274,12 @@ def validate(v, n, scope):
 
     def check(x, code, *, positive=True, integer=True):
         value = constant_number(x, lookup=number, on_error=v.error)
-        if value is None:
-            return
-        integral = value.is_integer() or (not isinstance(x, ast.NumberLiteral) and round(value) != 0 and
-                    abs(value-round(value)) <= min(1e-8, 2*ulp(value)))
-        if positive and value <= 0 or integer and not integral:
+        invalid = integer and not integral_operand(x, number)
+        if value is not None:
+            integral = value.is_integer() or (not isinstance(x, ast.NumberLiteral) and round(value) != 0 and
+                        abs(value-round(value)) <= min(1e-8, 2*ulp(value)))
+            invalid = invalid or integer and not integral or positive and value <= 0
+        if invalid:
             label = "a positive integer" if positive and integer else "an integer" if integer else "a positive value"
             v.error("semantic.offgrid."+code, "Expected "+label, x)
 

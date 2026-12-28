@@ -1,7 +1,9 @@
 """DFM COPY layer lists, scoped conversion modes and static restrictions."""
 
 from . import ast
-from .measurement_fields import argument, head
+from .exceptions import ParseError
+from .measurement_fields import (argument, atom_end, head, keep_infix_line,
+                                 no_extra_field, recover_field_row, reject_bracket_field, scalar_end)
 from .scalar_values import constant_number
 from .tokens import TokenType as T
 
@@ -17,6 +19,35 @@ _FIELDS = set(_CHILDREN) | _TAIL | set().union(*_CHILDREN.values())
 _PAIRS = {"SNAP": "BY", "CELL": "LIST"}
 
 
+def _snap_follows(p, i):
+    # SNAP is also a standalone operation, but SNAP BY belongs to REGION.
+    end = atom_end(p, i)
+    return (end is not None and head(p, end, {"SNAP"})
+            and head(p, p._next_non_newline_index(end+1), {"BY"}))
+
+
+def _reserved(p, i):
+    return (head(p, i, _FIELDS) or p.tokens[i-1].type == T.NEWLINE and (
+        p._segmenter.starts_infix_line(i) and not _snap_follows(p, i)
+        or p.tokens[i].type == T.IDENT and p.tokens[i+1].raw not in {":", "::"} and p._field_starts_statement(i)))
+
+
+def _numeric(p, name):
+    i = p._next_non_newline_index()
+    if i != p.pos and not _snap_follows(p, i):
+        keep_infix_line(p, i, name, "a numeric value")
+    if scalar_end(p, i, _reserved) is None:
+        try:
+            p._field_error(name + " requires a numeric value", i)
+        except ParseError as error:
+            recover_field_row(p, error)
+            following = p._next_non_newline_index(error.recovery_end)
+            if following < error.recovery_limit and p._segmenter.starts_infix_line(following):
+                error.recovery_limit = following
+            raise
+    return argument(p, _FIELDS, name, "a numeric value", numeric=True)
+
+
 def _peek(p, choices):
     i = p._next_non_newline_index()
     if not head(p, i, choices):
@@ -27,7 +58,7 @@ def _peek(p, choices):
         if head(p, j, {_PAIRS[key]}):
             return key, i, j + 1
         return None
-    if i != p.pos and p._segmenter.starts_infix_line(i):
+    if i != p.pos and p._segmenter.starts_infix_line(i) and not _snap_follows(p, i):
         return None
     return key, i, i + 1
 
@@ -44,6 +75,7 @@ def parse(p, loc):
             args = []
             if key == "CELL":
                 j = p._next_non_newline_index()
+                keep_infix_line(p, j, "CELL LIST", "a cell list name")
                 value = None if _peek(p, _FIELDS) else p._literal_field(path=False)
                 if value is None:
                     p._field_error("CELL LIST requires a cell list name", j)
@@ -55,21 +87,30 @@ def parse(p, loc):
                     values = []
                     if name in {"SNAP", "STEP", "TOLERANCE"}:
                         name = "SNAP BY" if name == "SNAP" else name
-                        values.append(argument(p, _FIELDS, name, "a numeric value", numeric=True))
+                        values.append(_numeric(p, name))
                     args.append(p._finish_node(ast.GeometryOption(name, values), j))
             options.append(p._finish_node(ast.GeometryOption(key, args), i))
             continue
         i = p._next_non_newline_index()
         t = p.tokens[i]
-        if (options or not p._can_start_expression_token(t) or p._field_definition(i)
-                or i != p.pos and not p._segmenter.continues_copy_input(p.pos)
-                or inputs and t.type == T.IDENT and p.tokens[i+1].raw not in {":", "::"}
-                and (p._field_starts_statement(i) or t.value in p._segmenter.config.infix_words)):
+        if p.tokens[p.pos].raw == "[":
+            reject_bracket_field(p, OP)
+        if options or not p._can_start_expression_token(t) or p._field_definition(i):
             break
+        if i != p.pos and (p._segmenter._simple_input_end(i) is None
+                           or keep_infix_line(p, i, OP, None if inputs else "an input layer")):
+            break
+        if t.type == T.IDENT and p.tokens[i+1].raw not in {":", "::"}:
+            if i != p.pos and (p._starts_line_statement_at(i) or p._segmenter.starts_operation_at(i)):
+                break
+            if inputs and (p._field_starts_statement(i) or t.value in p._segmenter.config.infix_words):
+                break
         p.pos = i
         inputs.append(p._parse_expression(35, context="layer"))
     if not inputs:
         p._field_error("DFM COPY requires an input layer", p._next_non_newline_index())
+    if options:
+        no_extra_field(p, OP)
     return ast.DRCOp(OP, inputs, [], options, **loc)
 
 

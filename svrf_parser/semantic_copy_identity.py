@@ -18,21 +18,22 @@ class CopyIdentities:
             self.copies.append((dest, source, count, owner))
             self.limit += count
 
-    def assignment(self, n, owner):
+    def assignment(self, n, owner, frame=None, namespace=None):
         expr, count = n.expression, 0
         while isinstance(expr, ast.UnaryOp) and expr.op == "COPY":
             expr, count = expr.operand, count+1
         if not count:
             return
         if isinstance(expr, ast.LayerRef):
-            source = layer_name_key(expr.name)
+            source = frame.layer_key(expr.name) if frame else layer_name_key(expr.name)
         elif isinstance(expr, ast.StringLiteral):
-            source = layer_name_key(expr.value)
+            source = frame.layer_key(expr.value, quoted=True) if frame else layer_name_key(expr.value)
         elif isinstance(expr, ast.NumberLiteral) and type(expr.value) is int and 0 <= expr.value <= 1048575:
             source = original_layer_key(expr.value)
         else:
             return
-        self.define(layer_name_key(n.name), source, count, owner)
+        dest = (namespace, n.name) if namespace else layer_name_key(n.name)
+        self.define(dest, source, count, owner)
 
     def project(self, relate):
         if not self.copies:

@@ -212,6 +212,7 @@
       "ordered_values": {},
       "value_sets": {
         "second_arg_values": [
+          "ALL",
           "CONTACT",
           "LOWER",
           "UPPER"

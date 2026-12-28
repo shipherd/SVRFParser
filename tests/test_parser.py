@@ -942,6 +942,9 @@ class TestManualExamples(unittest.TestCase):
         node = tree.statements[0]
         self.assertIsInstance(node, ast.RuleCheckBlock)
         self.assertIsInstance(node.body[1], ast.LayerAssignment)
+        constrained = node.body[1].expression
+        self.assertIsInstance(constrained, ast.ConstrainedExpr)
+        self.assertEqual(constrained.expr.source_text, text.split("ERR1 = ")[1].split(" == 2")[0])
 
     def test_with_neighbor_space_modifier(self):
         text = "_T = VIA_INPUT INTERACT ((VIA_REGION INTERACT COLOR_A) WITH NEIGHBOR == 1 SPACE <= 0.5)"

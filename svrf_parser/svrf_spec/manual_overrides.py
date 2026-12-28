@@ -289,14 +289,14 @@ SUPPORT_MATRIX_ENTRIES = (
         "name": "polygon_directive",
         "dialects": ("DRC",),
         "feature_family": "region_definition",
-        "support_level": "limited",
+        "support_level": "full",
         "parser_support": "full",
-        "semantic_support": "limited",
-        "note": "POLYGON directives are recognized, but only generic semantic handling is implemented.",
+        "semantic_support": "full",
+        "note": "Checks coordinate pairs, original layers, rectangle order and provable simple-polygon violations.",
         "manual_refs": (
             r"luj1752242843309\iddc028bbf-ba2d-4d09-b069-717e96433bbb.html",
         ),
-        "tags": ("manual_review", "generic_semantics"),
+        "tags": ("stable",),
     },
     {
         "name": "rdb_directive",

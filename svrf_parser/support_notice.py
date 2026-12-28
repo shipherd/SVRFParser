@@ -30,17 +30,6 @@ class SupportNoticeRegistry:
 
 SUPPORT_NOTICES = (
     SupportNotice(
-        name="polygon_directive",
-        feature_name="polygon_directive",
-        warning_code="validation.support.limited_feature",
-        message=(
-            "POLYGON directives are checked for coordinate pairs, not evaluated against layout geometry"
-        ),
-        category="generic_semantics",
-        emit_warning=True,
-        tags=frozenset({"generic_semantics", "manual_review"}),
-    ),
-    SupportNotice(
         name="rdb_directive",
         feature_name="rdb_directive",
         warning_code="validation.support.limited_feature",

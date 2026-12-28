@@ -6,6 +6,7 @@ from .layout_cell_lists import local_owner
 from .property_fields import MEASUREMENTS, OPENERS, formula_calls
 from .measurement_fields import argument, bounds, check_interval, head, keep_infix_line, phrase
 from .name_syntax import layer_operand_key
+from .numeric_expression import BELOW_ONE, integral_literal, integral_operand, unit_sides
 from .scalar_values import constant_number, scoped_lookup
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as T
@@ -153,6 +154,21 @@ def fact_fields(op):
                 yield from (("scalar", x) for x in f.arguments)
 
 
+def _invalid_dimension(k, x, lookup):
+    val = constant_number(x, lookup=lookup)
+    if val is None:
+        # A failed fold is conclusive only for an out-of-range literal.
+        return not integral_literal(x)
+    if k == "NUMWIN":
+        return val < 1 or not val.is_integer() or not integral_operand(x, lookup)
+    if k in {"WINDOW", "OVERLAP"}:
+        if val == 1:
+            sides = unit_sides(x, lookup)
+            return sides == BELOW_ONE if k == "WINDOW" else -1 not in sides
+        return val < 1 if k == "WINDOW" else val < 0 or val > 1
+    return val <= 0  # STEP or CENTERS
+
+
 def validate(v, op, scope):
     from .offgrid import layer_lookup
     lookup = scoped_lookup(v.scalar_values,scope,v.symbol_table.guards)
@@ -216,9 +232,7 @@ def validate(v, op, scope):
                         if not ref.value.startswith("$") and not (scope.macro_owner and ref.value.upper() in scope.macro_owner.params):
                             v.cell_lists.use(ref,ref.value,scope.branch_path,"semantic.analyze.",namespace=local_owner(ref,scope))
         for x in f.arguments if k in _DIMS else ():
-            val = constant_number(x,lookup=lookup)
-            if val is not None and (k == "WINDOW" and val < 1 or k == "NUMWIN" and (val < 1 or not val.is_integer())
-                    or k == "OVERLAP" and not 0 <= val < 1 or k in {"STEP","CENTERS"} and val <= 0):
+            if _invalid_dimension(k, x, lookup):
                 issue("dimension","Invalid capture dimension or window count",x)
     for f in op.modifiers:
         if isinstance(f,ast.GeometryOption) and f.kind == "INSIDE OF LAYER":

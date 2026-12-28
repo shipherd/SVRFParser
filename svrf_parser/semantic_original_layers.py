@@ -1,8 +1,9 @@
-"""Check original-layer requirements against visible, branch-specific definitions."""
+"""Check layer origin requirements against visible, branch-specific definitions."""
 from collections import defaultdict
 
 from . import ast
-from .name_syntax import layer_name_key, layer_operand_key
+from .name_syntax import ascii_name_key, layer_name_key, layer_operand_key
+from .numeric_expression import valid_layer_literal
 from .preprocessor_guards import GuardIndex, coverage, coverage_excluding
 from .semantic_macros import guarded_cycle_sites
 from .symbol_availability import Availability
@@ -23,7 +24,8 @@ def validate_definition(v, node, scope):
             continue
         if "$" in value:
             continue
-        choices = [(p, d) for p, d in table.original_definitions(value.upper()) if table.paths_overlap(p, scope.branch_path)]
+        choices = [(p, d) for p, d in table.original_definitions(ascii_name_key(value))
+                   if table.paths_overlap(p, scope.branch_path)]
         status = table.cover((p for p, _ in choices), scope.branch_path)
         if status != Availability.DEFINITE:
             (v.warning if status == Availability.CONDITIONAL else v.error)(
@@ -40,40 +42,60 @@ def check_alias_cycles(v):
             seen.add(site)
 
 
+def require_origin(v, layer, scope, invalid, code, message):
+    if (key := layer_operand_key(layer)) and not key[0]:
+        v.layer_origin_uses.append((layer, key, scope.lexical_owners, scope.branch_path, invalid, code, message))
+
+
+def _derived(definition):
+    return isinstance(definition, ast.LayerAssignment)
+
+
 def require_original(v, layer, scope, code, message):
     if isinstance(layer, (ast.UnaryOp, ast.BinaryOp, ast.DRCOp, ast.ConstrainedExpr)):
         v.error(code, message, layer)
-    elif (key := layer_operand_key(layer)) and not key[0]:
-        v.original_layer_uses.append((layer,key,scope.lexical_owners,scope.branch_path,code,message))
+    else:
+        require_origin(v, layer, scope, _derived, code, message)
 
 
 def validate_original_operand(v, layer, scope, op, prefix):
     message = op+" requires an original input layer"
     literal = layer.operand if isinstance(layer, ast.UnaryOp) and layer.op == "+" else layer
     if isinstance(literal, ast.NumberLiteral):
-        x = literal.value
-        if not 0 <= x <= 1048575 or int(x) != x:
+        if not valid_layer_literal(literal):
             v.error(prefix+"layer_number", "Original layer number must be an integer from 0 to 1048575", layer)
     elif isinstance(layer, ast.FuncCall):
         v.error(prefix+"original_layer", message, layer)
     else:
+        if op == "POLYGON" and isinstance(layer, (ast.LayerRef, ast.StringLiteral)):
+            name = layer.name if isinstance(layer, ast.LayerRef) else layer.value
+            if (scope.knows_variable(name) and scope.availability(("layers",), name)
+                    in {Availability.ABSENT, Availability.UNAVAILABLE}):
+                v.error(prefix+"original_layer", message, layer)
+                return
         require_original(v, layer, scope, prefix+"original_layer", message)
 
 
 def check_original_layers(v, statements):
-    if not v.original_layer_uses:
+    if not v.layer_origin_uses:
         return
-    wanted = {row[1] for row in v.original_layer_uses}
+    wanted = defaultdict(set)
+    for _, key, _, _, invalid, _, _ in v.layer_origin_uses:
+        wanted[key].add(invalid)
     guards = v.symbol_table.guards or GuardIndex(statements)
-    records, derived_keys = defaultdict(lambda: (set(), set())), set()
+    records, rejected = defaultdict(lambda: (set(), set())), set()
 
-    def record(name, owner, region, derived=False):
+    def record(name, owner, region, definition=None):
         key = layer_name_key(name)
-        if key in wanted:
-            records[key,owner][derived].add(region)
-            if derived:
-                derived_keys.add(key)
+        for invalid in wanted.get(key, ()):
+            bad = invalid(definition)
+            records[key,owner,invalid][bad].add(region)
+            if bad:
+                rejected.add((key, invalid))
 
+    for owner, exports in v.symbol_table.macro_layers.exports.items():
+        for instance, path in exports:
+            record(instance.name, owner, guards.resolve(path), instance)
     stack = [(iter(statements), None, guards.root)]
     while stack:
         items, owner, region = stack[-1]
@@ -81,7 +103,7 @@ def check_original_layers(v, statements):
         if n is None:
             stack.pop()
         elif isinstance(n,(ast.LayerDef,ast.LayerAssignment,ast.VariableDef,ast.Group)):
-            record(n.name,owner,region,isinstance(n,ast.LayerAssignment))
+            record(n.name,owner,region,n)
         elif isinstance(n,ast.IfDef):
             for yes, arm in ((False,n.else_body), (True,n.then_body)):
                 r = guards.arm(region,id(n),yes)
@@ -99,27 +121,27 @@ def check_original_layers(v, statements):
             for arm in (n.else_body, *(body for _,body in n.elseifs), n.then_body):
                 stack.append((iter(arm),owner,region))
 
-    def classification(key, owners, region):
-        hidden, other, derived = set(), False, False
+    def classification(key, owners, region, invalid):
+        hidden, other, bad = set(), False, False
         for owner in (*reversed(owners), None):
-            local = records.get((key,owner))
+            local = records.get((key,owner,invalid))
             if not local:
                 continue
-            originals, assignments = local
-            other |= bool(coverage_excluding(originals,hidden,region))
-            derived |= bool(coverage_excluding(assignments,hidden,region))
-            hidden.update(originals,assignments)
+            accepted, mismatches = local
+            other |= bool(coverage_excluding(accepted,hidden,region))
+            bad |= bool(coverage_excluding(mismatches,hidden,region))
+            hidden.update(accepted,mismatches)
             if coverage(hidden,region)==2:
                 break
-        if not derived:
+        if not bad:
             return 0
         return 1 if other or coverage(hidden,region)!=2 else 2
 
     cache = {}
-    for site, key, owners, path, code, message in v.original_layer_uses:
-        if key not in derived_keys or (region := guards.resolve(path)) is None:
+    for site, key, owners, path, invalid, code, message in v.layer_origin_uses:
+        if (key, invalid) not in rejected or (region := guards.resolve(path)) is None:
             continue
-        query = key,owners,region
+        query = key,owners,region,invalid
         if query not in cache:
             cache[query] = classification(*query)
         level = cache[query]

@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 
 from .diagnostics import SEVERITY_ERROR
 from .diagnostic_postprocess import (
+    CompanionIndex,
     apply_unresolved_symbol_policy,
     reclassify_unresolved_reference_diagnostics,
     summarize_conditional_references,
     warn_encrypted_blocks_may_define_symbols,
     warn_limited_support_features,
 )
+from .feature_spec import validation_features
 from .include_resolver import expand_includes, parse_document
 from .source_map import read_source_text
 from .semantic_passes import (
-    build_validation_profile,
     run_semantic_validation_pass,
     run_symbol_table_pass,
 )
@@ -29,7 +31,6 @@ from .unresolved_policy import (
 )
 from .validation_common import (
     ValidationResult,
-    ParsedDocument,
     is_pathlike_filename,
     make_diagnostic,
     read_error_result,
@@ -90,8 +91,7 @@ def validate_svrf(
     warnings = [source_map.diagnostic(diag) for diag in root_doc.warnings]
     errors = list(expansion.diagnostics)
     source_map.remap_program(root_doc.program, expansion.sources[filename])
-    documents = [ParsedDocument(source.filename, source.text, root_doc.program, [])
-                 for source in expansion.sources.values()]
+    features = validation_features(root_doc.program)
 
     symbol_pass = run_symbol_table_pass(
         root_doc.program.statements,
@@ -105,13 +105,7 @@ def validate_svrf(
             warnings,
         )
 
-    known_doc_paths = frozenset(
-        str(Path(doc.filename).resolve())
-        for doc in documents
-        if is_pathlike_filename(doc.filename)
-    ) if classify_external else frozenset()
-    companion_file_cache = {}
-    companion_pattern_cache = {}
+    companions = CompanionIndex(expansion.sources) if classify_external else None
     policy_summary = new_policy_summary(
         unresolved_policy,
         manifest_source=getattr(symbol_manifest, "source", None),
@@ -120,13 +114,15 @@ def validate_svrf(
         root_doc.program, filename=filename, strict=strict,
         symbol_table=symbol_pass.symbol_table,
     )
-    for doc in documents:
-        semantic_diags = [diag for diag in semantic_pass.diagnostics if diag.filename == doc.filename]
-        if classify_external:
-            semantic_diags = reclassify_unresolved_reference_diagnostics(
-                doc, semantic_diags, known_doc_paths, file_cache=companion_file_cache,
-                pattern_cache=companion_pattern_cache,
-            )
+    # Preserve document order and source-local policy without rescanning every
+    # diagnostic for every included file.
+    by_file = defaultdict(list)
+    for diagnostic in semantic_pass.diagnostics:
+        by_file[diagnostic.filename].append(diagnostic)
+    for doc in expansion.sources.values():
+        semantic_diags = by_file.pop(doc.filename, [])
+        if companions is not None and semantic_diags:
+            semantic_diags = reclassify_unresolved_reference_diagnostics(doc, semantic_diags, companions)
         semantic_diags = apply_unresolved_symbol_policy(
             semantic_diags,
             strict=strict,
@@ -144,14 +140,12 @@ def validate_svrf(
                 warnings,
             )
         warn_encrypted_blocks_may_define_symbols(
-            doc,
-            semantic_diags,
-            warnings,
+            doc, semantic_diags, warnings, features.opaque_by_file.get(doc.filename),
         )
-    warn_limited_support_features(root_doc, warnings)
+    warn_limited_support_features(root_doc, warnings, features.notices)
 
     program = root_doc.program
-    profile = build_validation_profile([root_doc])
+    profile = features.profile
     if not program.statements:
         errors.append(
             make_diagnostic(

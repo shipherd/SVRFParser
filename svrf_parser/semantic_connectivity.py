@@ -2,6 +2,7 @@
 
 from . import ast
 from .command_dictionary import DRC_LAYOUT_FORMATS, layout_system_contract
+from .connectivity_zones import check_disconnects
 from .semantic_connect_layers import ConnectivityLayers
 from .semantic_derivations import Derivations
 from .semantic_layer_sets import OriginalLayerSets
@@ -94,6 +95,14 @@ def validate_connectivity(validator, statements, *, closed=True, guards=None, tr
     layers = ConnectivityLayers(root) if track_inputs else None
     sets = OriginalLayerSets(root) if track_sets else None
     derivations = Derivations(root) if track_derivations else None
+    devices = (Derivations(root, device=True) if track_derivations and validator.expression_contexts
+               and validator.expression_contexts.has_device_layer else None)
+    macros = validator.symbol_table.macro_layers
+    if closed and derivations is not None:
+        derivations.project(macros, guards)
+    if closed and layers is not None:
+        for frame, instance, namespace, path in macros.global_assignments:
+            layers.copies.assignment(instance, guards.resolve(path), frame, namespace)
     has_soft = False
     while pending:
         body, region = pending[-1]
@@ -115,7 +124,8 @@ def validate_connectivity(validator, statements, *, closed=True, guards=None, tr
             if n.body:
                 pending.append((iter(n.body), region))
         elif isinstance(n, (ast.Include, ast.MacroCall, ast.ErrorNode)):
-            opaque.append(region)
+            if not closed or n not in macros.assignment_only:
+                opaque.append(region)
         elif isinstance(n, ast.Directive):
             mode.directive(n, region)
             if n.keywords == ["LABEL", "ORDER"] and n.arguments and n.property_block is None:
@@ -135,6 +145,8 @@ def validate_connectivity(validator, statements, *, closed=True, guards=None, tr
                 layers.copies.assignment(n, region)
             if derivations is not None:
                 derivations.define(n, region)
+        elif isinstance(n, ast.Device) and devices is not None:
+            devices.uses.append((n, region))
         elif isinstance(n, ast.Attach) and n.layer and n.net:
             if derivations is not None:
                 derivations.uses.append((n, region))
@@ -147,6 +159,8 @@ def validate_connectivity(validator, statements, *, closed=True, guards=None, tr
                 opaque.append(region)
                 continue
             rows.setdefault(region, []).append(n)
+            if devices is not None:
+                devices.uses.append((n, region))
             if derivations is not None:
                 derivations.uses.append((n, region))
             if sets is not None:
@@ -155,8 +169,13 @@ def validate_connectivity(validator, statements, *, closed=True, guards=None, tr
                 has_soft = True
                 mode.operations.setdefault(region, []).append(n)
     mode.report(validator, opaque, closed)
+    if closed and mode.enabled and mode.disconnects:
+        check_disconnects(validator, statements, guards, mode, opaque)
     if derivations is not None:
         derivations.report(validator, mode, opaque, closed)
+        if devices is not None:
+            devices.defs = derivations.defs
+            devices.report(validator, mode, opaque, closed)
     if sets is not None:
         sets.report(validator)
     if layers is None or not (has_soft or layers.orders or layers.attachments):

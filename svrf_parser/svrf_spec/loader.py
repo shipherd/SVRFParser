@@ -76,6 +76,7 @@ class ScalarClauseGroup:
 class OperationContractEntrySpec:
     name: str
     min_operands: int | None = None
+    max_operands: int | None = None
     min_constraints: int | None = None
     min_modifiers: int | None = None
     requires_content: bool = False
@@ -429,6 +430,7 @@ def load_operation_schema_spec():
             OperationContractEntrySpec(
                 name=name,
                 min_operands=entry.get("min_operands"),
+                max_operands=entry.get("max_operands"),
                 min_constraints=entry.get("min_constraints"),
                 min_modifiers=entry.get("min_modifiers"),
                 requires_content=entry.get("requires_content", False),

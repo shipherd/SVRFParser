@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import os
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import ast
 from .ascii_format import ascii_marker
-from .pex_syntax import thickness_opening
+from .bracket_syntax import (
+    _PART, _WORDS, _gap, extract_include_offset, litho_body_span, postprocess_span, thickness_opening,
+)
 from .exceptions import LexerError, ParseError
-from .tvf import is_tvf_script, tvf_prefix
+from .tvf import TvfLiterals, is_tvf_script, tvf_prefix
 from .lexer import Lexer, encrypted_payload_end, tvf_body_span
 from .include_syntax import EMBEDDED_INCLUDE_HEADS
 from .parser import Parser
 from .preprocessor_schema import CONDITIONAL_OPENERS, pragma_arguments
+from .rule_groups import closed_string
 from .source_map import SourceFile, SourceMap, read_source_text
 from .tokens import TokenType
 from .validation_common import (
@@ -117,11 +121,24 @@ def parse_document(text, filename, strict=False):
 
 
 def resolve_include_path(include_node, current_filename, run_directory=None, defaults=None):
-    raw = (include_node.path or "").strip()
+    raw = include_node.path
     if not raw:
         return None, []
 
+    def invalid_path(reason):
+        return None, [make_diagnostic(
+            SEVERITY_ERROR, "validation.include.invalid_path", f"Invalid include path: {reason}",
+            filename=current_filename, line=include_node.line, col=include_node.col,
+            end_line=include_node.end_line, end_col=include_node.end_col,
+            start_offset=include_node.start_offset, end_offset=include_node.end_offset,
+            snippet=include_node.source_text,
+        )]
+
+    if "\x00" in raw:
+        return invalid_path("embedded null character")
     expanded = expand_env_vars(raw, defaults)
+    if "\x00" in expanded:
+        return invalid_path("embedded null character")
     if "$" in expanded:
         return None, [
             make_diagnostic(
@@ -147,12 +164,7 @@ def resolve_include_path(include_node, current_filename, run_directory=None, def
         resolved = candidate.resolve(strict=False)
         exists = resolved.is_file()
     except (OSError, ValueError) as exc:
-        return None, [make_diagnostic(
-            SEVERITY_ERROR, "validation.include.invalid_path", f"Invalid include path: {exc}",
-            filename=current_filename, line=include_node.line, col=include_node.col,
-            start_offset=include_node.start_offset, end_offset=include_node.end_offset,
-            snippet=include_node.source_text,
-        )]
+        return invalid_path(exc)
     if not exists:
         return None, [
             make_diagnostic(
@@ -172,17 +184,28 @@ def resolve_include_path(include_node, current_filename, run_directory=None, def
     return str(resolved), []
 
 
-_LINE_START = r"(?:^|(?<=\r))[ \t]*"
-_EVENT = _LINE_START + r"(?P<head>#?INCLUDE|#PRAGMA|#IFDEF_EXP|#IFN?DEF|#ELSE|#ENDIF)\b"
+_INDENT = r"[ \t\f]*"
+_LINE_START = r"(?:^|(?<=\r))" + _INDENT
+_HEAD = r"(?P<head>#?INCLUDE|#PRAGMA|#IFDEF_EXP|#IFN?DEF|#ELSE|#ENDIF)\b"
+_ARGS = r"(?P<args>[^\r\n]*)(?:\r\n|[\r\n]|$)"
+_EVENT = _LINE_START + _HEAD
 _FLAGS = re.IGNORECASE | re.MULTILINE | re.ASCII
 _POSSIBLE_EVENT = re.compile(_EVENT, _FLAGS)
 _INCLUDE_OR_PRAGMA = re.compile(_LINE_START + r"(?:#?INCLUDE|#PRAGMA)\b", _FLAGS)
-_INCLUDE_LINE = re.compile(_LINE_START + r"(?P<head>#?INCLUDE)\b(?P<args>[^\r\n]*)(?:\r\n|[\r\n]|$)", _FLAGS)
+_INCLUDE_LINE = re.compile(_LINE_START + r"(?P<head>#?INCLUDE)\b" + _ARGS, _FLAGS)
+_LITERAL_EVENT = re.compile(_INDENT + _HEAD + _ARGS, _FLAGS)
+_BARE_PATH = re.compile(r"""(?:[^\s'"{}/]|/(?![*/])|(?<=\$)\{[^\s'"{}/]+\})+""")
+_HEAD_LENGTHS = {head[0]: len(head) for head in EMBEDDED_INCLUDE_HEADS}
+_HEAD_LENGTHS["VARIABLE"] = 2
+_OWNER = r"(?:^|(?<=\r)|(?<=\*/))[ \t\f]*(?P<owner>" + "|".join(sorted(_HEAD_LENGTHS)) + r")(?![\w.?])"
+_COMMENT_EVENT = re.compile(_INCLUDE_LINE.pattern + "|" + _OWNER, _FLAGS)
 _SOURCE_EVENT_PATTERN = (
-    _EVENT + r"(?P<args>[^\r\n]*)(?:\r\n|[\r\n]|$)"
+    _EVENT + _ARGS
     + r"|(?P<crypt>#(?:ENCRYPT|DECRYPT))\b"
     + r"|(?P<tvf>\bTVF\b)"
+    + r"|(?P<litho>(?<![\w.:])LITHO(?![\w.?]))"
     + r"|(?P<pex>(?<![\w.:])PEX(?![\w.?]))"
+    + "|" + _OWNER
     + r"|(?P<bracket>[\[\]])"
     + r"""|//[^\r\n]*|@[^\r\n]*|(?P<comment>/\*[\s\S]*?(?:\*/|\Z))"""
     + r"""|"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"?|'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'?"""
@@ -193,28 +216,87 @@ _ASCII_WORD = re.compile(r"\bASCII\b", _FLAGS)
 _PEX_WORD = re.compile(r"\bPEX\b", _FLAGS)
 
 
+def _embedded_argument(text, match, end):
+    """Locate only the first argument, without consuming intervening comment events."""
+    owner = match["owner"].upper()
+    words = [owner]
+    i = _gap(text, match.end(), end)
+    for _ in range(1, _HEAD_LENGTHS[owner]):
+        part = _PART.match(text, i, end)
+        if not part:
+            return None
+        words.append(part[0].upper())
+        i = _gap(text, part.end(), end)
+    if owner == "VARIABLE":
+        while i < end and text[i] == ":":
+            i = _gap(text, i + (2 if text.startswith("::", i, end) else 1), end)
+            if not (part := _PART.match(text, i, end)):
+                return None
+            i = _gap(text, part.end(), end)
+        return i
+    return i if tuple(words) in EMBEDDED_INCLUDE_HEADS else None
+
+
+def _postprocess_open(text, start, end):
+    """The normal shell span only reports complete commands."""
+    for word in ("NETLIST", "POSTPROCESS"):
+        part = _WORDS[word].match(text, _gap(text, start, end), end)
+        if not part:
+            return False
+        start = part.end()
+    return text.startswith("[", _gap(text, start, end), end)
+
+
 def _source_events(source, start, end, include_in_block_comments, environment, plain_here):
-    text = source.text
+    if start or not is_tvf_script(source.text):
+        yield from _svrf_events(source, start, end, include_in_block_comments, environment, plain_here, None)
+        return
+
+    ranges = []
+    for kind, begin, stop in tvf_prefix(source.text[:end]):
+        if kind != "literal":
+            break
+        ranges.append((begin, stop))
+    tvf = TvfLiterals(source.text, ranges)
+    for event, commented in _svrf_events(source, 0, len(tvf.text), include_in_block_comments,
+                                         environment, plain_here, tvf):
+        # Rebind the logical line to its literal. A synthetic newline must
+        # never consume the closing brace or any intervening Tcl text.
+        index = bisect_right(tvf.starts, event.start()) - 1
+        begin, stop = tvf.ranges[index]
+        offset = begin + event.start() - tvf.starts[index]
+        yield _LITERAL_EVENT.match(source.text, offset, stop), commented
+
+
+def _svrf_events(source, start, end, include_in_block_comments, environment, plain_here, tvf):
+    text = tvf.text if tvf else source.text
     if (not _POSSIBLE_EVENT.search(text, start, end) and not environment.equation_depth
             and not _PEX_WORD.search(text, start, end)):
         return
-    if start == 0 and is_tvf_script(text):
-        for kind, begin, stop in tvf_prefix(text):
-            if kind == "literal":
-                yield from _source_events(source, begin, stop, include_in_block_comments, environment, plain_here)
-        return
     ascii_depth = 0
     eq_open = None
+    extract_include = None
+    embedded_arg = None
     events = _ASCII_EVENT if _ASCII_WORD.search(text, start, end) else _SOURCE_EVENT
     while match := events.search(text, start, end):
         start = match.end()
-        if match.group("tvf"):
-            span = tvf_body_span(text, match.start(), end)
+        if match.group("tvf") or match.group("litho"):
+            bounds = tvf_body_span if match.group("tvf") else litho_body_span
+            span = bounds(text, match.start(), end)
             if span:
                 start = span[1] or end
         elif match.group("pex"):
-            if not environment.equation_depth and (opening := thickness_opening(text, match.start(), end)) is not None:
-                eq_open = opening
+            if not environment.equation_depth:
+                extract_include = extract_include_offset(text, match.start(), end)
+                if (opening := thickness_opening(text, match.start(), end)) is not None:
+                    eq_open = opening
+                elif span := postprocess_span(text, match.start(), end):
+                    start = span[1]
+                elif tvf and _postprocess_open(text, match.end(), end):
+                    return
+        elif match.group("owner"):
+            if not environment.equation_depth and (embedded_arg is None or match.start() >= embedded_arg):
+                embedded_arg = _embedded_argument(text, match, end)
         elif match.group("bracket"):
             if match[0] == "[" and (match.start() == eq_open or environment.equation_depth):
                 environment.equation_depth += 1
@@ -226,22 +308,37 @@ def _source_events(source, start, end, include_in_block_comments, environment, p
                 start = span[1] or end
         elif match.group("crypt"):
             close = min(end, encrypted_payload_end(text, start))
+            if tvf and close == end:
+                return
+            # A parent parse of just the first literal cannot prove a split payload.
+            offset = tvf.physical(match.start()) if tvf else match.start()
+            contiguous = not tvf or tvf.physical(close) - offset == close - match.start()
             if (_INCLUDE_OR_PRAGMA.search(text, start, close)
                     and (Parser.parse_plaintext_payload(text[start:close], source.filename)
-                         or plain_here(match.start()))):
-                yield from _source_events(source, start, close, include_in_block_comments, environment, plain_here)
+                         or (contiguous and plain_here(offset)))):
+                yield from _svrf_events(source, start, close, include_in_block_comments, environment, plain_here, tvf)
             start = close
         elif match.start("comment") >= 0 and include_in_block_comments:
             # Calibre expands standalone INCLUDE lines before removing block comments.
-            for include in _INCLUDE_LINE.finditer(text, match.start(), match.end()):
-                yield include, True
+            comment_arg = None
+            for event in _COMMENT_EVENT.finditer(text, match.start(), match.end()):
+                if event["owner"]:
+                    comment_arg = _embedded_argument(text, event, match.end())
+                elif event.start("head") != comment_arg or event["head"].startswith("#"):
+                    yield event, True
         elif match.group("head"):
+            if (match.start("head") == extract_include or
+                    (match.start("head") == embedded_arg and match["head"].upper() == "INCLUDE")):
+                start = match.end("head")
+                continue
             if (environment.equation_depth and match.group("head").upper() == "INCLUDE"
                     and match.group("args").lstrip().startswith(("=", "("))):
                 start = match.end("head")
                 continue
             yield match, False
-            start = match.end("head")
+            # A replaced line cannot start a continued string in the following source.
+            if match["head"].upper() not in {"INCLUDE", "#INCLUDE"}:
+                start = match.end("head")
 
 
 class _IncludeEnvironment:
@@ -265,34 +362,18 @@ class _IncludeEnvironment:
             self.defaults = {k: v for k, v in self.defaults.items() if other.get(k) == v}
         elif head == "#PRAGMA":
             try:
-                parts = pragma_arguments(Lexer(args).tokens())
+                tokens = Lexer(args).tokens()
             except LexerError:
                 return
-            if len(parts) == 3 and parts[0].upper() in {"ENV", "DEFENV"} and "$" not in parts[2]:
+            if any(t.type == TokenType.STRING and not closed_string(t.raw) for t in tokens):
+                return
+            parts = pragma_arguments(tokens)
+            if (len(parts) == 3 and parts[0].upper() in {"ENV", "DEFENV"}
+                    and "\x00" not in parts[1] and "$" not in parts[2]):
                 kind, name, value = parts
                 actual = os.environ.get(name)
                 if actual is None or (kind.upper() == "DEFENV" and not actual):
                     self.defaults[name] = value
-
-
-def _is_embedded_include(source, match):
-    if match.group("head").startswith("#"):
-        return False
-    line_no, _ = source.position(match.start())
-    for index in range(line_no - 2, -1, -1):
-        line = source.text[source.line_starts[index]:source.line_starts[index + 1]].strip()
-        if not line or line.startswith("//"):
-            continue
-        try:
-            tokens = [token for token in Lexer(line).tokens() if token.type != TokenType.EOF]
-        except Exception:
-            return False
-        if not tokens:
-            continue
-        if len(tokens) == 2 and tokens[0].value == "VARIABLE":
-            return True
-        return tuple(token.value for token in tokens) in EMBEDDED_INCLUDE_HEADS
-    return False
 
 
 def _include_events(source, environment, include_in_block_comments, commented, plain_here):
@@ -302,21 +383,23 @@ def _include_events(source, environment, include_in_block_comments, commented, p
         if head not in {"INCLUDE", "#INCLUDE"}:
             if not commented:
                 environment.observe(head, match.group("args"))
-        elif not _is_embedded_include(source, match):
+        else:
             yield match, commented or in_comment
 
 
 def _include_node(source, match):
-    argument = match.group("args").strip()
+    argument = match.group("args")
+    argument = argument[_gap(argument, 0, len(argument)):]
     if argument.startswith(('"', "'")):
         tokens = Lexer(argument).tokens()
-        if len(tokens) != 2 or tokens[0].type != TokenType.STRING or not tokens[0].raw.endswith(argument[0]):
+        if len(tokens) != 2 or tokens[0].type != TokenType.STRING or not closed_string(tokens[0].raw):
             raise ValueError("INCLUDE requires one quoted filename")
         path = tokens[0].value
     else:
-        path = argument.split("//", 1)[0].strip()
-        if not path or any(character.isspace() for character in path):
+        bare = _BARE_PATH.match(argument)
+        if not bare or _gap(argument, bare.end(), len(argument)) != len(argument):
             raise ValueError("INCLUDE requires one filename on its own line")
+        path = bare[0]
     if not path:
         raise ValueError("INCLUDE path is empty")
     start = match.start("head")
@@ -345,13 +428,32 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
     diagnostics = []
     occurrence = 0
     environment = _IncludeEnvironment()
-    if follow_includes and not _INCLUDE_LINE.search(text):
+    if follow_includes and not is_tvf_script(text) and not _INCLUDE_LINE.search(text):
         follow_includes = False
 
-    def frame(source, include_stack, paths, commented=False):
+    # Only ancestors are cycles. A later include of the same file still
+    # expands in its own source and preprocessor context.
+    active = set()
+    identities = {}
+
+    def identity(path):
+        if path not in identities:
+            key = path
+            try:
+                info = os.stat(path)
+            except OSError:
+                pass  # A named in-memory root need not exist on disk.
+            else:
+                if info.st_ino:
+                    key = (info.st_dev, info.st_ino)
+            identities[path] = key
+        return identities[path]
+
+    def frame(source, include_stack, key, commented=False):
         nonlocal occurrence
         occurrence += 1
-        current = {"source": source, "cursor": 0, "include_stack": include_stack, "paths": paths,
+        active.add(key)
+        current = {"source": source, "cursor": 0, "include_stack": include_stack, "key": key,
                    "occurrence": occurrence}
         proof_cursor, offsets = None, set()
 
@@ -384,8 +486,8 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
                                  if follow_includes else ())
         return current
 
-    root_paths = (Path(filename).resolve(),) if is_pathlike_filename(filename) else ()
-    pending = [frame(root, (), root_paths)]
+    root_key = identity(Path(filename).resolve()) if follow_includes and is_pathlike_filename(filename) else None
+    pending = [frame(root, (), root_key)]
     while pending:
         current = pending[-1]
         source = current["source"]
@@ -398,16 +500,19 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
         if match is None:
             if len(pending) > 1 and not source.text.endswith(("\r", "\n")):
                 source_map.append("\n", source, len(source.text), current["include_stack"], current["occurrence"])
+            active.remove(current["key"])
             pending.pop()
             continue
         current["cursor"] = match.end()
         try:
             include = _include_node(source, match)
         except (ValueError, LexerError, ParseError) as exc:
-            line, col = source.position(match.start())
+            start = match.start("head")
+            line, col = source.position(start)
+            end_line, end_col = source.position(match.end())
             diagnostics.append(make_diagnostic(
                 SEVERITY_ERROR, "validation.include.invalid_syntax", str(exc), filename=source.filename,
-                line=line, col=col, start_offset=match.start(), end_offset=match.end(),
+                line=line, col=col, end_line=end_line, end_col=end_col, start_offset=start, end_offset=match.end(),
                 snippet=match.group(), include_stack=current["include_stack"],
             ))
             continue
@@ -415,10 +520,12 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
         diagnostics.extend(with_include_stack(diag, current["include_stack"]) for diag in include_diags)
         if not resolved:
             continue
-        if Path(resolved) in current["paths"]:
+        key = identity(Path(resolved))
+        if key in active:
             diagnostics.append(make_diagnostic(
                 SEVERITY_ERROR, "validation.include.cycle", f"Include cycle detected for {resolved}",
                 filename=source.filename, line=include.line, col=include.col,
+                end_line=include.end_line, end_col=include.end_col,
                 start_offset=include.start_offset, end_offset=include.end_offset,
                 snippet=include.source_text, include_stack=current["include_stack"],
             ))
@@ -435,6 +542,6 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
                 ))
                 continue
             sources[resolved] = child
-        pending.append(frame(child, child_stack, (*current["paths"], Path(resolved)), commented))
+        pending.append(frame(child, child_stack, key, commented))
     source_map.finish()
     return IncludeExpansion(source_map, sources, diagnostics)

@@ -2,7 +2,7 @@
 
 from . import ast
 from .keywords import _SVRF_KEYWORDS
-from .measurement_fields import argument, head, keep_infix_line, no_extra_field, no_extra_value, phrase, resume_before_field
+from .measurement_fields import argument, head, keep_infix_line, no_extra_field, phrase, resume_before_field, scalar_end
 from .semantic_original_layers import validate_original_operand
 from .tokens import TokenType as T
 
@@ -13,19 +13,29 @@ _TYPES = {"STRING", "NUMBER", "VECTOR", "VSTRING"}
 _TEXT_HEADS = _PROPERTY | {"PRIMARY", "ONLY", "STRING", "INVALID", "NUMBER"}
 
 
-def _attribute(p, i):
+def _property_head(p, i):
+    return head(p, i, _PROPERTY)
+
+
+def _attribute(p, i, value_end):
     t = p.tokens[i]
     if t.type == T.NUMBER or t.raw in {"(", "$", "+", "-"}:
         return True
-    if t.type != T.IDENT or p._compact_field_end(i, path=False) != i+1 or t.value in _SVRF_KEYWORDS:
+    if t.type != T.IDENT or t.value in _SVRF_KEYWORDS:
         return False
-    j = p._next_non_newline_index(i+1)
+    # Compact arithmetic can also be a literal name. Require a separate name
+    # before interpreting it as an attribute.
+    compact = p._compact_field_end(i, path=False)
+    if compact != i+1 and (value_end is None or value_end < compact):
+        return False
+    end = i+1 if compact == i+1 else value_end
+    j = p._next_non_newline_index(end)
     u = p.tokens[j]
     if u.raw in {"+", "-", "*", "/"}:
-        return True
+        return end == i+1
     return ((u.type==T.STRING or u.type==T.IDENT and u.value not in _SVRF_KEYWORDS
              and not p._field_starts_statement(j)) and not p._field_definition(j)
-            and not p._segmenter.starts_infix_line(j))
+            and (j == end or not p._segmenter.starts_infix_line(j)))
 
 
 def _property(p, start):
@@ -35,13 +45,17 @@ def _property(p, start):
     p.pos = i+1
     fields = [p._finish_node(ast.GeometryOption(p.tokens[i].value,[]),i)]
     i = p._next_non_newline_index()
-    if _attribute(p,i):
+    value_end = scalar_end(p, i, _property_head)
+    if _attribute(p,i,value_end):
+        if value_end is None and not p._field_definition(i):
+            p.pos = i
+            p._field_error("PROPERTY requires a numeric attribute", i)
         fields.append(argument(p,_PROPERTY,"PROPERTY","a numeric attribute",numeric=True,keep_next=True))
     fields.append(_property_name(p))
     return p._finish_node(ast.GeometryOption("PROPERTY",fields),start)
 
 
-def _property_name(p, *, nonempty=False):
+def _property_name(p):
     i = p._next_non_newline_index()
     t = p.tokens[i]
     keep_infix_line(p,i,"PROPERTY","a property name")
@@ -52,7 +66,7 @@ def _property_name(p, *, nonempty=False):
     name = p._literal_field(path=False)
     if name is None:
         p._field_error("PROPERTY requires a property name",i)
-    if nonempty and not name:
+    if not name:
         p._field_error("PROPERTY requires a nonempty property name",i)
     return p._finish_node(ast.StringLiteral(str(name)),i)
 
@@ -77,7 +91,7 @@ def parse(p,loc):
             break
         p.pos = i+1
         props.append(_property(p,i))
-    no_extra_value(p, OP)
+    no_extra_field(p, OP)
     return ast.DRCOp(OP,[layer],[],props,**loc)
 
 
@@ -105,7 +119,7 @@ def parse_text(p,loc):
         phrase(p,("NUMBER",),"INVALID")
         kind = "INVALID NUMBER"
     mode = p._finish_node(ast.GeometryOption(kind,[]),j)
-    label = _property_name(p,nonempty=True)
+    label = _property_name(p)
     fields.append(p._finish_node(ast.GeometryOption("PROPERTY",[mode,label]),i))
     j = p._next_non_newline_index()
     if head(p,j,_TEXT_HEADS) and not keep_infix_line(p,j,TEXT):

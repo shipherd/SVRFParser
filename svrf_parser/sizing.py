@@ -5,7 +5,9 @@ from copy import copy
 from . import ast, polygon_merge_state
 from .database_units import off_database_grid
 from .exceptions import ParseError
-from .measurement_fields import argument, head, phrase
+from .measurement_fields import argument, atom_end, head, keep_infix_line, phrase, scalar_end
+from .name_syntax import NAME_PART_TYPES
+from .numeric_expression import integral_operand
 from .offgrid import layer_lookup
 from .scalar_values import constant_number, scoped_lookup
 from .tokens import TokenType as T
@@ -13,6 +15,53 @@ from .tokens import TokenType as T
 _FIELDS = {"BY", "OVERLAP", "OVERUNDER", "UNDEROVER", "INSIDE", "OUTSIDE",
            "STEP", "TRUNCATE", "MAXANGLE", "BEVEL", "ALLOW"}
 _MODES = {"OVERLAP", "OVERUNDER", "UNDEROVER", "INSIDE", "OUTSIDE"}
+
+
+def _bevel_stop(p, i):
+    if p.tokens[i].type != T.IDENT:
+        return False
+    # A directive after a sign or dangling qualifier is not a count operand.
+    end = atom_end(p, i)
+    if end is not None and (p._starts_line_statement_at(end-1) or p._segmenter.starts_operation_at(end-1)):
+        separated = (end == i+1 or p.tokens[end-2].type == T.NEWLINE
+                     or p.tokens[end-2].end_offset < p.tokens[end-1].offset)
+        if (separated and p.tokens[end].type in NAME_PART_TYPES
+                and not p._starts_line_statement_at(end) and not head(p, end, _FIELDS)
+                and not head(p, end, p._segmenter.config.infix_words)):
+            return True
+    return head(p, i, _FIELDS)
+
+
+def _bevel_error(p, i, end, message):
+    # Keep the malformed field together, but leave even a same-line directive.
+    while (p.tokens[end].type not in {T.NEWLINE, T.EOF, T.PREPROCESSOR, T.RULE_COMMENT}
+           and p.tokens[end].raw not in {"{", "}"} and not p._starts_line_statement_at(end)
+           and not p._segmenter.starts_operation_at(end)):
+        end += 1
+    t = p.tokens[i]
+    raise ParseError(message, t.line, t.col, t, recovery_end=end, recovery_limit=end)
+
+
+def _bevel_count(p, i):
+    if (i != p.pos and p.tokens[i].type == T.IDENT and (name := atom_end(p, i)) is not None
+            and not head(p, name, _FIELDS)):
+        keep_infix_line(p, i, "SIZE BEVEL", "a numeric value")
+    end = scalar_end(p, i, _bevel_stop)
+    if ((end is None or p.tokens[i].type == T.STRING) and p._segmenter.can_start_expression_token(p.tokens[i])
+            and not p._field_definition(i)):
+        j = i
+        while p.tokens[j].raw in {"+", "-", "!", "~"}:
+            j = p._next_non_newline_index(j+1)
+        if p.tokens[j].raw == "(":
+            i = j
+            j = p._next_non_newline_index(j+1)
+        _bevel_error(p, i, j, "SIZE BEVEL requires a numeric value")
+    try:
+        return argument(p, _FIELDS, "SIZE BEVEL", "a numeric value", numeric=True)
+    except ParseError as error:
+        if end is not None and error.recovery_limit is None:
+            error.recovery_end = error.recovery_limit = end
+        raise
 
 
 def parse_size(p, loc, left=None):
@@ -27,6 +76,8 @@ def parse_size(p, loc, left=None):
             previous = None
             continue
         key = p.tokens[i].value
+        if key in {"BEVEL", "ALLOW"} and keep_infix_line(p, i, "SIZE"):
+            break
         after = p._next_non_newline_index(i+1)
         if key in {"INSIDE", "OUTSIDE"} and not head(p, after, {"OF"}):
             break  # An infix layer operation outside this SIZE.
@@ -40,6 +91,8 @@ def parse_size(p, loc, left=None):
         if key=="OVERLAP" and not head(p, after, {"ONLY"}) and i != p.pos:
             break
         if key in seen or key in _MODES and seen & _MODES:
+            if key in {"BEVEL", "ALLOW"}:
+                _bevel_error(p, i, i+1, "Repeated SIZE option: " + key)
             p._field_error("Repeated or conflicting SIZE option: " + key, i)
         seen.add(key)
         p.pos = i+1
@@ -64,10 +117,13 @@ def parse_size(p, loc, left=None):
                 p.pos = after+1
                 kind = "BY POLYGON"
             elif key=="ALLOW":
-                if previous!="BEVEL" or p.tokens[after].type!=T.NUMBER or p.tokens[after].raw!="45":
-                    p._field_error("Expected ALLOW 45 after SIZE BEVEL", i)
+                number = p.tokens[after].type == T.NUMBER and not p._field_definition(after)
+                if previous!="BEVEL" or not number or p.tokens[after].raw!="45":
+                    _bevel_error(p, i, after+1 if number else i+1, "Expected ALLOW 45 after SIZE BEVEL")
                 p.pos = after+1
                 kind = "ALLOW 45"
+            elif key=="BEVEL":
+                args.append(_bevel_count(p, after))
             else:
                 if key=="MAXANGLE" and previous!="TRUNCATE":
                     p._field_error("SIZE MAXANGLE requires TRUNCATE", i)
@@ -94,7 +150,7 @@ def postfix_across_newline(p, left, i):
         return False
     probe = copy(p)
     probe.pos, probe.strict, probe._size_probe = i+1, True, True
-    probe.warnings, probe._macro_arities = [], p._macro_arities.copy()
+    probe.warnings, probe._macro_signatures = [], p._macro_signatures.copy()
     try:
         parse_size(probe, {}, left)
     except ParseError:
@@ -150,7 +206,8 @@ def validate_size(v, node, scope):
             mode = m
         elif isinstance(m, ast.GeometryOption):
             value = m.arguments[0] if m.arguments else None
-            n = constant_number(value, lookup=lookup, on_error=v.error) if value is not None else None
+            n = constant_number(value, lookup=lookup, on_error=v.error,
+                                require_finite=m.kind=="BEVEL") if value is not None else None
             if m.kind=="TRUNCATE" and n is not None and n<0:
                 v.error("semantic.size.truncate", "SIZE TRUNCATE must be nonnegative", value)
             elif m.kind=="MAXANGLE":
@@ -159,7 +216,7 @@ def validate_size(v, node, scope):
                     v.error("semantic.size.maxangle", "SIZE MAXANGLE must be between 90 and 135", value)
             elif m.kind=="BEVEL":
                 bevel = m
-                if n is not None and (n<1 or not n.is_integer()):
+                if n is not None and (n<1 or not n.is_integer() or not integral_operand(value, lookup)):
                     v.error("semantic.size.bevel", "SIZE BEVEL must be a positive integer", value)
             elif m.kind=="OVERLAP ONLY":
                 mode = m.kind

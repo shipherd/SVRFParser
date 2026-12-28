@@ -1,8 +1,12 @@
 """Voltage-dependent checks: option ownership follows the operation, not physical lines."""
 
-from . import ast
+from . import ast, directive_scalars
 from .conditional_fields import OPENERS, field_choice
+from .exceptions import ParseError
+from .measurement_fields import scalar_end
 from .name_syntax import layer_name_key
+from .numeric_expression import constant_number, integral_operand
+from .scalar_values import scoped_lookup
 from .preprocessor_guards import GuardIndex, compatible, coverage, guarded_fields
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as TT
@@ -62,6 +66,30 @@ def _argument(p, op, role, label=None):
     if macro:
         return p._finish_node(p._parse_macro_invocation(inline=True, stop_words=_HEADS), i)
     return p._parse_expression(50 if role == "layer" else 35, context=role)
+
+
+def _count_boundary(p, i):
+    return (p.tokens[i].type == TT.IDENT and p.tokens[i+1].raw not in {":", "::"} and
+            (_head(p, i)[0] or p._field_starts_statement(i)))
+
+
+def _maximum(p, op):
+    # Check each operand before allowing a sign to continue onto another line.
+    i = p._next_non_newline_index()
+    end = scalar_end(p, i, _count_boundary)
+    while end is not None and p.tokens[end].type == TT.NEWLINE:
+        operator = p._next_non_newline_index(end)
+        if p.tokens[operator].raw not in {"+", "-", "*", "/", "^", "%"}:
+            break
+        end = scalar_end(p, p._next_non_newline_index(operator+1), _count_boundary)
+    if end is None or p.tokens[i].raw in {"!", "~"}:
+        directive_scalars.issue(p, i, f"{op} requires an option value")
+    p.pos = i
+    try:
+        return p._parse_expression(35, stop_on_newline=False, context="scalar")
+    except ParseError as error:
+        error.recovery_end = error.recovery_limit = end
+        raise
 
 
 def _property(p, op):
@@ -129,6 +157,8 @@ def _option(p, op, i, key, end):
         args.append(_argument(p, op, "layer", "an option layer"))
     elif shape == "shield":
         args.append(_layer(p, op, required="a shield layer"))
+    elif shape == "maximum" and variant != 8:
+        args.append(_maximum(p, op))
     elif shape in {"maximum", "scalar"}:
         args.append(_argument(p, op, "scalar", "an option value"))
     elif shape == "bounds":
@@ -191,8 +221,14 @@ def children(node):
         yield node.arguments, "layer" if layer else "literal" if node.kind == "RDB" else "scalar"
 
 
+def _validate_maximum(v, field, lookup):
+    count = constant_number(field, lookup=lookup, on_error=v.error, quoted_refs=True, require_finite=True)
+    if count is not None and (count <= 0 or not count.is_integer()
+                              or not integral_operand(field, lookup, quoted_refs=True)):
+        v.error("semantic.dv.maximum", "MAXIMUM requires a positive integer or ALL", field)
+
+
 def validate_voltage(v, n, scope):
-    from .scalar_values import constant_number
     op, inputs = n.op, n.operands
     lower, upper = {"DFM DV": (1, 2), "DFM DV INTERACT": (2, 3)}.get(op, (1, None))
     if len(inputs) < lower and op != "DFM DV":  # The generic contract checks DFM DV's minimum.
@@ -248,9 +284,7 @@ def validate_voltage(v, n, scope):
             if key is not None and key in names:
                 v.error("semantic.dv.shield_source", "A shield that is also an input cannot override its voltage source", shield)
         if k == "MAXIMUM" and op != "DFM DV ANALYZE":
-            val = constant_number(m.arguments[0])
-            if val is not None and (val <= 0 or not val.is_integer()):
-                v.error("semantic.dv.maximum", "MAXIMUM requires a positive integer or ALL", m.arguments[0])
+            _validate_maximum(v, m.arguments[0], scoped_lookup(v.scalar_values, scope, guards, query=region))
         if op == "DFM DV OVERRIDE" and k in {"SELECTED", "INVALID"}:
             if any(compatible(r, region) for r in selections):
                 v.error("semantic.dv.mode", "Specify one override output selection", m)

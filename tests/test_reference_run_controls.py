@@ -82,14 +82,17 @@ class ReferenceRunControls(CrossParserChecks):
             with self.subTest(title=title):
                 heads = []
                 supplies = []
-                for n, words, _ in self.rows(title):
+                for n, words, base in self.rows(title):
                     tokens = [w[0].upper() for w in words]
-                    self.assertEqual(n.keywords + n.arguments, tokens)
                     if tokens[1] in {"POWER", "GROUND"}:
                         supplies.append(tokens[1])
                         self.assertEqual(n.keywords, tokens[:3])
-                        self.assertEqual(n.arguments, tokens[3:])
+                        for field, word in zip(n.arguments, words[3:], strict=True):
+                            self.assertIsInstance(field, ast.TraceName)
+                            self.assertEqual((field.name, field.start_offset, field.end_offset),
+                                             (word[0], base + word.start(), base + word.end()))
                     else:
+                        self.assertEqual(n.keywords + n.arguments, tokens)
                         self.assertIn(tokens[-1], ("YES", "NO"))
                         heads.append(" ".join(tokens[:-1]))
                 self.assertEqual(heads[-1], title)

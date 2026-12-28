@@ -1,7 +1,7 @@
 {
   "entries": [
+    {"name": "dfm_spec_random_spot_fault", "head_prefix": ["DFM", "SPEC", "RANDOM", "SPOT", "FAULT"], "modes": ["top", "macro"], "parser_method": "_parse_dictionary_statement"},
     {"name": "dfm_spec_pattern_map", "head_prefix": ["DFM", "SPEC", "PATTERN", "MATCH", "LAYER_MAP"], "modes": ["top", "macro"], "parser_method": "_parse_pattern_map"},
-    {"name": "layer_resolution", "head_prefix": ["LAYER", "RESOLUTION"], "modes": ["top", "macro"], "parser_method": "_parse_fixed_specification"},
     {"name": "snap_offgrid", "head_prefix": ["SNAP", "OFFGRID"], "modes": ["top", "macro"], "parser_method": "_parse_fixed_specification"},
     {"name": "dfm_spec_via", "head_prefix": ["DFM", "SPEC", "VIA"], "modes": ["top", "macro", "rule"], "parser_method": "_parse_dfm_spec_via"},
     {"name": "dfm_spec_svrf", "head_prefix": ["DFM", "SPEC", "SVRF"], "modes": ["top", "macro", "rule"], "parser_method": "_parse_local_svrf"},

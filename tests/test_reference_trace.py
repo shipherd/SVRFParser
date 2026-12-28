@@ -10,7 +10,7 @@ from svrf_parser import parse, validate_svrf
 from svrf_parser.printer import SvrfPrinter
 from tests.parser_checks import CrossParserChecks
 from tests.reference_tree import offsets
-from tests.reference_worked import DECKS, ExampleBlocks, reference_pages
+from tests.reference_worked import DIRECT_EXAMPLES, ExampleBlocks, reference_pages
 
 
 def qualified(group, atom):
@@ -154,7 +154,7 @@ class ReferenceTrace(CrossParserChecks):
         for title, blocks in reference_pages(Path(os.environ["SVRF_MANUAL_ROOT"])):
             if title != "TRACE PROPERTY":
                 continue
-            for i in DECKS[title]:
+            for i in DIRECT_EXAMPLES[title]:
                 s = blocks[i-1]
                 with self.subTest(example=i):
                     base = 0

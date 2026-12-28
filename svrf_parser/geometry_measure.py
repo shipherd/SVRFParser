@@ -255,8 +255,8 @@ def _unique(v, options, family):
 
 
 def validate_cog(v, n):
-    from .density import validate_fields
-    validate_fields(v, n, "cog")
+    from .density import validate_cog_fields
+    validate_cog_fields(v, n)
     _unique(v, n.modifiers, "cog")
     ellipse = any(isinstance(b, ast.GeometryOption) and b.kind == "ELLIPSEDEN" for b in n.constraints)
     grids = {m.kind: m.values for m in n.modifiers if isinstance(m, ast.DensityDimensions)}

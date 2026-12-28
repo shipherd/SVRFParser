@@ -1,6 +1,9 @@
 """Rule-check group fields are names and patterns, not scalar expressions."""
 
+import re
+
 from .exceptions import ParseError
+from .keywords import _EXPR_STARTERS
 from .modifiers import QuotedScalar
 from .symbol_availability import Availability
 from .tokens import TokenType as T
@@ -10,6 +13,27 @@ _REGEX_ERRORS = {
     "regex_quoted": "A GROUP regular expression must be quoted",
     "regex_delimiter": "Omit the trailing regex delimiter and flags",
 }
+
+# Only standalone conflicts count, not every word in a multiword command.
+_NAME_CONFLICTS = _EXPR_STARTERS.union("""
+    AND BY INSIDE NET OUT OUTSIDE TOUCH XOR IN ORNET
+    ABUT ACUTE ANGLED COIN COINCIDENT CONNECTED CORNER DIRECT ENCLOSURE
+    EXTERNAL INTERNAL INTERSECTING NOTCH OBTUSE OPPOSITE OVERLAP PARA PARALLEL
+    PERP PERPENDICULAR PROJ PROJECTING REGION SINGULAR SPACE SQUARE
+    ATTACH CONNECT DEV DEVICE DISCONNECT GROUP INCLUDE LAYER SCONNECT TRACE VARIABLE
+    DRC ERC LAYOUT LVS PERC PEX SOURCE SVRF TVF UNIT VIRTUAL
+    CAPACITANCE DBCLASSIFY DEANGLE EXCLUDE EXTEND FLAG FLATTEN FRACTURE FRINGE
+    HCELL INDUCTANCE LABEL LITHO MAGNIFY MASK MEASURE OFFGRID OPCBIAS OPCLINEEND
+    OPCSBAR PARASITIC PINS POLYGON PORT PORTS PRECISION RESISTANCE RESOLUTION
+    ROTATE SBAR SNAP SRAF_FILL STEP TEXT TITLE TOPEX
+""".split())
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
+
+
+def _needs_quotes(site):
+    raw = site.source_text
+    return bool(raw) and (raw.upper() in _NAME_CONFLICTS or _NUMBER.fullmatch(raw) is not None)
+
 
 def part(token):
     return token.type in (T.IDENT, T.NUMBER, T.STRING) or (
@@ -99,7 +123,9 @@ def regex_issue(value, spelling, quoted):
 def validate(v, node, scope):
     if not node.name:
         v.error("semantic.group.name", "Expected a nonempty group name", node.name_site())
-    elif not scope.lexical_owners:
+    elif _needs_quotes(node.name_site()):
+        v.error("semantic.group.name", "Quote a numeric or reserved group name", node.name_site())
+    if node.name and not scope.lexical_owners:
         status = v.symbol_table.availability(("rules",), node.name, scope.branch_path)
         if status in (Availability.DEFINITE, Availability.CONDITIONAL):
             report = v.error if status == Availability.DEFINITE else v.warning
@@ -107,10 +133,12 @@ def validate(v, node, scope):
     if not node.members:
         v.error("semantic.group.empty", "Group has no members", node)
     for i, member in enumerate(node.members):
+        site = node.member_site(i)
         if not member:
-            v.error("semantic.group.member", "Expected a nonempty group member", node.member_site(i))
+            v.error("semantic.group.member", "Expected a nonempty group member", site)
+        elif _needs_quotes(site):
+            v.error("semantic.group.member", "Quote a numeric or reserved group member", site)
         elif member.startswith(("/", "!/")):
-            site = node.member_site(i)
             issue = regex_issue(member, site.source_text if site is not node else None, isinstance(member, QuotedScalar))
             if issue:
                 v.group_regex_uses.append((issue, site, scope.branch_path))

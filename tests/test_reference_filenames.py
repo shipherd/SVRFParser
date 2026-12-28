@@ -57,7 +57,16 @@ class ReferenceFilenames(unittest.TestCase):
                         return [(" ".join(n["keywords"]),*n["arguments"],*offsets(n)) for n in descendants(tree)
                                 if n["type"]=="Directive" and " ".join(n["keywords"]) in FILENAME_DIRECTIVES]
                     ds=validate_svrf(s,strict=True,follow_includes=False).diagnostics
-                    self.assertEqual([d.code for d in ds],["validation.support.limited_feature"] if title=="PERC LDL PROBE PATH" else [])
+                    if title == "LAYOUT TEXT FILE":
+                        # The example references a text layer but omits its declaration.
+                        layer, = t.statements[0].arguments
+                        self.assertEqual(t.statements[0].keywords, ["TEXT", "LAYER"])
+                        self.assertEqual([(d.code, d.severity, d.start_offset, d.end_offset) for d in ds],
+                                         [("semantic.reference.undefined", "error", layer.start_offset, layer.end_offset)])
+                        complete = "LAYER " + layer.source_text + " 1\n" + s
+                        self.assertFalse(validate_svrf(complete, strict=True, follow_includes=False).diagnostics)
+                    else:
+                        self.assertEqual([d.code for d in ds],["validation.support.limited_feature"] if title=="PERC LDL PROBE PATH" else [])
                     formatted=[SvrfPrinter().emit(t)]
                     if exe:=os.environ.get("SVRF_NATIVE_EXE"):
                         def run(*cmd):
@@ -66,6 +75,11 @@ class ReferenceFilenames(unittest.TestCase):
                         native=json.loads(run("--validate","--no-includes","--diagnostics").stdout)
                         self.assertCountEqual([(d.code,d.start_offset,d.end_offset) for d in ds],
                                               [(d["code"],d["start_offset"],d["end_offset"]) for d in native])
+                        if title == "LAYOUT TEXT FILE":
+                            self.assertEqual(native[0]["severity"], "error")
+                            fixed = subprocess.run([exe, "--strict", "--validate", "--no-includes", "--diagnostics", "-"],
+                                                   input=complete.encode(), capture_output=True, timeout=30)
+                            self.assertEqual((fixed.returncode, json.loads(fixed.stdout)), (0, []))
                         formatted.append(run("--format").stdout.decode())
                     for out in formatted:
                         self.assertTrue(t.structurally_equal(parse(out,strict=True)))

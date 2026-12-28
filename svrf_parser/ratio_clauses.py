@@ -1,6 +1,8 @@
 """Source-ordered NET AREA RATIO clauses across compilation-control boundaries."""
 
 from . import ast
+from .exceptions import ParseError
+from .measurement_formula import brackets
 from .tokens import TokenType as TT
 
 
@@ -49,30 +51,69 @@ class RatioClauseParserMixin:
             i += 1
         return start if stack else i
 
-    def _is_ratio_conditional(self, start, allow_names):
+    def _ratio_conditional_end(self, start, allow_names, *, formulas=None):
         # Probe without emitting diagnostics or consuming an unrelated conditional.
+        if self.tokens[start].type != TT.PREPROCESSOR or self.tokens[start].value not in _OPEN:
+            return None
         depth = 0
         seen = False
+        in_arm = False
         i = start
         while i < self.length:
             t = self.tokens[i]
             if t.type == TT.PREPROCESSOR and t.value in _BRANCH_MARKERS:
                 if t.value in _OPEN:
+                    if formulas is not None and in_arm:
+                        return None
                     depth += 1
+                elif t.value == "#ELSE":
+                    in_arm = False
                 elif t.value == "#ENDIF":
                     depth -= 1
-                    if not depth:
-                        return seen
+                    in_arm = True
                 while self.tokens[i].type not in (TT.NEWLINE, TT.EOF):
                     i += 1
+                if not depth:
+                    return i if seen else None
+            elif formulas is not None:
+                if in_arm or t.raw != "[" or self.tokens[self._next_non_newline_index(i+1)].value == "PROPERTY":
+                    return None
+                formulas.append(i)
+                i += 1
+                # Keep even an unterminated calculation bounded by its branch.
+                while self.tokens[i].type not in (TT.PREPROCESSOR, TT.EOF, TT.RULE_COMMENT):
+                    if self.tokens[i].raw in {"{", "}", "=", "["}:
+                        return None
+                    i += 1
+                    if self.tokens[i-1].raw == "]":
+                        break
+                seen = in_arm = True
             else:
                 end = self._ratio_piece_end(i, allow_names)
                 if end == i:
-                    return False
+                    return None
                 seen = True
                 i = end
             i = self._next_non_newline_index(i)
-        return False
+        return None
+
+    def _accumulate_formula_choice(self):
+        i = self._next_non_newline_index()
+        formulas = []
+        end = self._ratio_conditional_end(i, False, formulas=formulas)
+        if end is None:
+            return None
+        # Split fields retain source clauses, but their arithmetic still has to parse.
+        try:
+            for start in formulas:
+                brackets(self, start)
+        except ParseError as exc:
+            exc.recovery_end = exc.recovery_limit = end
+            raise
+        self.pos = i
+        choice = self._finish_node(self._parse_ifdef("ratio_clause"), i)
+        self.pos = end
+        return choice
 
     def _parse_ratio_piece(self, end):
         start = self.pos
@@ -91,7 +132,7 @@ class RatioClauseParserMixin:
             i = self._next_non_newline_index(self.pos)
             t = self.tokens[i]
             if t.type == TT.PREPROCESSOR and t.value in _OPEN:
-                if not self._is_ratio_conditional(i, allow_names):
+                if self._ratio_conditional_end(i, allow_names) is None:
                     break
                 self.pos = i
                 clause = self._finish_node(self._parse_ifdef("ratio_clause"), i)

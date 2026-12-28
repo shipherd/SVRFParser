@@ -2,6 +2,7 @@
 
 from . import ast
 from .measurement_fields import argument, head, no_extra_field
+from .numeric_expression import integral_operand
 from .result_limit_schema import LIMITS, VERTEX
 from .scalar_values import constant_number, scoped_lookup
 
@@ -57,8 +58,9 @@ def validate(v, node, scope):
     elif not isinstance(field, ast.GeometryOption):
         v._validate_value(field, scope, context="scalar")
         lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
-        x = constant_number(field, lookup=lookup, on_error=v.error)
-        v.output_numbers[id(field)] = x
+        x = constant_number(field, lookup=lookup, on_error=v.error, require_finite=True)
         floor = LIMITS[tuple(node.keywords)].minimum
-        if x is not None and (not x.is_integer() or x < floor):
+        if x is not None and (not x.is_integer() or x < floor or not integral_operand(field, lookup)):
             v.error("semantic.directive.invalid_value", "Invalid maximum count", field)
+            x = None
+        v.output_numbers[id(field)] = x

@@ -61,6 +61,30 @@ class LayoutInputs(CrossParserChecks):
         t,_ = self.trees("LAYOUT PATH stdin")
         self.assertEqual(t.statements[0].arguments[0].kind,"STDIN")
 
+    def test_wrapped_numeric_leading_layout_names(self):
+        for suffix in ("", "2"):
+            with self.subTest(suffix=suffix):
+                src = (f"LAYOUT PATH{suffix}\n23/MiX.gds\n42-Other.gds MAG AUTO\n"
+                       f"LAYOUT PRIMARY{suffix}\n23-Die\nLAYOUT SYSTEM{suffix} GDSII")
+                tree, _ = self.trees(src)
+                self.check(src)
+                paths, primary, _ = tree.statements
+                first, second = paths.arguments
+                self.assertEqual(first.options, [])
+                self.assertEqual([o.kind for o in second.options], ["MAG AUTO"])
+                for node, name in ((first.path, "23/MiX.gds"), (second.path, "42-Other.gds"),
+                                   (primary.arguments[0], "23-Die")):
+                    self.assertIsInstance(node, ast.TraceName)
+                    self.assertEqual(node.name, name)
+                    self.assertEqual((node.start_offset, node.end_offset), (src.index(name), src.index(name)+len(name)))
+                self.check(src.replace("23-Die", "23*Die"), "semantic.layout_input.wildcard", "23*Die")
+                self.check(src.replace("23-Die", '"23*Die"'))
+                for prior, expr in product(("", " Db"), ("2+3", "2 - 3")):
+                    tree, _ = self.trees(f"LAYOUT PATH{suffix}{prior}\n{expr}")
+                    path, operation = tree.statements
+                    self.assertEqual(len(path.arguments), int(bool(prior)))
+                    self.assertIsInstance(operation, ast.BinaryOp)
+
     def test_factor_domains_and_top_names(self):
         for s, code, site in (
                 ("LAYOUT MAGNIFY 0", BAD, "0"), ("LAYOUT MAGNIFY Y -2", BAD, "-2"),

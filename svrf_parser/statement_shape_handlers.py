@@ -8,7 +8,8 @@ from .clause_cst import DelimitedGroupClause, ModifierClause, OperandClause
 from .cst_builder import build_statement_clause_cst
 from .exceptions import ParseError
 from .include_syntax import EMBEDDED_INCLUDE_HEADS
-from .name_syntax import NAME_PART_TYPES, spelled_name
+from .name_syntax import NAME_PART_TYPES, ascii_name_key, spelled_name
+from .density import macro_shape as density_macro_shape
 from .modifiers import QuotedScalar
 from .normalizer import normalize_statement_clause_cst
 from .statement_shape import STATEMENT_SHAPE_REGISTRY
@@ -218,6 +219,7 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         aux_layers = []
         cmacro = None
         cmacro_args, cmacro_sites = [], []
+        layer_sites = {}
         netlist_options = []
         connection_mode = text_model_layer = None
         text_property_layers = []
@@ -230,11 +232,17 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                     or words[:2] in {("BY", "NET"), ("BY", "SHAPE"), ("NETLIST", "MODEL"), ("NETLIST", "ELEMENT")}
                     or words in {("TEXT", "MODEL", "LAYER"), ("TEXT", "PROPERTY", "LAYER")})
 
-        def layer_list():
-            layers = [self._parse_name()]
+        def layer(field, index=0):
+            i = self.pos
+            name = self._device_layer_name() if field == "aux_layers" else self._parse_name()
+            layer_sites[field, index] = self._finish_node(ast.LayerRef(name), i)
+            return name
+
+        def layer_list(field, base=0):
+            layers = [layer(field, base)]
             while (self._cur().type in (TT.IDENT, TT.STRING) and not option_at(self.pos)
                    and not self._at_ident("CMACRO") and not self._at_statement_boundary("top", allow_same_line_statement=True)):
-                layers.append(self._parse_name())
+                layers.append(layer(field, base + len(layers)))
             return layers
 
         def swap_pins(close):
@@ -253,14 +261,16 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                 device_name = element
 
         if self._cur().type in (TT.IDENT, TT.STRING):
-            seed_layer = self._parse_name()
+            seed_layer = layer("seed_layer")
 
         while True:
             if self._at(TT.NEWLINE):
                 i = self._next_non_newline_index(self.pos)
-                if not option_at(i):
+                if self.tokens[i].raw != "<" and not option_at(i) and not self._device_macro_swap_at(i, cmacro is not None):
                     break
                 self.pos = i
+            if self._macro_definition_boundary(self.pos):
+                break
             if option_at(self.pos) and self._match(TT.IDENT, "BY"):
                 connection_mode = self._advance().value
                 continue
@@ -268,16 +278,16 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                 model = self._advance().value == "MODEL"
                 self._expect(TT.IDENT, "LAYER")
                 if model:
-                    text_model_layer = self._parse_name()
+                    text_model_layer = layer("text_model_layer")
                 else:
-                    text_property_layers.extend(layer_list())
+                    text_property_layers.extend(layer_list("text_property_layers", len(text_property_layers)))
                 continue
             if self._match(TT.IDENT, "TEMPLATE"):
                 template = self._parse_name(preserve_case=True)
                 continue
             if self._match(TT.IDENT, "SIGNATURE"):
                 value = None if self._match(TT.SYMBOL, "?") else self._expect(TT.STRING).value
-                signature = (value, layer_list())
+                signature = (value, layer_list("signature"))
                 continue
             if self._match(TT.SYMBOL, "("):
                 if self._at_symbol("["):
@@ -295,14 +305,22 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                 netlist_options.append((kind, self._parse_name(preserve_case=True)))
                 continue
             if self._cur().type == TT.IDENT and self._cur().value == "CMACRO":
+                if cmacro is not None:
+                    break
                 self._advance()
-                cmacro = self._parse_macro_name()
-                arity = self._macro_arities.get(cmacro)
-                while not option_at(self.pos) and not self._at_statement_limit(
-                    "top",
-                    allow_same_line_statement=False,
-                    use_active_unit=False,
-                ):
+                cmacro = self._parse_macro_callee()
+                arity = self._macro_signatures.get(ascii_name_key(cmacro), (None, None))[0]
+                while True:
+                    if self._at(TT.NEWLINE):
+                        if arity is None or len(cmacro_args) >= arity:
+                            break
+                        i = self._macro_newline_field(self.pos)
+                        if i is None or option_at(i) or self._device_macro_swap_at(i, True):
+                            break
+                        self.pos = i
+                    if (self._cur().raw in {"[", "<"} or option_at(self.pos) or self._at_statement_boundary("top", allow_same_line_statement=True)
+                            or self._macro_definition_boundary(self.pos)):
+                        break
                     if self._at_symbol("(") and (self._peek().value == "[" or arity is not None and len(cmacro_args) >= arity):
                         break  # A DEVICE pin swap list, not a macro argument.
                     a = self.pos
@@ -322,15 +340,11 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                 continue
             if self._at_statement_boundary("top", allow_same_line_statement=True):
                 break
-            if self._cur().type == TT.SYMBOL and self._cur().value == "[":
-                aux_layers.append(self._parse_bracketed_scalar_sequence())
-                continue
-            if self._match(TT.SYMBOL, "<"):
-                aux_layers.append(self._parse_name())
-                self._match(TT.SYMBOL, ">")
+            if self._at_symbol("<"):
+                aux_layers.append(layer("aux_layers", len(aux_layers)))
                 continue
             if self._cur().type in (TT.IDENT, TT.STRING):
-                pin_name = self._parse_name()
+                pin_name = layer("pins", len(pins))
                 role = None
                 end_role = self._segmenter.scan_name_end(self.pos+1) if self._at_symbol("(") else None
                 if end_role is not None and end_role < self.length and self.tokens[end_role].value == ")":
@@ -358,7 +372,13 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
             **self._loc(start),
         )
         device._cmacro_sites = tuple(cmacro_sites)
+        device._layer_sites = layer_sites
+        self._device_property_tail(device)
         return device
+
+    def _device_macro_swap_at(self, i, has_macro):
+        return (has_macro and self.tokens[i].raw == "("
+                and self.tokens[i+1].raw == "[")
 
     def _parse_statement_shape_dmacro(self, shape):
         del shape
@@ -369,13 +389,15 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         params = []
         while self._cur().type in (TT.IDENT, TT.STRING, TT.NUMBER):
             params.append(self._parse_macro_name())
-        # Alternative conditional definitions need not have the same signature.
-        arity = len(params)
-        self._macro_arities[name] = arity if self._macro_arities.get(name, arity) == arity else None
         self._skip_newlines()
         self._expect(TT.SYMBOL, "{", "Expected '{' to start DMACRO body")
         body = self._parse_sequence(mode="macro", stop_symbols={"}"})
         self._expect(TT.SYMBOL, "}")
+        # Failed declarations do not supply a signature for a later call.
+        key = ascii_name_key(name)
+        arity, shape = len(params), density_macro_shape(body, self._macro_signatures)
+        prior_arity, prior_shape = self._macro_signatures.get(key, (arity, shape))
+        self._macro_signatures[key] = (arity if prior_arity == arity else None, shape if prior_shape == shape else None)
         return ast.DMacro(name=name, params=params, body=body, **self._loc(start))
 
     def _parse_statement_shape_macro_call(self, shape):
@@ -387,27 +409,93 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         name = self._parse_name()
         return spelled_name(self.tokens, start, self.pos, name)
 
+    def _macro_definition_boundary(self, i):
+        end = self._segmenter.scan_name_end(i)
+        return (end is not None and self.tokens[self._next_non_newline_index(end)].raw == "="
+                or self._segmenter.starts_rule_check_at(i, "top"))
+
+    def _macro_newline_field(self, start, *, name_only=False, stop_words=(), inline=False):
+        i = self._next_non_newline_index(start)
+        token = self.tokens[i]
+        if token.type in NAME_PART_TYPES:
+            if (self._macro_definition_boundary(i)
+                    or self._field_starts_statement(i)
+                    or token.type == TT.IDENT and (token.value in stop_words or token.value == "IF")
+                    or not inline and self._segmenter.starts_infix_line(i)):
+                return None
+            return i
+        if not name_only and token.type == TT.SYMBOL:
+            if token.value == "(" or token.value in {"+", "-"} and self.tokens[i+1].type == TT.NUMBER:
+                return i
+        return None
+
+    def _macro_callee_at(self, start):
+        if self.tokens[start].type == TT.NEWLINE:
+            return self._macro_newline_field(start, name_only=True)
+        return start if self.tokens[start].type in NAME_PART_TYPES else None
+
+    def _parse_macro_callee(self):
+        i = self._macro_callee_at(self.pos)
+        if i is not None:
+            self.pos = i
+        return self._parse_macro_name()
+
+    def _check_macro_group(self, start, message):
+        # The next rule or preprocessor arm is not inside an unclosed argument.
+        depth = 1
+        for i in range(start+1, self.length):
+            t = self.tokens[i]
+            if t.type == TT.SYMBOL:
+                if t.raw in {"{", "}", "[", "]", "="}:
+                    break
+                depth += (t.raw == "(") - (t.raw == ")")
+                if not depth:
+                    return
+            elif (t.type in {TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT}
+                    or t.type in NAME_PART_TYPES and self._macro_definition_boundary(i)):
+                break
+        raise ParseError(message, t.line, t.col, t, recovery_end=i, recovery_limit=i)
+
     def _parse_macro_invocation(self, *, inline, stop_words=()):
         previous = self._segmenter.previous_non_newline_index(self.pos-1)
         assignment_rhs = inline and previous >= 0 and self.tokens[previous].value == "="
         start = self._advance()
         kind = start.value
-        name = self._parse_macro_name()
+        name = self._parse_macro_callee()
         arguments = []
 
         if kind == "FMACRO":
+            i = self._next_non_newline_index()
+            if self.tokens[i].type == TT.SYMBOL and self.tokens[i].raw == "(":
+                self._check_macro_group(i, "Expected ')' after FMACRO arguments")
+                self.pos = i
             self._expect(TT.SYMBOL, "(", "FMACRO requires a parenthesized argument list")
             self._skip_newlines()
             while not self._at(TT.EOF) and not self._at_symbol(")"):
                 if self._match(TT.SYMBOL, ","):
                     self._skip_newlines()
                     continue
-                arguments.append(self._parse_macro_argument())
+                arguments.append(self._parse_macro_argument(group_checked=True))
                 self._skip_newlines()
             self._expect(TT.SYMBOL, ")")
         else:
-            arity = self._macro_arities.get(name) if inline else None
-            while not self._at_statement_limit("top", allow_same_line_statement=True, use_active_unit=not inline):
+            arity = self._macro_signatures.get(ascii_name_key(name), (None, None))[0]
+            # The initial CST stops at a soft newline. Only the call can
+            # claim more fields, and only while its signature has slots left.
+            continued = self.tokens[self.pos-1].line != start.line
+            while True:
+                if self._at(TT.NEWLINE):
+                    if arity is None or len(arguments) >= arity:
+                        break
+                    words = (*stop_words, "RDB", "DVPARAMS") if inline else ()
+                    i = self._macro_newline_field(self.pos, stop_words=words, inline=inline)
+                    if i is None:
+                        break
+                    self.pos, continued = i, True
+                if (self._at_statement_limit("top", allow_same_line_statement=True,
+                                             use_active_unit=not (inline or continued))
+                        or self._macro_definition_boundary(self.pos)):
+                    break
                 if inline and ((len(arguments) == arity and not assignment_rhs)
                                or self._cur().type == TT.IDENT and self._cur().value in stop_words
                                or self._cur().value in (")", "]", ",", "RDB", "DVPARAMS")
@@ -415,14 +503,14 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                                    and self._led_binding_power() > 0)):
                     break
                 arguments.append(self._parse_macro_argument())
-                if self._cur().type == TT.NEWLINE:
-                    break
 
         return ast.MacroCall(kind=kind, name=name, arguments=arguments, **self._loc(start))
 
-    def _parse_macro_argument(self):
+    def _parse_macro_argument(self, *, group_checked=False):
         start = self.pos
         if self._match(TT.SYMBOL, "("):
+            if not group_checked:
+                self._check_macro_group(start, "Expected ')' after macro numeric expression")
             expr = self._parse_expression(stop_tokens={")"}, stop_on_newline=False, context="scalar")
             self._skip_newlines()
             self._expect(TT.SYMBOL, ")", "Expected ')' after macro numeric expression")
@@ -430,6 +518,10 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         if self._at(TT.IDENT):
             token = self._cur()
             return self._finish_node(ast.LayerRef(name=self._parse_macro_name(), **self._loc(token)), start)
+        if self._at(TT.NUMBER) or self._at(TT.STRING):
+            t = self._advance()
+            cls = ast.NumberLiteral if t.type == TT.NUMBER else ast.StringLiteral
+            return self._finish_node(cls(value=t.value), start)
         # Whitespace separates arguments. Only parentheses group infix arithmetic.
         return self._parse_expression(50, stop_tokens={")", ","}, stop_on_newline=True, context="scalar")
 
@@ -438,6 +530,8 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         start, keywords = self._consume_head_from_statement_cst(("VARIABLE",))
         if keywords is None:
             start = self._expect(TT.IDENT, "VARIABLE")
+        if self._at_active_statement_end("top") and self._field_definition(self.pos):
+            self._field_error("Expected a name")
         name = self._parse_name()
         values = []
         environment = False
@@ -449,6 +543,8 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
             environment = True
         else:
             while not self._at_statement_limit("top", allow_same_line_statement=True):
+                if values and self._at_ident("PRECISION"):
+                    break
                 if self._at_ident("INCLUDE"):
                     values.append(self._parse_include(embedded=True))
                     continue
@@ -477,9 +573,14 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
         statement = self._statement_cst_at_current() or self._segmenter.statement_cst(self.pos, "top")
         clauses = build_statement_clause_cst(self.tokens, statement)
         node = normalize_statement_clause_cst(clauses)
-        node._layer_sites = tuple(self._finish_node(ast.LayerRef(value), a, b)
-                                  for clause in clauses.body_clauses
-                                  for value, (a, b) in zip(clause.values, clause.value_spans))
+        sites = []
+        for clause in clauses.body_clauses:
+            for value, (a, b) in zip(clause.values, clause.value_spans):
+                t = self.tokens[a]
+                if t.type == TT.NUMBER and value == t.raw and not t.raw.isdigit():
+                    raise ParseError("Expected an integer ATTACH layer number", t.line, t.col, t)
+                sites.append(self._finish_node(ast.LayerRef(value), a, b))
+        node._layer_sites = tuple(sites)
         self.pos = clauses.end
         return node
 

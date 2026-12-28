@@ -405,12 +405,21 @@ class IncludeExpansionTests(unittest.TestCase):
         self.assertIn("validation.include.missing_file", {d.code for d in result.errors})
 
     def test_point_diagnostic_at_child_boundary_is_not_the_entire_file(self):
-        child = self.write("bad", "|\nLAYER M1 1\n")
-        result = self.validate('LAYER M2 2\nINCLUDE bad\n')
+        child = self.write("bad", "[/*\nLAYER M1 1\n")
+        result = self.validate("TVF FUNCTION Abc\nINCLUDE bad\n")
         diagnostic = next(d for d in result.errors if d.code == "validation.lexer_error")
         self.assertEqual(str(child), diagnostic.filename)
         self.assertEqual((1, 1, 1, 1), (diagnostic.line, diagnostic.col, diagnostic.end_line, diagnostic.end_col))
         self.assertEqual((0, 0), (diagnostic.start_offset, diagnostic.end_offset))
+        self.assertEqual("[/*", diagnostic.snippet)
+
+    def test_illegal_character_has_a_one_character_range_in_child(self):
+        child = self.write("bad", "|\nLAYER M1 1\n")
+        result = self.validate('LAYER M2 2\nINCLUDE bad\n')
+        diagnostic = next(d for d in result.errors if d.code == "validation.lexer_error")
+        self.assertEqual(str(child), diagnostic.filename)
+        self.assertEqual((1, 1, 1, 2), (diagnostic.line, diagnostic.col, diagnostic.end_line, diagnostic.end_col))
+        self.assertEqual((0, 1), (diagnostic.start_offset, diagnostic.end_offset))
         self.assertEqual("|", diagnostic.snippet)
 
     def test_connect_operand_can_live_in_a_different_file_than_its_statement(self):

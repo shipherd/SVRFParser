@@ -5,10 +5,17 @@ Not intended to reproduce original formatting exactly, only semantic equivalence
 """
 
 import re
+from decimal import Decimal
 
 from . import ast_nodes as ast
-from .command_dictionary import NAMED_DIRECTIVES
+from . import dfm_or, dfm_or_edge
+from .command_dictionary import NAMED_DIRECTIVES, PRECISION_HEADS
+from .database_units import PrecisionArguments
+from .dfm_spec_parser import _VARIANTS as DFM_SPEC_VARIANTS
 from .layout_cell_lists import HEADS as CELL_LIST_HEADS
+from .layout_edits import HEADS as LAYOUT_EDIT_HEADS
+from . import device_layers, typed_directives
+from .text_controls import LAYERS as TEXT_LAYER_HEADS, DEPTHS as TEXT_DEPTH_HEADS
 from .layout_preservation import HEADS as PRESERVATION_HEADS
 from .layout_exceptions import HEADS as EXCEPTION_HEADS
 from .result_magnification import HEADS as RESULT_CONTROL_HEADS
@@ -54,7 +61,26 @@ class SvrfPrinter:
             return name
         return self._quote(name)
 
-    def _operand(self, node):
+    def _statement(self, node):
+        # A bare MASK at statement start is read as a directive, not a layer.
+        if isinstance(node, ast.LayerRef) and node.name == "MASK":
+            return "(" + self.emit(node) + ")"
+        if isinstance(node, ast.BinaryOp):
+            return self._emit_BinaryOp(node, statement=True)
+        if isinstance(node, ast.ConstrainedExpr):
+            return self._emit_ConstrainedExpr(node, statement=True)
+        return self.emit(node)
+
+    def _operand(self, node, *, statement=False):
+        if isinstance(node, ast.LayerRef):
+            # Quoting a whole qualified operand would make it a StringLiteral.
+            if ":" in node.name and not isinstance(node.name, SpelledName):
+                parts = re.split(r"(::?)", node.name)
+                for i in range(2, len(parts), 2):
+                    parts[i] = self._connect_name(parts[i], node)
+                return "".join(parts)
+            if statement:
+                return self._statement(node)
         text = self.emit(node)
         if isinstance(node, (ast.BinaryOp, ast.ConstrainedExpr, ast.DRCOp)):
             return f"({text})"
@@ -69,7 +95,7 @@ class SvrfPrinter:
     def _emit_Program(self, node):
         lines = []
         for stmt in node.statements:
-            lines.append(self.emit(stmt))
+            lines.append(self._statement(stmt))
         return '\n'.join(lines)
 
     def _emit_DeviceAuxLayers(self, node):
@@ -111,8 +137,8 @@ class SvrfPrinter:
 
     def _emit_Define(self, node):
         if node.value is not None:
-            return f"#DEFINE {self._name(node.name)} {node.value}"
-        return f"#DEFINE {self._name(node.name)}"
+            return f"#DEFINE {self._control_name(node.name)} {node.value}"
+        return f"#DEFINE {self._control_name(node.name)}"
 
     def _control_name(self, value):
         if value.startswith("$"):
@@ -135,7 +161,7 @@ class SvrfPrinter:
                     stack.append("#ELSE")
                 stack.extend(reversed(item.then_body))
             else:
-                parts.append(item if isinstance(item, str) else self.emit(item))
+                parts.append(item if isinstance(item, str) else self._statement(item))
         return '\n'.join(parts)
 
     _emit_IfDefExp = _emit_IfDef
@@ -175,7 +201,11 @@ class SvrfPrinter:
         parts = ["DFM SPEC " + node.kind]
         if node.variant:
             parts.append(node.variant)
-        parts.append(self._quote(node.name) if (node.kind, node.variant) == ("VIA", "REDUNDANCY COUNT") else self._name(node.name))
+        quote = (node.kind, node.variant) == ("VIA", "REDUNDANCY COUNT") or (
+            not node.variant and node.name in DFM_SPEC_VARIANTS)
+        if node.kind == "FILL" and (node.variant == "GUIDE" or not node.variant and node.name == "GUIDE"):
+            quote = True
+        parts.append(self._quote(node.name) if quote else self._name(node.name))
         parts.extend(self.emit(argument) for argument in node.arguments)
         return '\n'.join([' '.join(parts)] + [self.emit(clause) for clause in node.body])
 
@@ -186,12 +216,13 @@ class SvrfPrinter:
         if node.variables:
             defaults = (self._name(key) + (" = " + self.emit(v) if v is not None else "") for key, v in node.variables)
             header += " VARIABLES [" + " ".join(defaults) + "]"
-        return '\n'.join([header + (" [/*" if node.wrapped else " ["), *(self.emit(s) for s in node.body),
+        return '\n'.join([header + (" [/*" if node.wrapped else " ["), *map(self._statement, node.body),
                           ("*/]" if node.wrapped else "]") + (" CENTER" if node.center else "")])
 
     def _emit_DfmClause(self, node):
         head = node.keywords[0] if node.keywords else ""
-        if node.arguments and PATTERN_OPTIONS.get(head) in {"marker_layer", "optional_layer"}:
+        if node.arguments and (head in {"XOR_MARKER", "PUZZLE_BOX_MARKER"}
+                               or PATTERN_OPTIONS.get(head) in {"marker_layer", "optional_layer"}):
             return node.keywords[0] + "(" + self.emit(node.arguments[0]) + ")"
         emit = self._scalar_field if head in {"POLYFILL", "RECTFILL", "ARRAYFILL", "STRETCHFILL", "OUTPUT"} else self.emit
         return ' '.join([*node.keywords, *map(emit, node.arguments)])
@@ -267,6 +298,25 @@ class SvrfPrinter:
 
     def _emit_Directive(self, node):
         parts = list(node.keywords)
+        if tuple(parts) in typed_directives.drc_recon.HEADS and parts[-1] == "CHECK":
+            return " ".join([*parts, *(arg.value if typed_directives.drc_recon.bare_check_set(arg)
+                                       else self.emit(arg) for arg in node.arguments)])
+        if tuple(parts) == typed_directives.erc_paths.PATHCHK and node.arguments:
+            condition, *options = node.arguments
+            return " ".join([*parts, self._path_condition(condition), *map(self.emit, options)])
+        if tuple(parts) in typed_directives.pex_temperature.HEADS:
+            return " ".join([*parts, *(self._scalar_field(arg) for arg in node.arguments)])
+        if tuple(parts) in typed_directives.pex_fill_model.HEADS:
+            return " ".join([*parts, *(self._operand(arg) for arg in node.arguments)])
+        if tuple(parts) in typed_directives.dfm_spec_contour.HEADS:
+            return " ".join([*parts, *(self.emit(arg) if isinstance(arg, ast.GeometryOption) else self._grouped_layer(arg)
+                                       for arg in node.arguments)])
+        if typed_directives.typed(tuple(parts), node.arguments):
+            return " ".join([*parts, *(a if isinstance(a, str) else self.emit(a) for a in node.arguments)])
+        if parts == ["LITHO", "FILE"]:
+            name, body = node.arguments
+            spelling = name.value if name.source_text == name.value else self.emit(name)
+            return "LITHO FILE " + spelling + " " + self.emit(body)
         if tuple(parts) == SOURCE_PATH:
             return " ".join(parts) + "".join(
                 "\n" + self.emit(f) if isinstance(f, ast.Include) else
@@ -291,9 +341,13 @@ class SvrfPrinter:
             return " ".join(parts) + "".join(("\n" if isinstance(arg, ast.Include) else " ") + self.emit(arg) for arg in node.arguments)
         if tuple(parts) in EXCEPTION_HEADS or tuple(parts) in RESULT_CONTROL_HEADS or tuple(parts) in RESULT_LIMIT_HEADS:
             return " ".join([*parts, *(self._operand(arg) for arg in node.arguments)])
-        if tuple(parts) in LAYER_WINDOW_HEADS:
-            return " ".join([*parts, *(self._grouped_layer(arg) for arg in node.arguments)])
-        if tuple(parts) in VIRTUAL_HEADS or tuple(parts) in CELL_LIST_HEADS or tuple(parts) in WINDOW_HEADS or tuple(parts) in PRESERVATION_HEADS:
+        if tuple(parts) in TEXT_DEPTH_HEADS:
+            return " ".join([*parts, *(self._operand(arg) for arg in node.arguments)])
+        if tuple(parts) in LAYER_WINDOW_HEADS or tuple(parts) in TEXT_LAYER_HEADS:
+            return " ".join([*parts, *(self.emit(arg) if isinstance(arg, ast.GeometryOption) else self._grouped_layer(arg)
+                                       for arg in node.arguments)])
+        if (tuple(parts) in VIRTUAL_HEADS or tuple(parts) in CELL_LIST_HEADS or tuple(parts) in WINDOW_HEADS
+                or tuple(parts) in PRESERVATION_HEADS or tuple(parts) in LAYOUT_EDIT_HEADS):
             return " ".join([*parts, *(self.emit(arg) for arg in node.arguments)])
         named = " ".join(parts) in NAMED_DIRECTIVES
         if parts == ["TVF", "FUNCTION"] and node.arguments:
@@ -303,7 +357,13 @@ class SvrfPrinter:
         if parts[:1] == ["#PRAGMA"]:
             return " ".join([*parts, *(self._quote(arg) for arg in node.arguments)])
         is_description = (node.keywords == ['@'])
-        for a in node.arguments:
+        precision = tuple(parts) in PRECISION_HEADS
+        for i, a in enumerate(node.arguments):
+            if precision and isinstance(node.arguments, PrecisionArguments):
+                field = node.arguments.field(i)
+                if isinstance(field, ast.NumberLiteral):
+                    parts.append(self.emit(field))
+                    continue
             if isinstance(a, ast.Include) and a.embedded:
                 parts.append('\n' + self.emit(a))
                 continue
@@ -314,7 +374,7 @@ class SvrfPrinter:
             elif isinstance(a, str):
                 if node.keywords == ["#UNDEFINE"] and len(parts) == 1:
                     parts.append(self._control_name(a))
-                elif (node.keywords == ["PRECISION"] or named and a and not any(c.isspace() for c in a)) and not isinstance(a, QuotedScalar):
+                elif (precision or named and a and not any(c.isspace() for c in a)) and not isinstance(a, QuotedScalar):
                     parts.append(a)
                 elif is_description:
                     # Description text is not quoted
@@ -347,7 +407,7 @@ class SvrfPrinter:
             for line_segs in node.description:
                 parts.append(f"  @ {self._emit_desc_line(line_segs)}")
         for s in node.body:
-            parts.append(f"  {self.emit(s)}")
+            parts.append(f"  {self._statement(s)}")
         parts.append("}")
         return '\n'.join(parts)
 
@@ -385,13 +445,12 @@ class SvrfPrinter:
 
     def _emit_Device(self, node):
         parts = ["DEVICE"]
-        if node.device_type:
-            if node.device_name:
-                parts.append(f"{self._name(node.device_type)}({self._name(node.device_name)})")
-            else:
-                parts.append(self._name(node.device_type))
-        elif node.device_name:
-            parts.append(self._name(node.device_name))
+        element = node.device_type or node.device_name
+        if element:
+            name = self._quote(element) if element == "LAYER" else self._name(element)
+            if node.device_type and node.device_name:
+                name += f"({self._name(node.device_name)})"
+            parts.append(name)
         if node.seed_layer:
             parts.append(self._name(node.seed_layer))
         for pin in node.pins:
@@ -400,12 +459,7 @@ class SvrfPrinter:
                 parts.append(f"{name}({self._name(pin[1])})" if pin[1] is not None else name)
             else:
                 parts.append(str(pin))
-        aux = iter(node.aux_layers)
-        tail = []
-        for layer in aux:
-            if layer.startswith("["):
-                tail = [layer, *aux]
-                break
+        for layer in node.aux_layers:
             parts.append(f"<{self._name(layer)}>")
         for group in node.swap_lists:
             pins = ("[" + " ".join(map(self._name, g)) + "]" for g in group) if isinstance(group[0], list) else map(self._name, group)
@@ -429,8 +483,16 @@ class SvrfPrinter:
             parts.extend(("SIGNATURE", "?" if key is None else self._quote(key), *map(self._name, layers)))
         if node.template:
             parts.extend(("TEMPLATE", self._name(node.template)))
-        parts.extend(layer if layer.startswith("[") else f"<{self._name(layer)}>" for layer in tail)
+        if node.property_specification is not None:
+            parts.append(self.emit(node.property_specification))
+        parts.extend(f"<{self._name(layer.name)}>" for layer in node.annotation_layers)
+        annotation = node.annotation_program
+        if annotation is not None:
+            parts.append(self.emit(annotation) if annotation.properties or annotation.body or annotation.controls else "[]")
         return ' '.join(parts)
+
+    def _emit_DeviceParameters(self, node):
+        return "[" + " ".join(self.emit(v) for v in node.values) + "]"
 
     # ---- DMacro ----
 
@@ -442,7 +504,7 @@ class SvrfPrinter:
             header = f"DMACRO {self._name(node.name)} {{"
         parts = [header]
         for s in node.body:
-            parts.append(f"  {self.emit(s)}")
+            parts.append(f"  {self._statement(s)}")
         parts.append("}")
         return '\n'.join(parts)
 
@@ -457,9 +519,18 @@ class SvrfPrinter:
 
     # ---- Property Block ----
 
+    def _emit_DeviceDebug(self, node):
+        cell = f"CELL={self._quote(node.cell.value)} " if node.cell else ""
+        ranges = [self.emit(low) + ("-" + self.emit(high) if high else "") for low, high in node.ranges]
+        return "DEBUG " + cell + ", ".join(ranges)
+
+    def _emit_DeviceSelect(self, node):
+        return "SELECT " + ", ".join(self._name(layer.name) for layer in node.layers)
+
     def _emit_PropertyBlock(self, node):
-        props = ', '.join(node.properties)
-        parts = [f"[PROPERTY {props}"]
+        props = ', '.join(map(self._name, node.properties))
+        controls = "".join(self.emit(control) + "\n" for control in node.controls)
+        parts = [f"[{controls}PROPERTY {props}"]
         for s in node.body:
             parts.append(f"  {self.emit(s)}")
         parts.append("]")
@@ -486,6 +557,23 @@ class SvrfPrinter:
                         self._quote(a) if isinstance(a, QuotedScalar) else str(a) for a in node.args)
         return f"TRACE PROPERTY {node.device} {args}".rstrip()
 
+    def _emit_DevicePinMapping(self, node):
+        return self.emit(node.builtin_pin) + "=" + self.emit(node.user_pin)
+
+    def _emit_FilterProperty(self, node):
+        text = self.emit(node.property_name)
+        if node.parameter:
+            text += "(" + self.emit(node.parameter) + ")"
+        return " ".join([text, *map(self.emit, node.constraints)])
+
+    def _emit_ReductionCheck(self, node):
+        text = self.emit(node.property_name)
+        if node.parameter:
+            text += "(" + self.emit(node.parameter) + ")"
+        if node.operator:
+            text += " " + node.operator
+        return text + " " + self.emit(node.value) if node.value else text
+
     def _emit_TraceName(self, node):
         return node.name
 
@@ -504,11 +592,12 @@ class SvrfPrinter:
 
     # ---- Expressions ----
 
-    def _emit_BinaryOp(self, node):
+    def _emit_BinaryOp(self, node, *, statement=False):
         if node.op == "?:" and isinstance(node.right, ast.BinaryOp) and node.right.op == ":":
             parts = []
             while isinstance(node,ast.BinaryOp) and node.op=="?:" and isinstance(node.right,ast.BinaryOp) and node.right.op==":":
-                parts.extend((self._operand(node.left)," ? ",self.emit(node.right.left)," : "))
+                parts.extend((self._operand(node.left, statement=statement)," ? ",self.emit(node.right.left)," : "))
+                statement = False
                 node = node.right.right
             parts.append(self._operand(node))
             return "".join(parts)
@@ -518,8 +607,8 @@ class SvrfPrinter:
             while isinstance(node,ast.BinaryOp) and node.op==op:
                 tail.append(node.right)
                 node=node.left
-            return (" "+op+" ").join(self._operand(x) for x in (node,*reversed(tail)))
-        left = self._operand(node.left) if node.left else ''
+            return (" "+op+" ").join([self._operand(node, statement=statement), *map(self._operand, reversed(tail))])
+        left = self._operand(node.left, statement=statement and node.op != "STAMP") if node.left else ''
         right = self._operand(node.right) if node.right else ''
         if node.op == "STAMP":
             return "STAMP " + left + (" BY " + right if node.right else "")
@@ -538,7 +627,15 @@ class SvrfPrinter:
         return getattr(node.name, "spelling", node.name)
 
     def _emit_NumberLiteral(self, node):
-        return str(node.value)
+        value = node.value
+        text = str(value)
+        raw = node._number_text
+        # A rounded spelling can turn an invalid fractional count into a
+        # legal integer. Never restore a stale token after an AST edit.
+        if (type(value) is float and value and raw and raw != text
+                and float(raw) == abs(value) and Decimal(raw) != Decimal(text).copy_abs()):
+            return ("-" if value < 0 else "") + raw
+        return text
 
     def _emit_StringLiteral(self, node):
         return self._quote(node.value)
@@ -549,13 +646,38 @@ class SvrfPrinter:
     def _emit_DensityDimensions(self, node):
         return self._geometry_arguments(node.kind, node.values)
 
+    def _emit_DensityOptions(self, node):
+        return " ".join(map(self._emit_modifier, node.modifiers))
+
     def _emit_GeometryOption(self, node):
+        if node.kind in {"INSTANCE_SUFFIX", "NET_PREFIX", "MAXIMUM WARNINGS", "INSIDE OF CELL"}:
+            return " ".join([node.kind, *map(self.emit, node.arguments)])
         if node.kind in {"LOCATE","IGNORE"}:
             return " ".join([node.kind, *map(self._grouped_layer, node.arguments)])
+        if (node.kind in {"SPACE", "SPACEX", "SPACEY", "SPACEXY"} and node.arguments
+                and isinstance(node.arguments[-1], ast.UnaryOp)):
+            return self._geometry_arguments(node.kind, node.arguments[:-1]) + " " + self._grouped_layer(node.arguments[-1])
         return self._geometry_arguments(node.kind, node.arguments)
 
+    def _emit_EnclosureSide(self, node):
+        spacing = self._scalar_field(node.spacing)
+        return spacing + " " + self.emit(node.metric) if node.metric else spacing
+
+    def _emit_LayoutTextEdit(self, node):
+        return self._quote(node.delimiter.join(("", node.search, node.replacement, node.flags)))
+
     def _emit_LayoutInputFile(self, node):
-        return " ".join([self.emit(node.path), *(self.emit(f) for f in node.options)])
+        parts = [self.emit(node.path)]
+        for option in node.options:
+            if option.kind != "PREC":
+                parts.append(self.emit(option))
+                continue
+            # Bare names can start another option or the next filename.
+            parts.append(option.kind)
+            for value in option.arguments:
+                parts.append(self._scalar_field(value) if isinstance(value, ast.NumberLiteral)
+                             else f"({self.emit(value)})")
+        return " ".join(parts)
 
     def _emit_ReportWarningLimit(self, node):
         return " ".join(([node.warning_type] if node.warning_type else []) +
@@ -627,6 +749,10 @@ class SvrfPrinter:
         filename = self._quote(node.destination) if isinstance(node.destination, QuotedScalar) else node.destination
         return node.kind + (" ONLY " if node.only else " ") + filename
 
+    def _emit_DensityFile(self, node):
+        name = node.parameter_block
+        return "FILE " + (node.inline_text if name is None else self._quote(name) if isinstance(name, QuotedScalar) else name)
+
     def _emit_VoltageLayer(self, node):
         parts = [self._operand(node.layer)]
         if node.mode:
@@ -650,8 +776,9 @@ class SvrfPrinter:
         val = self._operand(node.value) if isinstance(node.value, ast.AstNode) else str(node.value)
         return f"{node.op} {val}"
 
-    def _emit_ConstrainedExpr(self, node):
-        expr_str = self.emit(node.expr) if node.expr else ''
+    def _emit_ConstrainedExpr(self, node, *, statement=False):
+        emit = self._statement if statement else self.emit
+        expr_str = emit(node.expr) if node.expr else ''
         parts = [expr_str]
         for c in node.constraints:
             parts.append(self.emit(c))
@@ -662,6 +789,39 @@ class SvrfPrinter:
     # ---- DRC Op ----
 
     def _emit_DRCOp(self, node):
+        if node.op == "DFM SEGMENT":
+            def scalar(value, *, group_signed=True):
+                # Scalar lookahead checks for the option keyword after unary signs.
+                head = value
+                while isinstance(head, ast.UnaryOp):
+                    head = head.operand
+                if isinstance(head, (ast.LayerRef, ast.FuncCall)) and head.name == "DISTRIBUTE":
+                    return f"({self._operand(value)})"
+                return self._scalar_field(value) if group_signed else self._operand(value)
+
+            parts = [node.op]
+            for i, value in enumerate(node.operands):
+                parts.append(scalar(value, group_signed=i == 2) if i else self._operand(value))
+            for option in node.modifiers:
+                parts.extend([option.kind, *map(scalar, option.arguments)])
+            return " ".join(parts)
+        if node.op in {dfm_or.OP, dfm_or_edge.OP}:
+            reserved = dfm_or.FIELDS if node.op == dfm_or.OP else dfm_or_edge.FIELDS
+
+            def layer(value):
+                if isinstance(value, ast.LayerRef) and value.name in reserved:
+                    return "(" + self.emit(value) + ")"
+                return self._grouped_layer(value, group_signed=True)
+            fields = node.modifiers
+            prefix = int(bool(fields) and fields[0].kind == "ONTO")
+            return " ".join([node.op, *map(self.emit, fields[:prefix]),
+                             *map(layer, node.operands), *map(self.emit, fields[prefix:])])
+        if node.op == device_layers.OP:
+            def field(m):
+                if isinstance(m, ast.PropertyBlock) and not m.properties:
+                    return "[]"
+                return m if isinstance(m, str) else self.emit(m)
+            return " ".join([node.op, *map(field, node.modifiers)])
         if node.op == "PATHCHK":
             fields = [node.op]
             if node.operands:
@@ -695,7 +855,7 @@ class SvrfPrinter:
                 parts.append("INSIDE OF LAYER")
             if isinstance(op, str):
                 parts.append(op)
-            elif node.op == "RECTANGLES":
+            elif node.op == "RECTANGLES" or (i == 2 and node.op == "DFM STRIPE"):
                 parts.append(self._scalar_field(op))
             elif node.op in {"PUSH","EXTENT DRAWN"}:
                 parts.append(self._grouped_layer(op))
@@ -749,18 +909,18 @@ class SvrfPrinter:
         cond = self.emit(node.condition) if node.condition else ''
         parts = [f"IF ({cond}) {{"]
         for s in node.then_body:
-            parts.append(f"  {self.emit(s)}")
+            parts.append(f"  {self._statement(s)}")
         parts.append("}")
         for elseif_cond, elseif_body in (node.elseifs or []):
             ec = self.emit(elseif_cond) if elseif_cond else ''
             parts.append(f"ELSE IF ({ec}) {{")
             for s in elseif_body:
-                parts.append(f"  {self.emit(s)}")
+                parts.append(f"  {self._statement(s)}")
             parts.append("}")
         if node.else_body:
             parts.append("ELSE {")
             for s in node.else_body:
-                parts.append(f"  {self.emit(s)}")
+                parts.append(f"  {self._statement(s)}")
             parts.append("}")
         return '\n'.join(parts)
 

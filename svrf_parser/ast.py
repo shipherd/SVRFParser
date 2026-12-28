@@ -453,7 +453,7 @@ class DfmSizeName(AstNode):
 
 
 class DfmPropertyLabel(AstNode):
-    """An explicitly quoted property attached to a geometry, never a variable."""
+    """A literal DFM property key, never a variable or geometry operator."""
     __slots__ = ("name",)
 
     def __init__(self, name, **kw):
@@ -597,6 +597,25 @@ class GeometryOption(AstNode):
         self.kind, self.arguments = kind, arguments
 
 
+class EnclosureSide(AstNode):
+    """One RECTANGLE ENCLOSURE spacing and its optional measurement metric."""
+    __slots__ = ("spacing", "metric")
+
+    def __init__(self, spacing, metric=None, **kw):
+        super().__init__(**kw)
+        self.spacing, self.metric = spacing, metric
+
+
+class LayoutTextEdit(AstNode):
+    """One ordered substitution. Search and replacement are data, never executed."""
+    __slots__ = ("delimiter", "search", "replacement", "flags")
+
+    def __init__(self, delimiter, search, replacement, flags, **kw):
+        super().__init__(**kw)
+        self.delimiter, self.search = delimiter, search
+        self.replacement, self.flags = replacement, flags
+
+
 class LayoutInputFile(AstNode):
     """A layout pathname and only the options applying to that input."""
     __slots__ = ("path", "options")
@@ -657,12 +676,31 @@ class RatioReportLayer(AstNode):
         self.layer, self.maximum = layer, maximum
 
 
+class DensityOptions(AstNode):
+    """A density option fragment in a macro definition."""
+
+    __slots__ = ("modifiers",)
+
+    def __init__(self, modifiers, **loc):
+        super().__init__(**loc)
+        self.modifiers = modifiers
+
+
 class DensityReport(AstNode):
     __slots__ = ("kind", "only", "destination")
 
     def __init__(self, kind, only, destination, **kw):
         super().__init__(**kw)
         self.kind, self.only, self.destination = kind, only, destination
+
+
+class DensityFile(AstNode):
+    """A LITHO FILE block name or an inline convolution parameter block."""
+    __slots__ = ("parameter_block", "inline_text")
+
+    def __init__(self, parameter_block=None, inline_text=None, **kw):
+        super().__init__(**kw)
+        self.parameter_block, self.inline_text = parameter_block, inline_text
 
 
 class VoltageLayer(AstNode):
@@ -826,12 +864,13 @@ class Device(AstNode):
     __slots__ = ("device_type", "device_name", "seed_layer",
                  "pins", "aux_layers", "cmacro", "cmacro_args", "netlist_options",
                  "connection_mode", "text_model_layer", "text_property_layers", "swap_lists", "signature", "template",
-                 "_cmacro_sites")
+                 "property_specification", "annotation_layers", "annotation_program", "_cmacro_sites", "_layer_sites")
 
     def __init__(self, device_type=None, device_name=None,
                  seed_layer="", pins=None, aux_layers=None,
                  cmacro=None, cmacro_args=None, netlist_options=None, connection_mode=None,
-                 text_model_layer=None, text_property_layers=None, swap_lists=None, signature=None, template=None, **kw):
+                 text_model_layer=None, text_property_layers=None, swap_lists=None, signature=None, template=None,
+                 property_specification=None, annotation_layers=None, annotation_program=None, **kw):
         super().__init__(**kw)
         self.device_type = device_type
         self.device_name = device_name
@@ -847,10 +886,50 @@ class Device(AstNode):
         self.swap_lists = swap_lists or []
         self.signature = signature
         self.template = template
+        self.property_specification = property_specification
+        self.annotation_layers = annotation_layers or []
+        self.annotation_program = annotation_program
         self._cmacro_sites = ()
+        self._layer_sites = {}
+
+    @property
+    def _recognition_sites(self):
+        return tuple(site for (field, _), site in self._layer_sites.items()
+                     if field in {"seed_layer", "pins", "aux_layers"})
+
+    def layer_site(self, field, index=0):
+        """Return the original layer reference, or the device for a new or edited field."""
+        site = self._layer_sites.get((field, index))
+        if site is None:
+            return self
+        value = getattr(self, field)
+        if field not in {"seed_layer", "text_model_layer"}:
+            if field == "signature" and value:
+                value = value[1]
+            if not value or index >= len(value):
+                return self
+            value = value[index]
+            if field == "pins":
+                value = value[0]
+        return site if site.name == value else self
+
+    @property
+    def programs(self):
+        first = self.property_specification
+        blocks = (first,) if isinstance(first, PropertyBlock) else ()
+        return blocks + (self.annotation_program,) if self.annotation_program is not None else blocks
 
     def cmacro_argument_site(self, index):
         return self._cmacro_sites[index] if self._cmacro_sites else self
+
+
+class DeviceParameters(AstNode):
+    """Separate default property values, not a bracketed expression."""
+    __slots__ = ("values",)
+
+    def __init__(self, values, **kw):
+        super().__init__(**kw)
+        self.values = values
 
 
 class DeviceAuxLayers(AstNode):
@@ -913,13 +992,31 @@ class MacroCall(AstNode):
         self.arguments = arguments or []
 
 
-class PropertyBlock(AstNode):
-    __slots__ = ("properties", "body")
+class DeviceDebug(AstNode):
+    __slots__ = ("cell", "ranges")
 
-    def __init__(self, properties=None, body=None, **kw):
+    def __init__(self, cell, ranges, **kw):
+        super().__init__(**kw)
+        self.cell = cell
+        self.ranges = ranges
+
+
+class DeviceSelect(AstNode):
+    __slots__ = ("layers",)
+
+    def __init__(self, layers, **kw):
+        super().__init__(**kw)
+        self.layers = layers
+
+
+class PropertyBlock(AstNode):
+    __slots__ = ("properties", "body", "controls")
+
+    def __init__(self, properties=None, body=None, controls=None, **kw):
         super().__init__(**kw)
         self.properties = properties or []
         self.body = body or []
+        self.controls = controls or []
 
 
 class Group(AstNode):
@@ -985,6 +1082,33 @@ class DeviceSelector(AstNode):
         self.component_subtype = component_subtype
 
 
+class DevicePinMapping(AstNode):
+    __slots__ = ("builtin_pin", "user_pin")
+
+    def __init__(self, builtin_pin, user_pin, **kw):
+        super().__init__(**kw)
+        self.builtin_pin, self.user_pin = builtin_pin, user_pin
+
+
+class FilterProperty(AstNode):
+    __slots__ = ("property_name", "parameter", "constraints")
+
+    def __init__(self, property_name, parameter, constraints, **kw):
+        super().__init__(**kw)
+        self.property_name, self.parameter, self.constraints = property_name, parameter, constraints
+
+
+class ReductionCheck(AstNode):
+    """A property (optionally qualified by a SPICE parameter) and its reduction test."""
+
+    __slots__ = ("property_name", "parameter", "operator", "value")
+
+    def __init__(self, property_name, parameter=None, operator=None, value=None, **kw):
+        super().__init__(**kw)
+        self.property_name, self.parameter = property_name, parameter
+        self.operator, self.value = operator, value
+
+
 class TraceName(AstNode):
     """A literal device property or SPICE name, not a layer reference."""
 
@@ -1043,11 +1167,12 @@ class LayerRef(Expression):
 
 
 class NumberLiteral(Expression):
-    __slots__ = ("value",)
+    __slots__ = ("value", "_number_text")
 
     def __init__(self, value=0, **kw):
         super().__init__(**kw)
         self.value = value
+        self._number_text = None
 
 
 class StringLiteral(Expression):

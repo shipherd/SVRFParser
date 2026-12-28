@@ -96,6 +96,38 @@ def _immutable_headers(statements, definitions):
     return headers
 
 
+class MacroConditions:
+    """Use invocation-time tests for macros when the input cannot change them."""
+
+    def __init__(self, statements, table):
+        self.guards = table.guards
+        self.headers = _immutable_headers(statements, table.macro_definitions)
+
+    def arm(self, base, header, side, env):
+        if self.headers is None:
+            return self.guards.arm(base, id(header), side)
+        name, value = header.name, header.value
+        arg = env.get(ascii_name_key(name))
+        if arg and arg[3]:
+            name = arg[3]
+            if len(name) >= 2 and name[0] in "'\"" and name[-1] == name[0]:
+                name = name[1:-1]
+        arg = env.get(ascii_name_key(value)) if value else None
+        if arg and arg[3]:
+            value = arg[3]
+        return immutable_arm(base, header, side, name, value)
+
+    def join(self, base, path, env, inherited=()):
+        if self.headers is None or any(key not in self.headers or key not in self.guards.tests for key, _ in path):
+            owner = self.guards.resolve(path)
+            return intersection(base, owner) if owner is not None else None
+        for key, yes in sorted(path.difference(inherited), key=lambda p: self.guards.tests[p[0]][0]):
+            base = self.arm(base, self.headers[key], yes, env)
+            if base is None:
+                break
+        return base
+
+
 class NumericCalls:
     """Only visit invocation paths that can feed a formal into a numeric expression."""
     LIMIT = 65536
@@ -114,33 +146,14 @@ class NumericCalls:
             return
         table = v.symbol_table
         guards = table.guards
-        headers = _immutable_headers(statements, table.macro_definitions)
+        conditions = MacroConditions(statements, table)
+        join = conditions.join
         parents, prepared = defaultdict(set), defaultdict(list)
         declaration = {d: path for defs in table.macro_definitions.values() for path, d in defs}
 
-        def join(base, path, env, inherited=()):
-            if headers is None or any(key not in headers or key not in guards.tests for key, _ in path):
-                owner = guards.resolve(path)
-                return intersection(base, owner) if owner is not None else None
-            for key, yes in sorted(path.difference(inherited), key=lambda p: guards.tests[p[0]][0]):
-                n = headers[key]
-                name, value = n.name, n.value
-                arg = env.get(ascii_name_key(name))
-                if arg and arg[3]:
-                    name = arg[3]
-                    if len(name) >= 2 and name[0] in "'\"" and name[-1] == name[0]:
-                        name = name[1:-1]
-                arg = env.get(ascii_name_key(value)) if value else None
-                if arg and arg[3]:
-                    value = arg[3]
-                base = immutable_arm(base, n, yes, name, value)
-                if base is None:
-                    break
-            return base
-
         for owner, rows in self.calls.items():
             for node, name, path, dependent in rows:
-                region = join(guards.root, declaration[owner] if headers is not None and owner in declaration else path, {})
+                region = join(guards.root, declaration[owner] if conditions.headers is not None and owner in declaration else path, {})
                 if region is None:
                     continue
                 device = isinstance(node, ast.Device)

@@ -2,7 +2,9 @@
 
 from . import ast
 from .dfm_defaults import RDB_NO_FILE, RDB_NULL
+from .numeric_expression import constant_number, integral_literal, integral_operand
 from .rdb import RDB_OPTIONS
+from .scalar_values import scoped_lookup
 from .semantic_rdb_def import validate_def
 from .symbol_availability import Availability, guarded_availability
 
@@ -10,7 +12,7 @@ from .symbol_availability import Availability, guarded_availability
 def validate_rdb_default(validator, where, output_format, scope):
     if scope.macro_owner is not None:
         return 0  # The applicable default is determined at expansion, not at definition.
-    state = scope.rdb_defaults[{"RDB": 0, "GDS": 1, "OASIS": 2}[output_format]]
+    state = validator.layout_outputs.file_state(validator, scope, output_format)
     if state == RDB_NO_FILE:
         validator.error("semantic.rdb.missing_destination", "No preceding default supplies the RDB filename", where)
     elif state & RDB_NO_FILE:
@@ -47,6 +49,8 @@ def validate_rdb(validator, node, scope):
     clauses = node.modifiers[1:]
     dest = node.modifiers[0]
     inherited = 0
+    if isinstance(dest, ast.RdbLayoutChoice) or node.op in {"DFM RDB GDS", "DFM RDB OASIS"}:
+        validator.layout_outputs.check(validator, scope, node)
     if isinstance(dest, ast.RdbLayoutChoice):
         validator._validate_value(dest.selector, scope)
     elif dest.kind == "INHERITED":
@@ -75,14 +79,16 @@ def validate_rdb(validator, node, scope):
             validator.error("semantic.rdb.layer_count", "This DFM RDB option is incompatible with the input layers", clause)
         elif words == ["MAXIMUM"] and clause.arguments:
             value, = clause.arguments
-            if isinstance(value, ast.NumberLiteral) and not _whole_number(value.value, 1):
+            lookup = scoped_lookup(validator.scalar_values, scope, validator.symbol_table.guards)
+            limit = constant_number(value, lookup=lookup)
+            if not integral_operand(value, lookup) or (limit is not None and not _whole_number(limit, 1)):
                 validator.error("semantic.rdb.maximum", "MAXIMUM requires a positive integer", value)
             validator._validate_value(value, scope, context="scalar")
 
 
 def validate_rdb_mapping(validator, row, scope):
     for number in (row.number, row.datatype):
-        if number is not None and not _whole_number(number.value, 0):
+        if number is not None and (not _whole_number(number.value, 0) or not integral_literal(number)):
             validator.error("semantic.rdb.layer_mapping", "Expected a nonnegative integer layer number or datatype", number)
     validator._validate_value(row.layer, scope, context="layer")
 

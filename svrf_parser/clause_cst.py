@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from .statement_cst import StatementCst
 
 if TYPE_CHECKING:
-    from .ast import Directive
+    from .ast import AstNode, Directive
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,3 +110,13 @@ class StatementClauseCst:
 class TypedDirectiveCst(StatementClauseCst):
     """Keep the located fields when the compatibility clauses lose case or ownership."""
     directive: Directive = field(compare=False, repr=False)
+
+    @property
+    def node(self):
+        return self.directive
+
+
+@dataclass(frozen=True, slots=True)
+class TypedDeviceCst(StatementClauseCst):
+    """Keep a declaration, operation or assignment with its nested property program."""
+    node: AstNode = field(compare=False, repr=False)

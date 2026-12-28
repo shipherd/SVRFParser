@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
+from .name_syntax import ascii_name_key
+
 
 SUPPORTED_UNRESOLVED_POLICIES = frozenset({"strict", "practical"})
 
@@ -32,7 +34,7 @@ MANIFEST_SUPPRESSIBLE_CODES = frozenset(
 
 
 def _normalize_symbol_values(values):
-    return frozenset(str(value).upper() for value in (values or ()))
+    return frozenset(ascii_name_key(str(value)) for value in (values or ()))
 
 
 def _normalize_globs(values):
@@ -70,7 +72,7 @@ class SymbolManifestRule:
     def classes_for_symbol(self, filename, symbol):
         if not self.matches_file(filename):
             return frozenset()
-        symbol = str(symbol or "").upper()
+        symbol = ascii_name_key(str(symbol or ""))
         classes = set()
         if symbol in self.external_symbols:
             classes.add("external_symbols")

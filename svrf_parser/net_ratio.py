@@ -1,19 +1,19 @@
 """Numeric calculations and report fields of the net area ratio operations."""
 
 from . import ast
-from .measurement_fields import argument, bounds, head, phrase
+from .measurement_fields import argument, bounds, guard_count, head, phrase
+from .measurement_formula import GEOMETRY, MATH, brackets, parse_value
 from .name_syntax import layer_operand_key
-from .scalar_values import constant_number
+from .numeric_expression import constant_number, integral_operand
+from .scalar_values import scoped_lookup
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as T
 
 BASE = "NET AREA RATIO"
-OPS = {BASE, BASE+" ACCUMULATE", BASE+" COUPLED"}
+ACCUMULATE = BASE + " ACCUMULATE"
+OPS = {BASE, ACCUMULATE, BASE+" COUPLED"}
 _CMP = PARSER_SPEC.table("comparison_symbols")
 _KEYS = {"RDB", "ACCUMULATE", "MAG", "BY", "DETAILED", "MAXIMUM", "INSIDE", "UNIQUE"}
-_PRECEDENCE = {"+": 1, "-": 1, "||": 1, "&&": 1, "*": 2, "/": 2, "^": 2}
-GEOMETRY = {"AREA", "PERIMETER", "COUNT", "VALUE"}
-MATH = {"SQRT", "EXP", "LOG", "SIN", "COS", "TAN", "MIN", "MAX"}
 
 
 def _qualifier(p, i):
@@ -58,7 +58,7 @@ def take_input(p, inputs):
             if scale is not None:
                 p._field_error("Repeated ratio SCALE BY", j)
             phrase(p, ("BY",), k)
-            scale = _value(p)
+            scale = parse_value(p)
         else:
             if mode is not None:
                 p._field_error("Conflicting ratio measurement modes", j)
@@ -66,55 +66,6 @@ def take_input(p, inputs):
             mode = k+" ONLY"
     inputs.append(p._finish_node(ast.RatioInput(layer, over, scale, mode), start))
     return True
-
-
-def _value(p, minimum=0, depth=0):
-    i = p._next_non_newline_index()
-    t = p.tokens[i]
-    if depth > 128:
-        p._field_error("Ratio formula nesting limit exceeded", i)
-    if p._field_definition(i):
-        p._field_error("Expected a ratio formula value", i)
-    p.pos = i+1
-    if t.type == T.NUMBER:
-        left = ast.NumberLiteral(t.value)
-    elif t.type in (T.IDENT, T.STRING) or t.raw == "$":
-        if t.raw == "$":
-            left = ast.LayerRef("$" + p._parse_name())
-        else:
-            p.pos = i
-            name = p._parse_name()
-            quoted = t.type == T.STRING and p.pos == i+1
-            left = ast.StringLiteral(name) if quoted else ast.LayerRef(name)
-            if not quoted and p._take_field_token(T.SYMBOL, "("):
-                args = []
-                if not p._take_field_token(T.SYMBOL, ")"):
-                    while True:
-                        args.append(_value(p, depth=depth+1))
-                        if not p._take_field_token(T.SYMBOL, ","):
-                            break
-                    if not p._take_field_token(T.SYMBOL, ")"):
-                        p._field_error("Expected ) in ratio formula")
-                left = ast.FuncCall(name, args)
-    elif t.raw in {"+", "-", "!", "~"}:
-        left = ast.UnaryOp(t.raw, _value(p, 3, depth+1))
-    elif t.raw == "(":
-        left = _value(p, depth=depth+1)
-        if not p._take_field_token(T.SYMBOL, ")"):
-            p._field_error("Expected ) in ratio formula")
-    else:
-        p.pos = i
-        p._field_error("Expected a ratio formula value", i)
-    p._finish_node(left, i)
-    while True:
-        j = p._next_non_newline_index()
-        op = p.tokens[j].raw
-        bp = _PRECEDENCE.get(op, -1)
-        if bp < minimum:
-            return left
-        p.pos = j+1
-        right = _value(p, bp+1, depth+1)
-        left = p._finish_node(ast.BinaryOp(op, left, right), i)
 
 
 def _layer(p):
@@ -132,6 +83,11 @@ def _layer(p):
     val = p._parse_name()
     leaf = ast.StringLiteral(val) if t.type == T.STRING and p.pos == i+1 else ast.LayerRef(val)
     return p._finish_node(leaf, i)
+
+
+def _maximum(p):
+    guard_count(p, _KEYS, "Ratio MAXIMUM")
+    return argument(p, _KEYS, "Ratio MAXIMUM", "a numeric value", numeric=True)
 
 
 def _report(p, start):
@@ -158,24 +114,37 @@ def _report(p, start):
             k = "BY LAYER DETAILED" if p._take_field_token(T.IDENT, "DETAILED") else "BY LAYER"
             fields.append(p._finish_node(ast.GeometryOption(k, []), i))
         elif (layer := _layer(p)) is not None:
-            maximum = None
-            if p._take_field_token(T.IDENT, "MAXIMUM"):
-                maximum = argument(p, _KEYS, "Ratio MAXIMUM", "a numeric value", numeric=True)
+            maximum = _maximum(p) if p._take_field_token(T.IDENT, "MAXIMUM") else None
             fields.append(p._finish_node(ast.RatioReportLayer(layer, maximum), i))
         else:
             break
     return p._finish_node(ast.RatioReport(dest, only, fields), start)
 
 
+def resume_accumulate_inputs(p, count):
+    # A bare name on the next line can also start a separate layer expression.
+    start = i = p._next_non_newline_index()
+    for _ in range(count, 2):
+        end = p._segmenter.scan_name_end(i)
+        if (end is None or p._field_definition(i) or head(p, i, _KEYS)
+                or p.tokens[i+1].raw not in {":", "::"} and p._field_starts_statement(i)):
+            return False
+        i = end
+    if p.tokens[i].type == T.PREPROCESSOR:
+        end = p._ratio_conditional_end(i, False, formulas=[])
+        if end is None or p.tokens[p._next_non_newline_index(end)].raw not in _CMP:
+            return False
+    elif p.tokens[i].raw != "[" and p.tokens[i].raw not in _CMP:
+        return False
+    p.pos = start
+    return True
+
+
 def take_field(p, op, modifiers, constraints):
     i = p._next_non_newline_index()
     t = p.tokens[i]
     if t.raw == "[":
-        p.pos = i+1
-        value = _value(p)
-        if not p._take_field_token(T.SYMBOL, "]"):
-            p._field_error("Expected ] after ratio formula")
-        modifiers.append(p._finish_node(ast.BracketExpr([value]), i))
+        modifiers.append(brackets(p, i))
     elif t.type == T.SYMBOL and t.value in _CMP:
         constraints.extend(bounds(p, _KEYS, op, numeric=True))
     elif head(p, i, {"RDB"}):
@@ -204,19 +173,8 @@ def take_field(p, op, modifiers, constraints):
     return True
 
 
-def formula_fields(value):
-    if isinstance(value, ast.BracketExpr):
-        return [(v, "ratio_value") for v in value.items]
-    if isinstance(value, ast.FuncCall):
-        return [(v, "layer" if value.name in GEOMETRY else "ratio_value") for v in value.args]
-    if isinstance(value, ast.UnaryOp):
-        return [(value.operand, "ratio_value")]
-    if isinstance(value, ast.BinaryOp):
-        return [(value.left, "ratio_value"), (value.right, "ratio_value")]
-    return None
-
-
-def validate_ratio(v, node, in_macro):
+def validate_ratio(v, node, scope):
+    in_macro = scope.macro_owner is not None
     inputs = node.operands
     keys = {layer_operand_key(a.layer if isinstance(a, ast.RatioInput) else a) for a in inputs}
     flags = {}
@@ -264,8 +222,11 @@ def validate_ratio(v, node, in_macro):
             for f in m.fields:
                 if isinstance(f, ast.RatioReportLayer):
                     check_input(f.layer)
-                    x = constant_number(f.maximum)
-                    if x is not None and (x < 0 or not x.is_integer()):
+                    if f.maximum is None:
+                        continue
+                    lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
+                    x = constant_number(f.maximum, lookup=lookup, on_error=v.error, require_finite=True)
+                    if x is not None and (x < 0 or not x.is_integer() or not integral_operand(f.maximum, lookup)):
                         issue("maximum", "MAXIMUM requires a non-negative integer", f.maximum)
                 elif f.kind == "MAG":
                     x = constant_number(f.arguments[0])

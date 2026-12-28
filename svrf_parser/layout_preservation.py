@@ -4,6 +4,7 @@ from . import ast
 from . import layout_exceptions, result_magnification
 from .layout_cell_lists import cell_field, name_value
 from .measurement_fields import head, phrase
+from .name_syntax import matches_name
 from .preprocessor_guards import compatible, configuration_rows, coverage
 from .semantic_original_layers import require_original
 from .tokens import TokenType as T
@@ -20,6 +21,8 @@ _ENABLED = {("LAYOUT","MERGE","ON","INPUT","YES"): _BOTH, ("SNAP","OFFGRID","YES
 
 
 def _setting(words, args):
+    if words == ("LAYOUT", "MERGE", "ON", "INPUT") and args and isinstance(args[0], ast.GeometryOption):
+        return _BOTH if args[0].kind == "YES" else ()
     if words in result_magnification.HEADS and result_magnification.directional(args):
         return ("PATH",)
     if words in _INCOMPATIBLE:
@@ -56,21 +59,6 @@ def parse(p, words, end):
     if len(args) == first:
         p._field_error("Expected an original layer name", i)
     return ast.Directive(keywords=words, arguments=args, **p._loc(start))
-
-
-def _matches(pattern, name):
-    parts = pattern.split("*")
-    if len(parts) == 1:
-        return name == pattern
-    if not name.startswith(parts[0]) or not name.endswith(parts[-1]):
-        return False
-    start, end = len(parts[0]), len(name)-len(parts[-1])
-    for part in parts[1:-1]:
-        at = name.find(part, start, end)
-        if at < 0:
-            return False
-        start = at + len(part)
-    return start <= end
 
 
 class Declarations:
@@ -110,7 +98,7 @@ class Declarations:
             return None
         key = name, region
         if key not in self.cache:
-            rows = [(kind,r,certain) for pat,kind,r,certain,_ in self.rows if compatible(r,region) and _matches(pat,name)]
+            rows = [(kind,r,certain) for pat,kind,r,certain,_ in self.rows if compatible(r,region) and matches_name(pat,name)]
             covered = {r for kind,r,certain in rows if certain and all(fmt in _FORMATS[kind] for fmt,s in self.systems
                        if compatible(s,region) and compatible(s,r))}
             kinds = frozenset(k for k,_,_ in rows)
@@ -143,8 +131,8 @@ class Declarations:
             if site is arg:
                 level = coverage(rows,region)
                 return level if certain else min(level,1)
-            if k != kind and certain and (name == pat or "*" not in name and _matches(pat,name)
-                                          or "*" not in pat and _matches(name,pat)):
+            if k != kind and certain and (name == pat or "*" not in name and matches_name(pat,name)
+                                          or "*" not in pat and matches_name(name,pat)):
                 rows.add(r)
         return 0
 

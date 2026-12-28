@@ -25,7 +25,7 @@ def state(expr, lookup):
         return "unmerged"
     if op == "DFM EXPAND EDGE":
         return "unmerged" if any(f.kind == "UNMERGED" for f in expr.modifiers) else "merged"
-    if op in {"DFM PROPERTY MERGE","OR","EXTENTS","HOLES","EXPAND TEXT"}:
+    if op in {"DFM MERGE","DFM PROPERTY MERGE","OR","EXTENTS","HOLES","EXPAND TEXT"}:
         return "merged"
     if op == "DFM COPY":
         for f in expr.modifiers:

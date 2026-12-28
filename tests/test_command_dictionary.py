@@ -43,7 +43,7 @@ class CommandDictionaryTests(unittest.TestCase):
             (["TEXT", "DEPTH", "PRIMARY"], []), (["PRECISION"], [100]),
             (["LAYOUT", "PRECISION"], [200]), (["DRC", "RESULTS", "DATABASE", "PRECISION"], [2, 400])])
         self.assertEqual([v.value for v in nodes[4].values], [1])
-        self.assertEqual((nodes[5].keywords, nodes[5].arguments), (["EXCLUDE", "SKEW"], ["A", "B"]))
+        self.assertEqual((nodes[5].keywords, [a.name for a in nodes[5].arguments]), (["EXCLUDE", "SKEW"], ["A", "B"]))
 
     def test_layer_directory_preserves_one_filename_without_opening_it(self):
         for value, filename in (('"space dir"', "space dir"), ("./Mixed/dir", "./Mixed/dir"),

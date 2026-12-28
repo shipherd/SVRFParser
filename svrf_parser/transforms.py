@@ -2,9 +2,11 @@
 
 from . import ast
 from .database_units import off_database_grid
-from .measurement_fields import argument as _argument, head as _head, phrase as _phrase, resume_before_field
+from .exceptions import ParseError
+from .measurement_fields import argument as _argument, atom_end, head as _head, phrase as _phrase, resume_before_field
+from .numeric_expression import constant_number, integral_operand
 from .offgrid import layer_lookup
-from .scalar_values import constant_number, scoped_lookup
+from .scalar_values import scoped_lookup
 from .semantic_original_layers import validate_original_operand
 from .tokens import TokenType as T
 
@@ -63,6 +65,33 @@ def _expand_text(p, loc):
     return ast.DRCOp(op, inputs, [], modifiers, **loc)
 
 
+def _snap_grid(p, *, optional=False):
+    # A dangling sign can make the expression parser take the next directive
+    # as its operand. Look ahead without separating subtraction into two grids.
+    start = i = p._next_non_newline_index()
+    while True:
+        while p.tokens[i].raw in {"+", "-"}:
+            i = p._next_non_newline_index(i+1)
+        t = p.tokens[i]
+        if t.type == T.IDENT and p.tokens[i+1].raw not in {":", "::"}:
+            if i == start and optional and p._field_starts_statement(i):
+                return None
+            directive = t.value == "SNAP" and _head(p, p._next_non_newline_index(i+1), {"OFFGRID"})
+            if directive or i != start and p.tokens[i-1].type == T.NEWLINE and p._starts_line_statement_at(i):
+                raise ParseError("SNAP requires a grid", t.line, t.col, t, recovery_end=i, recovery_limit=i)
+        end = atom_end(p, i)
+        if end is None:
+            if t.raw == "(":
+                p.pos = i
+                p._field_error("Expected ) after SNAP grid", i)
+            break
+        i = p._next_non_newline_index(end)
+        if p.tokens[i].raw not in {"+", "-"}:
+            break
+    return _argument(p, _BY, "SNAP", "a y grid" if optional else "a grid",
+                     optional=optional, numeric=True, keep_next=True)
+
+
 def parse(p, op, loc):
     if op == "SHIFT":
         return shift(p, loc)
@@ -89,8 +118,8 @@ def parse(p, op, loc):
         if _head(p, i := p._next_non_newline_index(), _MODE):
             p._field_error("DEANGLE accepts only one edge mode", i)
         return ast.DRCOp(op, [layer, dev], [], options, **loc)
-    grid = _argument(p, _BY, op, "a grid", numeric=True, keep_next=True)
-    y = _argument(p, _BY, op, "a y grid", optional=True, numeric=True, keep_next=True)
+    grid = _snap_grid(p)
+    y = _snap_grid(p, optional=True)
     return ast.DRCOp(op, [layer, grid] if y is None else [layer, grid, y], **loc)
 
 
@@ -123,10 +152,12 @@ def validate(v, op, scope):
                 allowed = "a polygon or edge" if op.op == "ROTATE" else "a polygon"
                 v.error("semantic.transform.layer_kind", f"{op.op} requires {allowed} layer", field)
         else:
-            x = constant_number(field, lookup=lookup, on_error=v.error)
-            if op.op == "SNAP" and x is not None and (x <= 0 or not x.is_integer()):
+            x = constant_number(field, lookup=lookup, on_error=v.error, require_finite=op.op == "SNAP")
+            if x is None:
+                continue
+            if op.op == "SNAP" and (x <= 0 or not x.is_integer() or not integral_operand(field, lookup)):
                 v.error("semantic.drc.geometry_value", "SNAP grid must be a positive integer", field)
-            elif op.op in {"DEANGLE", "MAGNIFY", "EXPAND TEXT"} and x is not None:
+            elif op.op in {"DEANGLE", "MAGNIFY", "EXPAND TEXT"}:
                 if x <= 0:
                     v.error("semantic.drc.geometry_value", op.op+" requires a positive value", field)
                 elif op.op == "DEANGLE" and v.database_units and off_database_grid(x, v.database_units.at(guards.resolve(scope.branch_path))):
@@ -143,4 +174,8 @@ def check_transform_tail(p, op):
             or t.type == T.IDENT and (t.value == "BY" or t.value not in p._segmenter.config.infix_words
                                       and not p._field_starts_statement(i))):
         message = "SHIFT BY accepts exactly two offsets" if op == "SHIFT" else "Unexpected extra value after "+op
+        if op == "SNAP":
+            end = atom_end(p, i)
+            if end is not None and p._field_starts_statement(end):
+                raise ParseError(message, t.line, t.col, t, recovery_end=end, recovery_limit=end)
         p._field_error(message, i)

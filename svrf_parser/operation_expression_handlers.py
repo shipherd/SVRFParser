@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import ast
+from . import ast, edge_selection
 from .geometry_measure import angle, constrained_angle, convex_edge, locate_measure
 from .boolean_geometry import INFIX, later_and, mode_at, parse_and
 from .cell_selection import parse_cell
@@ -366,7 +366,9 @@ class OperationExpressionParserMixin:
 
     def _parse_with_led(self, left, loc, stop_tokens, stop_on_newline):
         op_parts = self._consume_expression_head()
-        leading = self._parse_constraints() if op_parts[-1] == "EDGE" and self._cur().value in _COMPARISON_SYMBOLS else []
+        op_name = " ".join(op_parts)
+        if op_name in edge_selection.COUNT:
+            return edge_selection.parse_infix_count(self, op_name, left, loc)
         right = None
         if (
             self._can_start_expression_token()
@@ -375,10 +377,9 @@ class OperationExpressionParserMixin:
         ):
             self._consume_rhs_newlines()
             right = self._parse_expression(35, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
-        op_name = " ".join(op_parts)
         expr = ast.BinaryOp(op=op_name, left=left, right=right, **loc)
-        if leading:
-            return ast.ConstrainedExpr(expr=expr, constraints=leading, **loc)
+        # A constraint wraps the binary expression before the outer reduction finishes it.
+        self._finish_node(expr, self._expression_start)
         if self._cur().type == TT.SYMBOL and self._cur().value in _COMPARISON_SYMBOLS:
             return self._parse_constraint_led(expr, loc)
         if self._cur().type == TT.IDENT and self._cur().value in _MODIFIER_STARTERS:
@@ -497,6 +498,8 @@ class OperationExpressionParserMixin:
         if op in _PREFIX_BOOLEAN_OPS:
             while (self._can_start_expression_token() and not (self._cur().type == TT.IDENT and self._cur().value in INFIX)
                    and not self._at_statement_boundary("rule", allow_same_line_statement=False)):
+                # This reduction becomes a child before the Pratt loop sees it.
+                self._finish_node(result, self._expression_start)
                 extra = self._parse_expression(lbp, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
                 result = ast.BinaryOp(op=op, left=result, right=extra, **loc)
         return result

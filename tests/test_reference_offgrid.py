@@ -9,7 +9,7 @@ from pathlib import Path
 from svrf_parser import parse, validate_svrf
 from svrf_parser.printer import SvrfPrinter
 from tests.reference_tree import descendants, offsets
-from tests.reference_worked import DECKS, reference_pages
+from tests.reference_worked import DIRECT_EXAMPLES, reference_pages
 
 
 _AXIS = r"(?:\w+\s*\*\s*\d+|\d+\s*-\s*\d+|\(-\d+\)|\d+)"
@@ -69,7 +69,7 @@ class ReferenceOffgrid(unittest.TestCase):
     def test_whole_grid_examples(self):
         pages = reference_pages(Path(os.environ["SVRF_MANUAL_ROOT"]))
         blocks = next(bs for t,bs in pages if t=="OFFGRID")
-        indices = DECKS["OFFGRID"]
+        indices = DIRECT_EXAMPLES["OFFGRID"]
         self.assertEqual(indices,tuple(i for i,s in enumerate(blocks,1) if _HEAD.search(s)))
         self.assertNotRegex(blocks[4],r"(?i)\bOFFGRID\b")
         for i, roots_expected, op_count in zip(indices,(1,1,1,1,1,3,8),(1,1,1,2,1,1,2),strict=True):

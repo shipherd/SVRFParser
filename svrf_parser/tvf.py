@@ -1,6 +1,8 @@
 """Static prefix of a TVF script. Never evaluate or search through Tcl commands."""
 
 import re
+from bisect import bisect_right
+from functools import cached_property
 
 
 _HEADER = re.compile(r"#!tvf(?=[ \t\r\n]|\Z)", re.I | re.ASCII)
@@ -12,6 +14,56 @@ _TRIVIA = re.compile(r"[ \t\r\n;]+")
 
 def is_tvf_script(text):
     return _HEADER.match(text) is not None
+
+
+class TvfTokens(list):
+    """Keep the original literal map available when re-lexing a protected body."""
+
+    def __init__(self, tokens, literals, source_file):
+        super().__init__(tokens)
+        self.literals = literals
+        self.source_file = source_file
+
+
+class TvfLiterals:
+    """One logical SVRF stream, with a reversible map to the original script."""
+
+    def __init__(self, text, ranges):
+        self.source = text
+        self.ranges = ranges
+        self.starts = []
+        offset = 0
+        for start, stop in ranges:
+            self.starts.append(offset)
+            offset += stop - start + 1
+
+    @cached_property
+    def text(self):
+        return "\n".join(self.source[start:stop] for start, stop in self.ranges)
+
+    def physical(self, offset):
+        index = bisect_right(self.starts, offset) - 1
+        return self.ranges[index][0] + offset - self.starts[index]
+
+    def logical(self, offset):
+        index = bisect_right(self.ranges, (offset, len(self.source))) - 1
+        return self.starts[index] + offset - self.ranges[index][0]
+
+    def map_tokens(self, tokens, source_file, base=0):
+        from .tokens import LiteralBreak, TokenType
+
+        result = TvfTokens(tokens, self, source_file)
+        for i, t in enumerate(result):
+            begin, end = t.offset + base, t.end_offset + base
+            t.offset, t.end_offset = self.physical(begin), self.physical(end)
+            t.line, t.col = source_file.position(t.offset)
+            t.end_line, t.end_col = source_file.position(t.end_offset)
+            if t.type == TokenType.NEWLINE and t.end_offset - t.offset > end - begin:
+                # The inserted separator has no physical width. The next
+                # token can start many Tcl lines after the closing brace.
+                result[i] = LiteralBreak(t)
+                result[i].resume = (t.end_offset, t.end_line, t.end_col)
+        return result
 
 
 def tvf_prefix(text):

@@ -10,7 +10,7 @@ from .configuration_macros import Projection
 from . import trace_property
 
 _TRACKED = {layout_exceptions.SEVERITY, report_warnings.HEAD, *result_magnification.HEADS, *results_database.HEADS,
-            results_database.PRECISION, result_reporting.EXECUTE_ERC, *result_reporting.CELL_NAMES, *result_limits.GLOBAL_HEADS}
+            result_reporting.EXECUTE_ERC, *result_reporting.CELL_NAMES, *result_limits.GLOBAL_HEADS}
 
 
 def finish(v, statements):

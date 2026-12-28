@@ -1,7 +1,8 @@
 """Layout cell list declarations, selectors and consumers."""
 
 from . import ast
-from .measurement_fields import head
+from .measurement_fields import atom_end, head
+from .rule_groups import closed_string
 from .semantic_macros import guarded_cycle_sites
 from .symbol_availability import Availability
 from .tokens import TokenType as T
@@ -80,24 +81,64 @@ def cell_field(p, i, options, *, layer=False, list_name=False):
         p.pos += 1
         return p._finish_node(ast.StringLiteral(t.value), i)
     if any(x.raw in {"*", "/", "&"} for x in p.tokens[i:end]) or t.raw == "!" and end == i+1:
-        p._field_error("Layer patterns must be quoted" if layer else "Cell wildcards, regexes and list references must be quoted", i)
+        message = "Layer patterns must be quoted" if layer else "Cell wildcards, regexes and list references must be quoted"
+        if options is _OPTIONS:
+            _issue(p, i, message)
+        p._field_error(message, i)
     value = "".join(x.raw for x in p.tokens[i:end])
     p.pos = end
     return p._finish_node(ast.LayerRef(value.upper() if layer else value), i)
+
+
+def _issue(p, i, message):
+    from .layer_fields import issue
+    issue(p, i, message)
+
+
+def _boundary(p, i):
+    from .drc_print import _postfix
+    from .layer_fields import boundary
+
+    # Keep a field before a complete prefix operation, but not the left
+    # operand of an infix operation or a postfix measurement.
+    if boundary(p, i):
+        return True
+    end = atom_end(p, i)
+    return end is not None and _postfix(p, end)
+
+
+def _list_field(p, i, *, list_name=False):
+    if p.tokens[i].type == T.STRING and not closed_string(p.tokens[i].raw):
+        _issue(p, i, "Unterminated cell list field")
+    # Ownership was resolved above, including a wrapped name before BY LAYER.
+    p.pos = i
+    value = cell_field(p, i, _OPTIONS, list_name=list_name)
+    if value is None:
+        _issue(p, i, "Expected a literal cell list name" if list_name else "Expected a cell pattern")
+    return value
+
+
+def _layer(p, i):
+    from .layer_fields import operand
+
+    t = p.tokens[i]
+    if t.raw == "$" and p.tokens[i+1].type == T.IDENT and t.end_offset == p.tokens[i+1].offset:
+        return cell_field(p, i, _OPTIONS, layer=True)
+    if t.type not in {T.IDENT, T.STRING}:
+        _issue(p, i, "Expected a layer name in BY LAYER")
+    return operand(p, i)
 
 
 def parse(p, words, end):
     start = p._cur()
     p.pos = end
     i = p._next_non_newline_index()
-    name = cell_field(p,i,_OPTIONS,list_name=True)
-    if name is None:
-        p._field_error("Expected a literal cell list name", i)
-    args = [name]
+    if _boundary(p, i):
+        _issue(p, i, "Expected a literal cell list name")
+    args = [_list_field(p, i, list_name=True)]
     declaration = tuple(words) == DECLARE
     selected = filtered = False
-    while True:
-        i = p._next_non_newline_index()
+    while not _boundary(p, i := p._next_non_newline_index()):
         key = p.tokens[i].value if head(p,i,_OPTIONS) else None
         if key == "BY" and declaration:
             if selected or filtered:
@@ -106,10 +147,10 @@ def parse(p, words, end):
             if not p._take_field_token(T.IDENT, "LAYER"):
                 p._field_error("Expected LAYER after BY", p._next_non_newline_index())
             layers = []
-            while (v := cell_field(p,p._next_non_newline_index(),_OPTIONS,layer=True)) is not None:
-                layers.append(v)
+            while not _boundary(p, j := p._next_non_newline_index()) and not head(p, j, _OPTIONS):
+                layers.append(_layer(p, j))
             if not layers:
-                p._field_error("BY LAYER requires a layer name", p._next_non_newline_index())
+                _issue(p, j, "BY LAYER requires a layer name")
             args.append(p._finish_node(ast.GeometryOption("BY LAYER", layers), i))
             selected = True
         elif key in _FILTERS and declaration:
@@ -119,18 +160,12 @@ def parse(p, words, end):
             args.append(p._finish_node(ast.GeometryOption(key, []), i))
             filtered = True
         else:
-            if key or not declaration or filtered:
-                # Do not consume a following rule or another directive on this line.
-                if key or cell_field(p,i,_OPTIONS) is not None:
-                    p._field_error("Unexpected extra cell list field", i)
-                break
-            value = cell_field(p,i,_OPTIONS)
-            if value is None:
-                break
-            args.append(value)
+            if not declaration or filtered:
+                _issue(p, i, "Unexpected extra cell list field")
+            args.append(_list_field(p, i))
             selected = True
     if declaration and not selected:
-        p._field_error("LAYOUT CELL LIST requires a pattern or BY LAYER", p._next_non_newline_index())
+        _issue(p, i, "LAYOUT CELL LIST requires a pattern or BY LAYER")
     return ast.Directive(keywords=words, arguments=args, **p._loc(start))
 
 

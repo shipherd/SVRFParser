@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from . import ast
 from . import net_ratio
-from .density import FIELDS as DENSITY_FIELDS, parse_field as parse_density_field
+from .density import take_option as take_density_option
 from .keywords import _DRC_MODIFIERS
+from .measurement_fields import head
 from .modifiers import NamedModifier
 from .operation_schema import OPERATION_SCHEMA_REGISTRY
 from .svrf_spec import PARSER_SPEC
@@ -19,6 +20,17 @@ _MODIFIER_STARTERS = PARSER_SPEC.table("modifier_starters")
 
 class OperationModifierParserMixin:
     """Shared modifier parsing used by operation-body and expression handlers."""
+
+    def _take_measure_all(self, modifiers):
+        i = self._next_non_newline_index()
+        if not head(self, i, {"MEASURE"}):
+            return False
+        j = self._next_non_newline_index(i + 1)
+        if not head(self, j, {"ALL"}):
+            return False
+        self.pos = j + 1
+        modifiers.append(self._finish_node(ast.GeometryOption("MEASURE ALL", []), i))
+        return True
 
     def _take_not_connected(self, modifiers):
         if self._cur().type != TT.NEWLINE and not self._at_ident("NOT"):
@@ -83,6 +95,7 @@ class OperationModifierParserMixin:
         bracket_modifier_mode="scalar",
         parenthesized_scalar_modifiers=False,
         connectivity_filter=False,
+        allow_measure_all=False,
         density=False,
         ratio=None,
         ratio_constraints=None,
@@ -94,14 +107,17 @@ class OperationModifierParserMixin:
             if ratio and net_ratio.take_field(self, ratio, modifiers, ratio_constraints):
                 continue
             if density:
-                i = self._next_non_newline_index()
-                if self.tokens[i].type == TT.IDENT and self.tokens[i].value in DENSITY_FIELDS:
-                    if self._field_definition(i):
-                        break
-                    self.pos = i
-                    modifiers.append(parse_density_field(self))
+                opt = take_density_option(self, allow_macro=True)
+                if opt is not None:
+                    modifiers.append(opt)
                     continue
+                i = self._next_non_newline_index()
+                if (self._field_definition(i) or
+                        self.tokens[i].type == TT.IDENT and self.tokens[i].value in {"CMACRO", "FMACRO"}):
+                    break
             if connectivity_filter and self._take_not_connected(modifiers):
+                continue
+            if allow_measure_all and self._take_measure_all(modifiers):
                 continue
             token = self._cur()
             if token.type == TT.NEWLINE:

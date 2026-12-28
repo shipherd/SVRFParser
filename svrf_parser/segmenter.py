@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from .boolean_geometry import and_head_after
-from .command_dictionary import OP_STARTS, STMT_STARTS, match_tokens
+from .command_dictionary import OP_STARTS, STMT_STARTS, compact_field_part, match_tokens
 from .expression_heads import TRIE as _EXPRESSION_HEADS
 from .keywords import _CONNECT_OPTIONS
 from .name_syntax import NAME_PART_TYPES as _NAME_PART_TYPES, name_from_span, name_part_value, scan_name_end, spelled_name
@@ -19,7 +19,7 @@ from .statement_schema import STATEMENT_SCHEMA_REGISTRY
 from .tokens import Token, TokenType
 from .trace_property import extent as trace_extent
 from .rule_groups import extent as group_extent
-from . import rule_selection
+from . import device_layers, rule_selection
 
 TT = TokenType
 
@@ -81,7 +81,7 @@ class StatementSegmenter:
         self.config = config
         self.source_text = source_text
         self._slice_cache = {}
-        self._trace_brackets = None
+        self._bracket_pairs = None
         self._unit_cache = {}
         self._cst_cache = {}
         self._clause_cst_cache = {}
@@ -97,6 +97,18 @@ class StatementSegmenter:
             frozenset(stop_symbols or ()),
             frozenset(stop_preprocessors or ()),
         )
+
+    def closing_bracket(self, opening):
+        if self._bracket_pairs is None:
+            stack, pairs = [], {}
+            for i, token in enumerate(self.tokens):
+                if token.type == TT.SYMBOL:
+                    if token.raw == "[":
+                        stack.append(i)
+                    elif token.raw == "]" and stack:
+                        pairs[stack.pop()] = i
+            self._bracket_pairs = pairs
+        return self._bracket_pairs.get(opening)
 
     def _token_at(self, idx):
         if 0 <= idx < self.length:
@@ -231,6 +243,24 @@ class StatementSegmenter:
             return False
         next_idx = self.next_non_newline_index(idx + 1)
         operand = self._token_at(next_idx)
+        if (token.value in {"INSIDE", "OUTSIDE"} and operand.type == TT.IDENT
+                and operand.value == "EDGE"):
+            # A complete prefix pair owns both inputs. With only one input
+            # the same words can continue an infix operation on the prior line.
+            left = self.next_non_newline_index(next_idx + 1)
+            end = self._simple_input_end(left)
+            if end is None or self.starts_assignment_at(left) or self.starts_rule_check_at(left, "top"):
+                return False
+            right = self.next_non_newline_index(end)
+            if self._simple_input_end(right) is None:
+                return False
+            if self.starts_line_statement_at(right):
+                after = self._token_at(right + 1)
+                return (self._token_at(right - 1).type != TT.NEWLINE
+                        and (after.type in {TT.NEWLINE, TT.EOF} or after.raw == "}"))
+            if self._token_at(self.next_non_newline_index(right + 1)).raw in {":", "::"}:
+                return True
+            return not (self.infix_after_input(right) or self.starts_infix_line(right))
         if token.value == "NOT" and operand.type == TT.IDENT and operand.value == "CONNECTED":
             after = self._token_at(self.next_non_newline_index(next_idx + 1))
             if after.type == TT.SYMBOL and after.value in {":", "::"}:
@@ -504,6 +534,8 @@ class StatementSegmenter:
             return False
         if self.starts_assignment_at(idx) or self.starts_rule_check_at(idx, "top"):
             return True
+        if token.value == "CAPACITANCE" and match_tokens(self.tokens, idx):
+            return True
         if token.value in self.config.top_level_line_heads:
             return True
         return (
@@ -537,6 +569,8 @@ class StatementSegmenter:
             if self.starts_assignment_at(idx) or self.starts_rule_check_at(idx, "top"):
                 return True
             if token.value in self.config.top_level_same_line_heads:
+                return True
+            if token.value == "CAPACITANCE" and match_tokens(self.tokens, idx):
                 return True
             if token.value == "TRACE":
                 nxt = self.next_non_newline_token(idx + 1)
@@ -591,6 +625,26 @@ class StatementSegmenter:
                         and not (following.type == TT.IDENT and following.value in _CONNECT_OPTIONS)):
                     return sep + 1
 
+    def _connect_resistance_at(self, i):
+        # Even a complete keyword pair can be two layer names. Look for the
+        # bracketed value after the operands, leaving its contents to the directive.
+        hit = match_tokens(self.tokens, i)
+        if not hit or hit[0].route != "statement":
+            return False
+        command, end = hit
+        connection = command.name == "RESISTANCE CONNECTION"
+        pos = self.next_non_newline_index(end)
+        # CONNECTION takes two layers or VIANAME and a via, optionally both.
+        for _ in range(2 if connection else command.min_args):
+            pos = self.scan_name_end(pos)
+            if pos is None:
+                return False
+        if connection and self._token_at(pos).type == TT.IDENT and self._token_at(pos).value == "VIANAME":
+            pos = self.scan_name_end(self.next_non_newline_index(pos + 1))
+            if pos is None:
+                return False
+        return self._token_at(pos).raw == "["
+
     def layer_list_end(self, i, *, connect_options, fixed_count=0):
         count = 0
         while True:
@@ -612,6 +666,8 @@ class StatementSegmenter:
                     return j
             option = connect_options and t.type == TT.IDENT and tail == j+1 and t.value in _CONNECT_OPTIONS
             if not option:
+                if connect_options and tail == j+1 and t.value == "RESISTANCE" and self._connect_resistance_at(j):
+                    return j
                 if tail == j+1 and (self.starts_same_line_statement_at(j, "top") or self.starts_operation_at(j)
                                     or j != i and self.starts_line_statement_at(j)):
                     return j
@@ -623,6 +679,28 @@ class StatementSegmenter:
                     return j
             i = tail
             count += 1
+
+    def _standalone_command_at(self, idx, *, operations=False):
+        prev = self.tokens[idx-1]
+        if prev.raw in {":", "::", "="} or prev.end_offset == self.tokens[idx].offset:
+            return False
+        hit = match_tokens(self.tokens, idx)
+        if not hit or not operations and hit[0].kind != "statement":
+            return False
+        end = hit[1]
+        tail = self._token_at(end)
+        if self.tokens[end-1].end_offset == tail.offset and compact_field_part(tail, path=True):
+            return False
+        return self._token_at(self.next_non_newline_index(end)).raw not in {":", "::"}
+
+    def _can_extend_with_arithmetic(self, start, newline, head_kind):
+        # A leading sign on the next line must not turn unrecognized text
+        # into an expression or supply arguments to an incomplete command.
+        if head_kind == "expression":
+            return self._looks_like_expression_slice(StatementSlice(start, newline))
+        if head_kind == "directive":
+            return match_tokens(self.tokens, start) is not None
+        return True
 
     def statement_slice(self, start_idx, mode, stop_symbols=None, stop_preprocessors=None):
         cache_key = self._cache_key(start_idx, mode, stop_symbols, stop_preprocessors)
@@ -661,7 +739,16 @@ class StatementSegmenter:
                 result = StatementSlice(start_idx, self.layer_list_end(hit[1], connect_options=False))
                 self._slice_cache[cache_key] = result
                 return result
+        disconnect = mode == "top" and head_kind == "statement_head" and head_value == "DISCONNECT"
+        # A single name can be an expression. Two or more bare fields without
+        # an operator are unknown content, not operands of the next command.
+        unknown = mode == "top" and head_kind == "unknown"
+        bare_fields = (mode == "top" and head_kind == "expression"
+                       and self.tokens[start_idx].type == TT.IDENT
+                       and head_value not in self.config.expression_prefix_words
+                       and not match_tokens(self.tokens, start_idx))
         consumed = False
+        leading_name = self.scan_name_end(start_idx) if head_kind == "expression" else None
         suppress_same_line_break = False
         paren_depth = 0
         bracket_depth = 0
@@ -675,12 +762,23 @@ class StatementSegmenter:
 
             if consumed and depth_zero:
                 if token.type == TT.NEWLINE:
+                    if leading_name and (after := self.next_non_newline_index(idx + 1)) < leading_name:
+                        idx = after
+                        suppress_same_line_break = True
+                        continue
                     if head_kind == "directive" and self.continues_directive_across_newline(idx):
                         idx = self.next_non_newline_index(idx + 1)
                         suppress_same_line_break = True
                         continue
                     if self.continues_across_newline(idx):
-                        idx = self.next_non_newline_index(idx + 1)
+                        after = self.next_non_newline_index(idx + 1)
+                        nxt = self._token_at(after)
+                        if (mode == "top" and token.line == self.tokens[start_idx].line
+                                and nxt.type == TT.SYMBOL and nxt.value in self.config.arithmetic_symbols
+                                and not self._can_extend_with_arithmetic(start_idx, idx, head_kind)):
+                            idx = after
+                            break
+                        idx = after
                         suppress_same_line_break = True
                         continue
                     idx = self.next_non_newline_index(idx + 1)
@@ -693,6 +791,12 @@ class StatementSegmenter:
                         break
                 if not suppress_same_line_break and head_kind == "directive" and self.at_directive_boundary(idx):
                     break
+                # DISCONNECT has no fields. Keep stray arguments for validation up to a real command.
+                recovering = not suppress_same_line_break and (unknown or bare_fields and idx > start_idx + 1)
+                if (disconnect or recovering) and token.type == TT.IDENT and self._standalone_command_at(idx, operations=unknown):
+                    break
+                if recovering and token.type in (TT.STRING, TT.NUMBER) and self.starts_line_statement_at(idx):
+                    break
                 if (
                     not suppress_same_line_break
                     and head_kind != "directive"
@@ -703,6 +807,9 @@ class StatementSegmenter:
                     if not self.token_allows_group_continuation(prev):
                         break
 
+            if bare_fields and (token.type not in _NAME_PART_TYPES or
+                                token.type == TT.IDENT and token.value in self.config.expression_operator_words):
+                bare_fields = False
             if token.type == TT.SYMBOL:
                 if token.value == "(":
                     paren_depth += 1
@@ -745,7 +852,9 @@ class StatementSegmenter:
             return ("rule_check", token.value if token.type == TT.IDENT else str(token.raw))
         if token.type == TT.IDENT:
             next_token = self._token_at(idx + 1)
-            if next_token.type == TT.SYMBOL and next_token.value in {":", "::"}:
+            if token.value == "DEVICE" and mode != "property" and device_layers.starts_at(self.tokens, idx):
+                return ("expression", token.value)
+            if self._token_at(self.next_non_newline_index(idx+1)).raw in {":", "::"}:
                 return ("expression", token.value)
             if token.value == "FLATTEN" and next_token.type == TT.IDENT and next_token.value in {"CELL", "INSIDE"}:
                 return ("directive", token.value)
@@ -762,7 +871,14 @@ class StatementSegmenter:
                 return ("statement_head", token.value)
             if mode in {"rule", "macro", "property"} and token.value in self.config.rule_body_same_line_starters:
                 return ("statement_head", token.value)
+            if mode in {"top", "macro"} and token.value == "CAPACITANCE" and match_tokens(self.tokens, idx):
+                return ("directive", token.value)
             if token.value in self.config.directive_heads and token.value not in self.config.expression_like_directive_heads:
+                # An exact operation head takes priority over its directive family.
+                if token.value in OP_STARTS:
+                    hit = match_tokens(self.tokens, idx)
+                    if hit and hit[0].route == "operation":
+                        return ("expression", token.value)
                 return ("directive", token.value)
             return ("expression", token.value)
         if token.type in (TT.STRING, TT.NUMBER):
@@ -812,8 +928,8 @@ class StatementSegmenter:
             return True
         if self.tokens[start].type not in (TT.IDENT, TT.NUMBER, TT.STRING):
             return False
-        next_idx = self.next_non_newline_index(start + 1)
-        return next_idx >= end
+        name_end = self.scan_name_end(start)
+        return name_end is not None and name_end >= end
 
     def _classify_parse_kind(self, statement_slice, mode, head_kind):
         if head_kind in {"preprocessor", "property_block", "rule_check", "assignment", "directive"}:
@@ -880,6 +996,11 @@ class StatementSegmenter:
                 next_token = self.tokens[next_idx]
                 if next_token.type != TT.IDENT or next_token.value not in self.config.directive_secondary_words:
                     break
+                # A qualified operand cannot extend the directive's keyword sequence.
+                if next_idx+1 < self.length and self.tokens[next_idx+1].raw in {":", "::"}:
+                    break
+                if self.starts_assignment_at(next_idx) or self.starts_rule_check_at(next_idx, "top"):
+                    break
                 if next_idx != end and next_token.value in STMT_STARTS:
                     following = match_tokens(self.tokens, next_idx)
                     if following and following[0].kind == "statement":
@@ -892,6 +1013,8 @@ class StatementSegmenter:
         return end, tuple(words)
 
     def _classify_boundary(self, end_idx, mode, stop_symbols, stop_preprocessors):
+        # Describe the next significant token without extending the statement span.
+        end_idx = self.next_non_newline_index(end_idx)
         token = self._token_at(end_idx)
         if token.type == TT.EOF:
             return ("eof", None)

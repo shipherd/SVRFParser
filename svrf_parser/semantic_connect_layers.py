@@ -1,6 +1,6 @@
 """Original layer identity and guarded connectivity participation."""
 
-from .name_syntax import connect_layer_key, in_layer_range, layer_name_key, original_layer_key
+from .name_syntax import ascii_name_key, connect_layer_key, in_layer_range, layer_name_key, original_layer_key
 from .preprocessor_guards import compatible, coverage, guaranteed, split_query
 from .semantic_copy_identity import CopyIdentities
 
@@ -10,6 +10,7 @@ class ConnectivityLayers:
         self.root = root
         self.orders, self.aliases = [], []
         self.attachments = []
+        self.literal_names = {}
         self.parent, self.size = {}, {}
         self.edges = {}
         self.participants = ({}, {})
@@ -27,9 +28,14 @@ class ConnectivityLayers:
         return key
 
     def alias(self, node, region):
+        a = layer_name_key(node.name)
+        # In an explicit LAYER name, quoted * and ? are literal symbols.
+        if a is None and isinstance(node.name, str) and node.name and "$" not in node.name:
+            a = False, ascii_name_key(node.name)
+            self.literal_names[a[1]] = a
         if len(node.numbers) != 1:
             return  # A whole set is not interchangeable with any one of its members.
-        a, b = layer_name_key(node.name), original_layer_key(node.numbers[0])
+        b = original_layer_key(node.numbers[0])
         if a is None or b is None:
             return
         self.copies.define(a, b, 0, region)
@@ -62,7 +68,10 @@ class ConnectivityLayers:
             key = None
             if value is not None:
                 site = node.layer_site(i) if i < len(node.layers) else node.via_site()
-                key = self.find(connect_layer_key(value, site))
+                key = connect_layer_key(value, site)
+                if key is None and self.literal_names:
+                    key = self.literal_names.get(ascii_name_key(value))
+                key = self.find(key)
                 upper_donor = not node.soft or 0 < i < len(node.layers)
                 for upper in (False, True):
                     if not (upper_donor if upper else self.orders or self.attachments):

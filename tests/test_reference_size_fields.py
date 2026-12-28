@@ -55,7 +55,12 @@ class ReferenceSizeFields(unittest.TestCase):
                     rows = list(re.finditer(r"(?im)^((PRECISION|RESOLUTION)[ \t]+(\d+))", src))
                     self.assertEqual([r[2].upper() for r in rows], ["PRECISION", "RESOLUTION"])
                     for n, r in zip(tree["statements"], rows, strict=True):
-                        self.assertEqual((n["keywords"], n["arguments"], offsets(n)), ([r[2].upper()], [int(r[3])], r.span(1)))
+                        self.assertEqual((n["keywords"], offsets(n)), ([r[2].upper()], r.span(1)))
+                        arg, = n["arguments"]
+                        if r[2].upper() == "RESOLUTION":
+                            self.assertEqual((arg["type"], offsets(arg)), ("NumberLiteral", r.span(3)))
+                            arg = arg["value"]
+                        self.assertEqual(arg, int(r[3]))
             for text in formatted:
                 self.assertTrue(parsed.structurally_equal(parse(text, strict=True)))
         self.assertEqual(visited, {"DFM SIZE", "RESOLUTION"})

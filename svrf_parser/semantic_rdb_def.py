@@ -1,7 +1,9 @@
 """Static DEF backannotation checks. Do not inspect input or output layout files."""
 
 from . import ast
+from .numeric_expression import integral_operand
 from .rdb_def import def_fields
+from .scalar_values import scoped_lookup
 from .symbol_availability import Availability, guarded_availability
 
 
@@ -66,6 +68,11 @@ def validate_def(validator, op, scope):
     def mode(key, default=None):
         return options[key].keywords[1] if key in options else default
 
+    lookup = scoped_lookup(validator.scalar_values, scope, validator.symbol_table.guards)
+
+    def precision_value(field):
+        return field.value if isinstance(field, ast.NumberLiteral) else lookup(field)
+
     mask_layers = tuple(a.value for a in options["COMPONENTMASKSHIFT"].arguments) if "COMPONENTMASKSHIFT" in options else ()
     if mask_layers and static_file and not any("$" in n for n in mask_layers):
         _record(validator, scope, ("masks", dest.value), mask_layers, options["COMPONENTMASKSHIFT"],
@@ -113,14 +120,17 @@ def validate_def(validator, op, scope):
             err("option_conflict", "SPECIALNETATTRIBUTES requires NEWNETMODE SPECIALNETS", clause)
         elif head == "OUTPUTLEF" and mode("VIAMODE", "DEF") == "DEF":
             err("option_conflict", "OUTPUTLEF cannot be used with VIAMODE DEF", clause)
-        elif head in {"OUTPUTDEFPRECISION", "OUTPUTLEFPRECISION"} and isinstance(args[0], ast.NumberLiteral):
-            n = args[0].value
-            if n < 1 or not (isinstance(n, int) or n.is_integer()) or head == "OUTPUTLEFPRECISION" and n not in _PRECISIONS:
+        elif head in {"OUTPUTDEFPRECISION", "OUTPUTLEFPRECISION"}:
+            n = precision_value(args[0])
+            if n is None:
+                continue
+            if (n < 1 or not (isinstance(n, int) or n.is_integer()) or not integral_operand(args[0], lookup)
+                    or head == "OUTPUTLEFPRECISION" and n not in _PRECISIONS):
                 err("precision", "Invalid output precision for this DEF operation", args[0])
             elif head == "OUTPUTDEFPRECISION" and mode("DEFMODE", "ENH") == "ENH" and mode("VIAMODE") == "NEWLEF":
                 lef = options.get("OUTPUTLEFPRECISION")
-                if lef and isinstance(lef.arguments[0], ast.NumberLiteral) and lef.arguments[0].value in _PRECISIONS and (
-                        n not in _PRECISIONS or lef.arguments[0].value % n):
+                y = precision_value(lef.arguments[0]) if lef else None
+                if y in _PRECISIONS and integral_operand(lef.arguments[0], lookup) and (n not in _PRECISIONS or y % n):
                     err("precision", "DEF and LEF output precisions are incompatible", args[0])
         elif head in {"VIANAMEPREFIX", "VIASTACK"}:
             stack = tuple(a.value for a in args[:3]) if head == "VIASTACK" else ()

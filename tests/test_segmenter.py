@@ -1,8 +1,12 @@
+import json
+import os
 import unittest
 
+from svrf_parser import parse_with_diagnostics
 from svrf_parser.lexer import Lexer
 from svrf_parser.parser import Parser
 from svrf_parser.tokens import TokenType
+from tests.parser_checks import CrossParserChecks
 
 TT = TokenType
 
@@ -31,6 +35,35 @@ def _nth_token_type_index(tokens, token_type, occurrence=1):
             if seen == occurrence:
                 return idx
     raise AssertionError(f"Token type {token_type!r} occurrence {occurrence} not found")
+
+
+class ArithmeticBoundaryTests(CrossParserChecks):
+    def test_missing_operand_preserves_line_ending_in_recovery(self):
+        for end in ("\n", "\r\n", "\r", ""):
+            with self.subTest(end=end):
+                src = "X = 5 +" + end
+                tree, _ = parse_with_diagnostics(src)
+                self.assertIn(f"Unexpected token {end!r} in expression", tree.statements[0].message)
+                if os.getenv("SVRF_NATIVE_EXE"):
+                    self.assertEqual(tree.to_dict(False), json.loads(self.native(src, "--ast")))
+
+    def test_following_sign_does_not_reclassify_unknown_text(self):
+        for src, site in (
+            ("ItemQ CountQ\n------\n", "ItemQ"),
+            ("ItemQ CountQ\n-2", "ItemQ"),
+            ("5 NET 8(42,37) TailQ\n------\n", "("),
+            ("LVS NETLIST BadQ x\n----\n", "\n"),
+        ):
+            with self.subTest(src=src):
+                self.check(src, "validation.parse_error", site)
+
+    def test_valid_arithmetic_and_negative_fields_stay_together(self):
+        for src in ("X = 5\n-2", "X = 5\n-\n3", "X = 5\n---\n3",
+                    "VARIABLE RateQ 5\n-2", "LAYOUT WINDOW\n-1 -1 2 2"):
+            with self.subTest(src=src):
+                self.check(src)
+                tree, _ = self.trees(src)
+                self.assertEqual(len(tree.statements), 1)
 
 
 class SegmenterTests(unittest.TestCase):

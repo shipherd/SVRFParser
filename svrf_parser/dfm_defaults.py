@@ -3,7 +3,7 @@
 from .modifiers import QuotedScalar
 
 
-# Branch joins combine these possible destinations with bitwise OR.
+# A query combines the effective destinations on reachable branches.
 RDB_NO_FILE, RDB_FILE, RDB_NULL = 1, 2, 4
 
 PATTERNS = {

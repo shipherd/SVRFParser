@@ -256,10 +256,8 @@
         "POLYGON"
       ],
       "name": "polygon_directive",
-      "support_level": "limited",
-      "tags": [
-        "generic_semantics"
-      ]
+      "support_level": "full",
+      "tags": []
     },
     {
       "dialects": [

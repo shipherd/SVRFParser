@@ -3,6 +3,7 @@
 from . import ast, via_redundancy
 from .measurement_fields import check_interval
 from .name_syntax import layer_operand_key
+from .numeric_expression import integral_operand
 from .offgrid import layer_lookup
 from .scalar_values import constant_number, scoped_lookup
 from .transition_syntax import LEGACY, OP, arguments
@@ -104,7 +105,11 @@ def validate(v, op, scope):
                     continue
                 if role == "layer":
                     polygon(x)
-                elif c.kind in _POSITIVE or c.kind in {"ENC1","ENC2","MAXIMUM"}:
+                elif c.kind == "MAXIMUM":
+                    value = number(x)
+                    if not integral_operand(x,lookup) or value is not None and (value < 0 or not value.is_integer()):
+                        issue("maximum","RDB MAXIMUM requires a nonnegative integer or ALL",x)
+                elif c.kind in _POSITIVE or c.kind in {"ENC1","ENC2"}:
                     value = number(x)
                     if value is None:
                         continue
@@ -112,5 +117,3 @@ def validate(v, op, scope):
                         issue("dimension","Transition spacing or size must be positive",x)
                     elif c.kind in LEGACY and value < 0:
                         issue("dimension","Via enclosure cannot be negative",x)
-                    elif c.kind == "MAXIMUM" and (value < 0 or not value.is_integer()):
-                        issue("maximum","RDB MAXIMUM requires a nonnegative integer or ALL",x)

@@ -2,6 +2,8 @@
 
 from . import ast
 from .exceptions import ParseError
+from .pex_probe_file import _boundary
+from .rule_groups import closed_string
 from .tokens import LiteralBreak, Token, TokenType as T
 
 
@@ -121,6 +123,8 @@ def _check_body(p, start, end):
             begin = k
             while k < len(rows) and rows[k][1] not in _FIELDS and rows[k][1] != "}":
                 index, word, quoted = rows[k]
+                if quoted and not closed_string(word):
+                    fail(index, "has an unterminated quoted name")
                 if not quoted and (any(c in word for c in '[]{}"') or ":" in word and
                         (word == ":" or word.endswith(":") or word.split(":",1)[0].upper()+":" in _FIELDS)):
                     fail(index, "requires space-delimited fields and quoted special names")
@@ -137,46 +141,67 @@ def _check_body(p, start, end):
     if not rows: fail(end-1, "requires a control section")
 
 
+def _inline_stop(p, start):
+    # Only probe for SVRF statements inside an unclosed program. Control names
+    # may otherwise look like directives, and section headers look like rules.
+    close = p._segmenter.closing_bracket(start)
+    j, braces = start + 1, 0
+    while j != close:
+        t = p.tokens[j]
+        if t.type in {T.EOF, T.PREPROCESSOR}:
+            break
+        if t.raw == "{":
+            braces += 1
+        elif t.raw == "}":
+            if not braces:
+                break
+            braces -= 1
+        elif close is None and _boundary(p, j, field=True):
+            if t.raw not in _SECTIONS or p.tokens[p._next_non_newline_index(j+1)].raw != "{":
+                break
+        j += 1
+    return j
+
+
+def _issue(p, i, why):
+    end = i
+    while not _boundary(p, end, field=True):
+        if p.tokens[end].raw == "[":
+            end = _inline_stop(p, end)
+            if p.tokens[end].raw != "]":
+                break
+            end += 1
+        else:
+            end = p._compact_field_end(end, path=True)
+        end = p._next_non_newline_index(end)
+    t = p.tokens[i]
+    raise ParseError("PEX XACT CONTROL " + why, t.line, t.col, t, recovery_end=end, recovery_limit=end)
+
+
 def parse(p, head_end):
     start = p._cur()
     p.pos = head_end
     i = p._next_non_newline_index()
     if p._take_field_token(T.IDENT, "FILE"):
         i = p._next_non_newline_index()
-        path = p._literal_field(path=True)
+        if p.tokens[i].type == T.STRING and not closed_string(p.tokens[i].raw):
+            _issue(p, i, "has an unterminated filename")
+        path = None if _boundary(p, i, field=True) else p._literal_field(path=True)
         if path is None:
-            p._field_error("PEX XACT CONTROL FILE requires a filename", i)
+            _issue(p, i, "FILE requires a filename")
         args = ["FILE", p._finish_node(ast.StringLiteral(str(path)), i)]
     elif p.tokens[i].raw == "[":
-        j, depth, braces = i+1, 1, 0
-        while j < p.length:
-            t = p.tokens[j]
-            if t.type in {T.EOF, T.PREPROCESSOR}:
-                break
-            if depth == 1 and (t.raw == "}" and not braces or
-                    p.tokens[j-1].type == T.NEWLINE and t.type == T.IDENT and
-                    t.value not in _SECTIONS and
-                    (p._field_definition(j) or not braces and p._starts_line_statement_at(j))):
-                break
-            if t.type == T.SYMBOL:
-                if t.raw == "[": depth += 1
-                elif t.raw == "]": depth -= 1
-                elif t.raw == "{": braces += 1
-                elif t.raw == "}" and braces: braces -= 1
-            j += 1
-            if not depth:
-                break
-        if depth:
-            token = p.tokens[j]
-            raise ParseError("PEX XACT CONTROL requires ]", token.line, token.col, token,
-                             recovery_end=j, recovery_limit=j)
+        j = _inline_stop(p, i)
+        if p.tokens[j].raw != "]":
+            _issue(p, j, "requires ]")
+        j += 1
         p.pos = j
         text = p._verbatim_tokens(i,j)
         _check_body(p,i,j)
         args = [p._finish_node(ast.OperationClause(text), i)]
     else:
-        p._field_error("PEX XACT CONTROL requires FILE or [", i)
+        _issue(p, i, "requires FILE or [")
     j = p._next_non_newline_index()
-    if p.tokens[j].raw == "[" or p.tokens[j].type == T.IDENT and p.tokens[j].value == "FILE" and not p._field_definition(j):
-        p._field_error("PEX XACT CONTROL accepts only one control source", j)
+    if not _boundary(p, j):
+        _issue(p, j, "accepts only one control source")
     return ast.Directive(["PEX", "XACT", "CONTROL"], args, **p._loc(start))

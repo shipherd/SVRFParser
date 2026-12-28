@@ -4,6 +4,25 @@ from itertools import product
 from svrf_parser import ast, parse, parse_with_diagnostics, validate_svrf
 from svrf_parser.exceptions import ParseError
 from svrf_parser.printer import SvrfPrinter
+from tests.parser_checks import CrossParserChecks
+
+
+class StandaloneOperationTests(CrossParserChecks):
+    def test_operation_head_takes_precedence_over_drc_family(self):
+        setup = "LAYER TapQ 1\nLAYER WellQ 2\n"
+        op = "DRC EXECUTE LUP_GROW TapQ WellQ D 1 WELL_STEP 2 RX1 3 RY1 4"
+        for default, extra in (("", " DRCGRID 0.1"), ("VARIABLE DRCGRID 0.1\n", "")):
+            with self.subTest(default=default):
+                src = setup + default + op + extra + "\nDRC CELL NAME NO"
+                self.check(src)
+                tree, _ = self.trees(src)
+                grow, directive = tree.statements[-2:]
+                self.assertIsInstance(grow, ast.DRCOp)
+                self.assertEqual(grow.op, "DRC EXECUTE LUP_GROW")
+                self.assertIsInstance(directive, ast.Directive)
+        self.check(setup + op, "semantic.drc.missing_modifier", op)
+        self.check(setup + op + " DRCGRID", "validation.parse_error")
+        self.check(setup + op + " DRCGRID 0", "semantic.drc.geometry_value", "0")
 
 
 class OperationContinuationTests(unittest.TestCase):

@@ -92,6 +92,42 @@ class RdbDefTests(unittest.TestCase):
                     self.assertNotIsInstance(after, ast.ErrorNode)
                     self.assertEqual(tree.statements[-1].name, "NEXT")
 
+    def test_orphan_suboptions_cannot_become_statements(self):
+        for tail in ("CELLNAME CellX", "PREFIX Inst", "MASKSHIFT 01", "VIAPREFIX Local"):
+            for sep in (" ", "\n", "\r\n/* split */\r\n"):
+                with self.subTest(tail=tail, sep=sep):
+                    src = deck("LAYERMAP Out FILL A" + sep + tail + "\nCOPY A")
+                    with self.assertRaises(ParseError):
+                        parse(src, strict=True)
+                    tree, ds = parse_with_diagnostics(src)
+                    self.assertEqual([d.code for d in ds], ["parser.parse_error"])
+                    broken, after = tree.statements[-1].body
+                    self.assertIsInstance(broken, ast.ErrorNode)
+                    self.assertTrue(broken.source_text.endswith(tail))
+                    self.assertEqual(after.op, "COPY")
+
+        src = deck("LAYERMAP Out FILL A\nPREFIX = A") + "\nVIAPREFIX { COPY A }"
+        tree = parse(src, strict=True)
+        self.assertEqual(tree.statements[-2].body[1].name, "PREFIX")
+        self.assertEqual(tree.statements[-1].name, "VIAPREFIX")
+
+        src = "LAYER PREFIX 5\n" + deck("LAYERMAP Out FILL A\nPREFIX AND B")
+        op, after = parse(src, strict=True).statements[-1].body
+        self.assertEqual((op.op, after.op, after.left.name), ("DFM RDB DEF", "AND", "PREFIX"))
+        self.assertFalse(validate_svrf(src, strict=True, follow_includes=False).diagnostics)
+
+    def test_recovery_keeps_wrapped_map_fields_but_not_a_net_operation(self):
+        for row in ("LAYERMAP\nCut NET:VIA_CUT A", "LAYERMAP Out\nNET:ROUTING A",
+                    "LAYERMAP Out\nNET\n: VIA_CUT:013 A", "VIASTACK Bot\nCut Top"):
+            with self.subTest(row=row):
+                src = deck('DEFMODE bad\n' + row + '\nNET A "signal"\nCOPY A')
+                tree, ds = parse_with_diagnostics(src)
+                self.assertEqual([d.code for d in ds], ["parser.parse_error"])
+                broken, net, after = tree.statements[-1].body
+                self.assertIsInstance(broken, ast.ErrorNode)
+                self.assertTrue(broken.source_text.endswith(row))
+                self.assertEqual((net.op, after.op), ("NET", "COPY"))
+
     def test_semantic_constraints_and_diagnostic_spans(self):
         for options, code, where in (
                 ("ARRAYVIASPACING Out 0", "option_conflict", "ARRAYVIASPACING Out 0"),

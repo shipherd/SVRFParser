@@ -7,6 +7,8 @@ from .directive_contract import DIRECTIVE_CONTRACT_REGISTRY
 DIRECTIVE_MIN_ARGUMENTS = {
     ("DRC",): 1,
     ("DFM",): 1,
+    ("DFM", "FUNCTION"): 1,
+    ("RESISTANCE", "CONNECTION"): 3,
     ("ERC",): 1,
     ("DRC", "INCREMENTAL", "CONNECT"): 1,
     ("LAYOUT", "PATH"): 1,
@@ -24,7 +26,6 @@ DIRECTIVE_MIN_ARGUMENTS = {
     ("LVS", "REPORT", "OPTION"): 1,
     ("LVS", "SOFTCHK"): 1,
     ("LVS", "SPICE", "MULTIPLIER", "NAME"): 1,
-    ("LVS", "SPICE", "STRICT"): 1,
     ("PEX",): 1,
     ("PEX", "NETLIST"): 1,
     ("SOURCE", "PATH"): 1,
@@ -33,25 +34,23 @@ DIRECTIVE_MIN_ARGUMENTS = {
     ("DRC", "RESULTS", "DATABASE", "PRECISION"): 1,
     ("DRC", "SUMMARY", "REPORT"): 1,
     ("DRC", "MAGNIFY", "RESULTS"): 1,
-    ("DRC", "MAGNIFY", "DENSITY"): 1,
-    ("DRC", "MAGNIFY", "NAR"): 1,
     ("ERC", "MAXIMUM", "RESULTS"): 1,
     ("ERC", "RESULTS", "DATABASE"): 1,
     ("ERC", "SUMMARY", "REPORT"): 1,
     ("TITLE",): 1,
     ("PRECISION",): 1,
-    ("RESOLUTION",): 1,
+    ("LAYOUT", "PRECISION"): 1,
 }
 
 DIRECTIVE_ALLOWED_ARGUMENT_COUNTS = {
     ("LAYER", "DIRECTORY"): frozenset({1}),
     ("PRECISION",): frozenset({1, 2}),
+    ("LAYOUT", "PRECISION"): frozenset({1, 2}),
+    ("DRC", "RESULTS", "DATABASE", "PRECISION"): frozenset({1, 2}),
     ("DRC", "INCREMENTAL", "CONNECT", "NO"): frozenset({0}),
     ("DRC", "INCREMENTAL", "CONNECT", "YES"): frozenset({0}),
     ("DRC", "KEEP", "EMPTY", "NO"): frozenset({0}),
     ("DRC", "KEEP", "EMPTY", "YES"): frozenset({0}),
-    ("DRC", "MAGNIFY", "DENSITY"): frozenset({1}),
-    ("DRC", "MAGNIFY", "NAR"): frozenset({1}),
     ("DRC", "MAXIMUM", "RESULTS", "ALL"): frozenset({0}),
     ("DRC", "MAXIMUM", "RESULTS", "NAR"): frozenset({1}),
     ("DRC", "MAXIMUM", "RESULTS", "NAR", "ALL"): frozenset({0}),
@@ -67,7 +66,6 @@ DIRECTIVE_ALLOWED_ARGUMENT_COUNTS = {
     ("LVS", "SOFTCHK"): frozenset({1, 2, 3}),
     ("LVS", "SPICE", "PREFER", "PINS", "YES"): frozenset({0}),
     ("LVS", "SPICE", "REPLICATE", "DEVICES", "YES"): frozenset({0}),
-    ("LVS", "SPICE", "STRICT"): frozenset({2}),
     ("PEX", "REPORT", "DISTRIBUTED", "NONE"): frozenset({0}),
     ("PEX", "REPORT", "LUMPED", "NONE"): frozenset({0}),
 }
@@ -88,34 +86,4 @@ LVS_RECOGNIZE_GATES_TOLERANCE_CONTRACT = _directive_contract(
 LVS_IGNORE_PORTS_CONTRACT = _directive_contract(("LVS", "IGNORE", "PORTS"))
 LVS_REPORT_OPTION_CONTRACT = _directive_contract(("LVS", "REPORT", "OPTION"))
 LVS_SOFTCHK_CONTRACT = _directive_contract(("LVS", "SOFTCHK"))
-LVS_SPICE_STRICT_CONTRACT = _directive_contract(("LVS", "SPICE", "STRICT"))
 DRC_INCREMENTAL_CONNECT_CONTRACT = _directive_contract(("DRC", "INCREMENTAL", "CONNECT"))
-PEX_REPORT_NETSUMMARY_CONTRACT = _directive_contract(("PEX", "REPORT", "NETSUMMARY"))
-PEX_REPORT_POINT2POINT_CONTRACT = _directive_contract(("PEX", "REPORT", "POINT2POINT"))
-PEX_NETLIST_MUTUAL_RESISTANCE_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "MUTUAL", "RESISTANCE")
-)
-PEX_NETLIST_VIRTUAL_CONNECT_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "VIRTUAL", "CONNECT")
-)
-PEX_NETLIST_GROUNDNET_GLOBAL_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "GROUNDNET", "GLOBAL")
-)
-PEX_NETLIST_NOXREF_NET_NAMES_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "NOXREF", "NET", "NAMES")
-)
-PEX_NETLIST_LPE_IGNORE_IDEALNET_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "LPE", "IGNORE", "IDEALNET")
-)
-PEX_NETLIST_CREATE_SMASHED_DEVICE_NAMES_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "CREATE", "SMASHED", "DEVICE", "NAMES")
-)
-PEX_NETLIST_EXPORT_PORTS_CONTRACT = _directive_contract(("PEX", "NETLIST", "EXPORT", "PORTS"))
-PEX_NETLIST_UPPERCASE_CONTRACT = _directive_contract(("PEX", "NETLIST", "UPPERCASE"))
-PEX_NETLIST_CONNECTION_SECTION_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "CONNECTION", "SECTION")
-)
-PEX_NETLIST_UNSHORT_DEVICE_PINS_CONTRACT = _directive_contract(
-    ("PEX", "NETLIST", "UNSHORT", "DEVICE", "PINS")
-)
-PEX_NETLIST_LINEWRAP_CONTRACT = _directive_contract(("PEX", "NETLIST", "LINEWRAP"))

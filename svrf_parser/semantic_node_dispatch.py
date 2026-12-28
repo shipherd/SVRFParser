@@ -4,21 +4,23 @@ from __future__ import annotations
 
 from . import ast, layout_cell_lists, layout_exceptions, layout_preservation, layout_windows, net_ratio, result_magnification, rule_groups
 from . import layer_map, layout_inputs, pin_reports, report_warnings, result_limits, result_reporting, results_database, rule_selection
-from . import virtual_connect
+from . import device_layers, layout_edits, lvs_devices, lvs_reduce, typed_directives, text_controls, virtual_connect
 from .boolean_geometry import validate_and
-from .command_dictionary import match_words
+from .command_dictionary import RECOVERY_COMMANDS, SINGLE_SETTINGS, match_words, valid_quoted_operand
 from .density import validate_fields as validate_density_fields
 from .dfm_select import OP as SELECT_SECONDARY, validate_select
 from .dfm_histogram import OP as HISTOGRAM, validate_histogram
-from . import array_region, critical_area, dfm_analyze, dfm_copy, dfm_pitch, directional_grid, offgrid, path_check, text_selection, via_redundancy
-from . import dfm_property, dfm_read, dfm_size, dfm_wrap, polygon_merge_state, transition_checks
-from .scalar_values import remember_variable, shadow_property_terminals
+from . import array_region, critical_area, dfm_analyze, dfm_copy, dfm_or, dfm_pitch, directional_grid, offgrid, path_check, text_selection, via_redundancy
+from . import dfm_geometry, dfm_property, dfm_read, dfm_size, dfm_wrap, polygon_merge_state, transition_checks
+from .numeric_expression import constant_number
+from .scalar_values import remember_variable, scoped_lookup, shadow_property_terminals
 from .geometry_measure import validate_align, validate_cog, validate_convex
 from . import layout_extents, transforms
-from . import dfm_edge_geometry
+from . import dfm_edge_geometry, edge_selection
+from . import dfm_or_edge, dfm_partition, dfm_polygon_edits, dfm_shift
 from . import dimensional_operands, directional_sizing, extents, neighbor, single_layer_selection, width_selection
 from .sizing import validate_size
-from . import rectangles
+from . import dfm_fill, dfm_random, dfm_rectangles, dfm_space, rectangles, rectangle_enclosure
 from .measurement_table import validate_grow, validate_measurement
 from .dfm_voltage import OPS as VOLTAGE_OPS, validate_voltage
 from .dfm_defaults import matches_defaults
@@ -35,6 +37,7 @@ from .semantic_drc_rules import (
     DRCOP_MIN_CONSTRAINTS,
     DRCOP_MIN_MODIFIERS,
     DRCOP_MIN_OPERANDS,
+    DRCOP_MAX_OPERANDS,
     WITH_OPS,
 )
 from .semantic_symbols import (
@@ -87,6 +90,27 @@ def _validate_cell_filters(validator, node):
             validator.error("semantic.cell.filter_conflict", problem, m)
 
 
+def _expand_edge_fields(validator, node):
+    # BY alone covers both sides; EXTEND BY only changes the endpoints.
+    used = 0
+    direction = 3
+    for field in node.modifiers:
+        if isinstance(field, str):
+            direction = {"INSIDE": 1, "OUTSIDE": 2, "EXTEND": 0}.get(field, 3)
+        elif isinstance(field, tuple) and field[0] in ("BY", "BY FACTOR"):
+            if used & direction:
+                validator.error("semantic.expand_edge.direction", "Repeated expansion direction", node)
+                return
+            used |= direction
+            if direction:
+                amount = constant_number(field[1])
+                if amount is not None and amount < 0:
+                    validator.error("semantic.expand_edge.distance", "Expected a nonnegative expansion", field[1])
+            direction = 3
+    if not used:
+        validator.error("semantic.drc.missing_modifier", "EXPAND EDGE requires an expansion amount", node)
+
+
 def validate_semantic_node(validator, node, scope, pending):
     """Validate one AST node by dispatching to the appropriate semantic rule."""
 
@@ -95,10 +119,14 @@ def validate_semantic_node(validator, node, scope, pending):
     if isinstance(node, ast.PexThickness):
         record_thickness(validator, node, scope)
         return
+    if isinstance(node, ast.UnaryOp) and node.op == "NOT":
+        validator._validate_value(node, scope, context="layer")
+        return
     if (isinstance(node, (ast.VoltageLayer, ast.VoltageParameters, ast.VoltageOption, ast.GeometryOption, ast.DensityDimensions, ast.SizeRestriction))
             or isinstance(node, ast.ConstrainedExpr) and isinstance(node.expr, ast.UnaryOp) and node.expr.op == "ANGLE"
             or isinstance(node, ast.UnaryOp) and node.op in {"ANGLE", "PUSH", "COPY"}
-            or isinstance(node, ast.BinaryOp) and node.op == "STAMP"):
+            or isinstance(node, ast.ConstrainedExpr) and isinstance(node.expr, ast.BinaryOp) and node.expr.op in edge_selection.MODES
+            or isinstance(node, ast.BinaryOp) and (node.op == "STAMP" or node.op in edge_selection.MODES)):
         validator._validate_value(node, scope)
         return
 
@@ -111,7 +139,7 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.Define):
-        if not node.name:
+        if not node.name or node.name == "$":
             validator.error("semantic.define.missing_name", "Missing #DEFINE name", node)
         else:
             scope.define_preprocessor(node.name)
@@ -121,7 +149,7 @@ def validate_semantic_node(validator, node, scope, pending):
     if isinstance(node, ast.IfDef):
         if isinstance(node, ast.GridDirectionChoice):
             directional_grid.validate_choice(validator, node, scope)
-        if not node.name:
+        if not node.name or node.name == "$":
             validator.error(
                 "semantic.ifdef.missing_name",
                 "Missing preprocessor symbol name",
@@ -155,16 +183,42 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.DfmSpec):
+        if node.kind == "RANDOM" and node.variant == "SPOT FAULT":
+            dfm_random.validate(validator, node, scope)
+            return
         if node.kind == "PATTERN MATCH":
             scope.pattern_maps.add(_normalized_scope_name(node.name))
         elif node.kind == "VIA" and node.variant in {"REDUNDANCY", "REDUNDANCY COUNT"}:
             via_redundancy.record(validator, node, scope, definition=True)
         else:
             validate_fill_shape(validator, node)
+            if node.kind == "FILL" and node.variant in {"", "SHAPE"}:
+                dfm_fill.record(validator, node, scope)
             scope.define_placeholder(node.name)
             if node.kind == "VIA" and not node.variant:
                 via_redundancy.record_transition(validator, node.name, None, scope)
-        validator._validate_value(node.arguments, scope)
+        if node.kind == "OPTIMIZE" and node.variant == "DATA":
+            for clause in node.body:
+                if not isinstance(clause, ast.DfmClause) or clause.keywords not in (["WINDOW"], ["STEP"]):
+                    continue
+                # BACKUP and SMOOTH are trailing options in this clause, not dimensions.
+                count = 0
+                for field in clause.arguments:
+                    if isinstance(field, ast.LayerRef) and field.name in {"BACKUP", "SMOOTH"}:
+                        break
+                    count += 1
+                if count not in (1, 2):
+                    validator.error("semantic.directive.argument_shape", "Expected one or two dimensions",
+                                    clause.arguments[2] if count > 2 else clause)
+            # Only the density expression sees the implicit optimizable layer.
+            formula_scope = scope.child()
+            formula_scope.define_layer("_FILL_")
+            for arg in node.arguments:
+                if isinstance(arg, ast.Constraint) and isinstance(arg.value, ast.StringLiteral):
+                    continue  # A quoted bound is a polygon property, not a scalar variable.
+                validator._validate_value(arg, formula_scope if isinstance(arg, ast.BracketExpr) else scope)
+        else:
+            validator._validate_value(node.arguments, scope)
         validator._push_statement_tasks(pending, node.body, scope)
         return
 
@@ -173,6 +227,8 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.PercLoad):
+        validator.has_perc_pattern = True
+        validator.typed_families.add(typed_directives.perc_groups)
         validator._push_statement_tasks(pending, node.body, scope)
         return
 
@@ -212,7 +268,7 @@ def validate_semantic_node(validator, node, scope, pending):
             return  # A raw layout layer number does not need a named LAYER declaration.
         name = target.name if isinstance(target, ast.LayerRef) else target.value
         if (not (name.isascii() and name.isdigit()) and not scope.knows_layer_like(name)
-                and not validator._warn_conditional_symbol(("layers", "groups"), name, target, scope)):
+                and not validator._warn_conditional_symbol(("layers",), name, target, scope)):
             validator.warning("semantic.dfm.unknown_layout_layer", f"Unknown mapped layout layer {name}", target,
                               metadata={"symbol": name})
         return
@@ -220,6 +276,37 @@ def validate_semantic_node(validator, node, scope, pending):
     if isinstance(node, ast.Directive):
         before = len(validator.diagnostics)
         keyword_tuple = tuple(node.keywords)
+        if keyword_tuple == ("LVS", "GROUND", "NAME"):
+            scope.define_placeholder("LVS_GROUND_NAME")
+        elif keyword_tuple == ("LVS", "POWER", "NAME"):
+            scope.define_placeholder("LVS_POWER_NAME")
+        if keyword_tuple == ("PERC", "PATTERN", "PATH"):
+            validator.has_perc_pattern = True
+        if keyword_tuple in typed_directives.perc_voltage_limit.ENABLE_HEADS:
+            validator.typed_families.add(typed_directives.perc_voltage_limit)
+        if keyword_tuple[:3] == typed_directives.input_flags.PATH:
+            validator.typed_families.add(typed_directives.input_flags)
+        if family := typed_directives.family_for(keyword_tuple, node.arguments):
+            validator.typed_families.add(family)
+            family.validate(validator, node, scope)
+            return
+        if keyword_tuple in device_layers.HEADS:
+            device_layers.validate_directive(validator, node, scope)
+            return
+        if keyword_tuple in lvs_devices.HEADS:
+            validator.comparison_rules.validate(validator, node, scope)
+            return
+        if lvs_reduce.applies(keyword_tuple):
+            lvs_reduce.validate(validator, node)
+            return
+        if keyword_tuple in layout_edits.HEADS:
+            validator.layout_edits.record(validator, node, keyword_tuple, scope)
+            return
+        if keyword_tuple in layout_edits.PRIMARIES or keyword_tuple == layout_edits.RENAME_ALL:
+            validator.layout_edits.record(validator, node, keyword_tuple, scope)
+        if keyword_tuple == ("LITHO", "FILE"):
+            validator.litho.declare(validator, node, scope)
+            return
         if keyword_tuple in virtual_connect.HEADS:
             from .configuration_macros import depends_on_formals
             if not depends_on_formals(node, scope.macro_owner):
@@ -263,6 +350,9 @@ def validate_semantic_node(validator, node, scope, pending):
             return
         if keyword_tuple in layout_windows.HEADS:
             layout_windows.validate(validator,node,scope)
+            return
+        if keyword_tuple in text_controls.HEADS:
+            text_controls.validate(validator, node, scope)
             return
         if not scope.lexical_owners and keyword_tuple == ("#USING","REGEXP") and node.arguments == ["GROUP"]:
             validator.group_regex_paths.add(scope.branch_path)
@@ -310,9 +400,26 @@ def validate_semantic_node(validator, node, scope, pending):
         if len(validator.diagnostics) == before:
             words = [*node.keywords, *node.arguments]
             match = match_words(words)
-            if match and len(words) - match[1] < match[0].min_args:
+            if (match and len(keyword_tuple) < match[1] < len(words) and type(words[match[1]]) is str
+                    and words[match[1]] in {":", "::"}):
+                match = None  # A qualified operand cannot complete the command head.
+            # Free-form text is neither a netlist subcommand nor a unit quantity.
+            elif (not match and (partial := RECOVERY_COMMANDS.get(keyword_tuple))
+                    and not (node.arguments and (partial.route == "prefix" and partial.name not in {"LVS NETLIST", "UNIT"}
+                                                 or partial.name == "LVS SPICE"))):
+                missing = partial.min_args and not node.arguments
+                validator.error("semantic.directive.missing_argument" if missing else "semantic.directive.invalid_value",
+                                f"Incomplete or invalid command: {partial.name}", node)
+            elif match and len(words) - match[1] < match[0].min_args:
                 validator.error("semantic.directive.missing_argument",
                                 f"{match[0].name} requires at least {match[0].min_args} argument(s)", node)
+            elif match and match[0].route == "quoted":
+                if len(words) - match[1] != 1:
+                    validator.error("semantic.directive.argument_shape", "Expected exactly one quoted string", node)
+                elif not valid_quoted_operand(match[0].name, words[-1]):
+                    message = ("Expected a quoted version like v2020.1_2.3" if match[0].name == "SVRF VERSION"
+                               else "Expected a quoted string for " + match[0].name)
+                    validator.error("semantic.directive.invalid_value", message, node.argument_site(-1))
             elif match and match[0].route == "filename":
                 if len(words) - match[1] != 1:
                     validator.error("semantic.directive.argument_shape","Expected exactly one filename",node)
@@ -322,9 +429,8 @@ def validate_semantic_node(validator, node, scope, pending):
                 changes = []
                 if not matches_defaults(words[match[1]:], file_changes=changes):
                     validator.error("semantic.directive.invalid_value", "Invalid options for DFM DEFAULTS", node)
-                elif changes:
-                    target, state = changes[-1]
-                    scope.rdb_defaults = (*scope.rdb_defaults[:target], state, *scope.rdb_defaults[target+1:])
+                else:
+                    validator.layout_outputs.update(validator, scope, words[match[1]:], changes)
             if match and match[0].forms is not None:
                 cmd, end = match
                 args = tuple(w.upper() if type(w) is str else None for w in words[end:])
@@ -332,10 +438,8 @@ def validate_semantic_node(validator, node, scope, pending):
                     code = ("missing_argument" if not args else
                             "argument_shape" if not any(len(f) == len(args) for f in cmd.forms) else "invalid_value")
                     validator.error("semantic.directive." + code, f"Invalid arguments for {cmd.name}", node)
-        if keyword_tuple == ("LVS", "GROUND", "NAME"):
-            scope.define_placeholder("LVS_GROUND_NAME")
-        elif keyword_tuple == ("LVS", "POWER", "NAME"):
-            scope.define_placeholder("LVS_POWER_NAME")
+            if match and match[0].name in SINGLE_SETTINGS and len(validator.diagnostics) == before:
+                validator.single_settings[id(node)] = match[0].name
         if node.property_block is not None:
             validator._validate_value(node.property_block, scope.child())
         return
@@ -361,7 +465,7 @@ def validate_semantic_node(validator, node, scope, pending):
                 node,
             )
         else:
-            validator._validate_value(node.expression, scope)
+            validator.assignment_cycles.validate(validator, node, scope)
         polygon_merge_state.remember(validator,node,scope)
         offgrid.remember_layer(validator, node, scope)
         scope.define_layer(node.name)
@@ -399,6 +503,7 @@ def validate_semantic_node(validator, node, scope, pending):
         scope.define_rule(node.name)
         rule_scope = scope.child(owner=node)
         rule_scope.in_rule = True
+        validator.assignment_cycles.rule_owners.add(id(node))
         prepare_local_layers(rule_scope, node.body)
         validator._validate_value(node.comments, rule_scope)
         validator._push_statement_tasks(pending, node.body, rule_scope)
@@ -481,6 +586,8 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.Device):
+        if validator.expression_contexts and validator.expression_contexts.has_device_layer:
+            validator.has_extraction = True
         if (
             node.device_name == "LAYER"
             and not node.seed_layer
@@ -504,31 +611,39 @@ def validate_semantic_node(validator, node, scope, pending):
             validator._warn_unknown_layer(
                 "semantic.device.unknown_seed_layer",
                 node.seed_layer,
-                node,
+                node.layer_site("seed_layer"),
                 scope,
             )
+        for i, pin in enumerate(node.pins):
+            if isinstance(pin, tuple) and pin:
+                validator._warn_unknown_layer("semantic.device.unknown_pin_layer", pin[0], node.layer_site("pins", i), scope)
         cmacro_arg_names = {
             _normalized_scope_name(argument)
             for argument in node.cmacro_args
             if isinstance(argument, str)
         }
-        for aux in node.aux_layers:
+        for i, aux in enumerate(node.aux_layers):
             if isinstance(aux, str) and not aux.startswith("["):
                 if _normalized_scope_name(aux) in cmacro_arg_names:
                     continue
                 validator._warn_unknown_layer(
                     "semantic.device.unknown_aux_layer",
                     aux,
-                    node,
+                    node.layer_site("aux_layers", i),
                     scope,
                 )
             else:
                 validator._validate_value(aux, scope)
-        for layer in ([node.text_model_layer] if node.text_model_layer else []) + node.text_property_layers:
-            validator._warn_unknown_layer("semantic.device.unknown_text_layer", layer, node, scope)
+        if node.text_model_layer:
+            validator._warn_unknown_layer("semantic.device.unknown_text_layer", node.text_model_layer,
+                                          node.layer_site("text_model_layer"), scope)
+        for i, layer in enumerate(node.text_property_layers):
+            validator._warn_unknown_layer("semantic.device.unknown_text_layer", layer,
+                                          node.layer_site("text_property_layers", i), scope)
         if node.signature:
-            for layer in node.signature[1]:
-                validator._warn_unknown_layer("semantic.device.unknown_signature_layer", layer, node, scope)
+            for i, layer in enumerate(node.signature[1]):
+                validator._warn_unknown_layer("semantic.device.unknown_signature_layer", layer,
+                                              node.layer_site("signature", i), scope)
         if not node.pins and node.cmacro is None:
             validator.warning(
                 "semantic.device.no_pins",
@@ -537,6 +652,37 @@ def validate_semantic_node(validator, node, scope, pending):
             )
         if node.cmacro:
             validator._validate_macro_reference(node.cmacro, node, scope, device=True)
+        for layer in node.annotation_layers:
+            validator._warn_unknown_layer("semantic.device.unknown_annotation_layer", layer.name, layer, scope)
+        if isinstance(node.property_specification, ast.DeviceParameters):
+            spec = node.property_specification
+            element = (node.device_type or node.device_name or "").upper()
+            if not (scope.macro_owner and element in scope.macro_owner.params):
+                if element not in {"C", "D", "R", "MN", "MP", "MD", "ME"}:
+                    validator.error("semantic.device.parameter_type", "This device has no numeric parameter set", spec)
+                elif element != "D":
+                    limit = 2 if element == "C" else 1
+                    if len(spec.values) > limit:
+                        validator.error("semantic.device.parameter_count", "Too many numeric device parameters", spec.values[limit])
+            validator._validate_value(spec.values, scope, context="scalar")
+        if node.programs:
+            inputs = scope.child(owner=node)
+            for pin in node.pins:
+                if isinstance(pin, tuple) and len(pin) == 2 and pin[1]:
+                    inputs.define_placeholder(pin[1])
+            primary = node.property_specification
+            if node.annotation_program is not None:
+                # Only declared properties cross the boundary, not local calculations.
+                annotation = inputs.child()
+                for layer in node.annotation_layers:
+                    annotation.define_placeholder(layer.name)
+                if isinstance(primary, ast.PropertyBlock):
+                    for name in primary.properties:
+                        annotation.define_placeholder(name)
+                    prepare_local_layers(annotation, primary.body, declarations_only=True)
+                pending.append(("node", (node.annotation_program, annotation)))
+            if isinstance(primary, ast.PropertyBlock):
+                pending.append(("node", (primary, inputs)))
         return
 
     if isinstance(node, ast.DMacro):
@@ -554,6 +700,7 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.MacroCall):
+        validator.assignment_cycles.call(node, scope)
         if node.kind == "FMACRO":
             validator.fmacro_calls.append((node, scope.branch_path))
         validator._validate_macro_reference(node.name, node, scope)
@@ -561,6 +708,12 @@ def validate_semantic_node(validator, node, scope, pending):
 
     if isinstance(node, ast.PropertyBlock):
         property_scope = scope.child(owner=node)
+        if len({name.upper() for name in node.properties}) < len(node.properties):
+            validator.error("semantic.device.duplicate_property", "Duplicate name in PROPERTY list", node)
+        for control in node.controls:
+            if isinstance(control, ast.DeviceSelect):
+                for layer in control.layers:
+                    validator._warn_unknown_layer("semantic.device.unknown_selection_layer", layer.name, layer, scope)
         for name in node.properties:
             property_scope.define_placeholder(name)
         prepare_local_layers(property_scope, node.body)
@@ -577,6 +730,9 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.DRCOp):
+        if node.op == device_layers.OP and node.modifiers:
+            device_layers.validate_operation(validator, node, scope, pending)
+            return
         if node.op == directional_grid.OP:
             directional_grid.validate(validator, node, scope)
         if node.op == "OFFGRID":
@@ -585,18 +741,24 @@ def validate_semantic_node(validator, node, scope, pending):
             validate_size(validator, node, scope)
         if node.op == dfm_size.OP:
             dfm_size.validate(validator, node, scope)
+        if node.op in dfm_geometry.OPS:
+            dfm_geometry.validate(validator, node, scope)
         if node.op in directional_sizing.OPS:
             directional_sizing.validate(validator, node, scope)
         if node.op == "EXTENTS":
             extents.validate(validator, node, scope)
         if node.op in width_selection.OPS:
             width_selection.validate(validator, node, scope)
+        if node.op in edge_selection.MODES:
+            edge_selection.validate_layers(validator, node, scope)
+            if node.op in edge_selection.COUNT:
+                edge_selection.validate_bounds(validator, node.constraints, scope)
         if node.op in single_layer_selection.OPS:
             single_layer_selection.validate(validator, node, scope)
         if node.op in neighbor.OPS:
             neighbor.validate(validator, node, scope)
         if node.op == HISTOGRAM:
-            validate_histogram(validator, node)
+            validate_histogram(validator, node, scope)
         if node.op == critical_area.OP:
             critical_area.validate(validator,node)
         if node.op == dfm_analyze.OP:
@@ -607,8 +769,32 @@ def validate_semantic_node(validator, node, scope, pending):
             dfm_property.validate_virtual_inputs(validator,node,scope)
         if node.op == rectangles.FILL:
             rectangles.validate_fill(validator,node,scope)
+        if node.op == dfm_rectangles.RECTANGLES:
+            dfm_rectangles.validate(validator, node, scope)
+        if node.op == rectangle_enclosure.OP:
+            rectangle_enclosure.validate(validator, node, scope)
+        if node.op == dfm_space.OP:
+            dfm_space.validate(validator, node, scope)
+        if node.op == dfm_fill.OP:
+            dfm_fill.validate(validator, node, scope)
+        if node.op == dfm_random.OP:
+            dfm_random.validate_caf(validator, node, scope)
+        if node.op == "DFM EXTEND" and node.operands:
+            via_redundancy.record_extend(validator, node, scope)
+        if node.op in dfm_polygon_edits.OPS:
+            dfm_polygon_edits.validate(validator, node, scope)
+        if node.op == dfm_partition.OP:
+            dfm_partition.validate(validator, node, scope)
+        if node.op == dfm_or_edge.OP:
+            dfm_or_edge.validate(validator, node, scope)
+        if node.op == dfm_shift.OP:
+            dfm_shift.validate(validator, node, scope)
+        if node.op == "DFM CONTOUR" and len(node.operands) == 2:
+            via_redundancy.record_contour(validator, node, scope)
         if node.op == dfm_copy.OP:
             offgrid.copy_kind(validator, scope, node, validator.error)
+        if node.op == dfm_or.OP:
+            dfm_or.result_kind(validator, scope, node, report=True)
         if node.op in via_redundancy.OPS:
             via_redundancy.validate(validator, node, scope)
         if node.op == array_region.OP:
@@ -629,7 +815,15 @@ def validate_semantic_node(validator, node, scope, pending):
         if node.op in rectangles.OPS or node.op in rectangles.ENCLOSE_OPS:
             rectangles.validate_rectangle(validator, node)
         if node.op in net_ratio.OPS:
-            net_ratio.validate_ratio(validator, node, scope.macro_owner is not None)
+            net_ratio.validate_ratio(validator, node, scope)
+        if node.op == "NET AREA":
+            if len(node.operands) > 1:
+                validator.error("semantic.net_area.arity", "NET AREA takes one layer", node.operands[1])
+            lookup = scoped_lookup(validator.scalar_values, scope, validator.symbol_table.guards)
+            for bound in node.constraints:
+                value = constant_number(bound.value, lookup=lookup)
+                if value is not None and value < 0:
+                    validator.error("semantic.net_area.range", "Expected a nonnegative net area", bound.value)
         if node.op in dimensional_operands.OPS:
             dimensional_operands.validate(validator, node)
         if node.op == SELECT_SECONDARY:
@@ -651,10 +845,10 @@ def validate_semantic_node(validator, node, scope, pending):
             validate_cog(validator, node)
         if node.op == "CONVEX EDGE":
             validate_convex(validator, node)
-        if node.op == "DENSITY":
-            validate_density_fields(validator, node)
+        if node.op in {"DENSITY", "DENSITY CONVOLVE"}:
+            validate_density_fields(validator, node, scope=scope)
         if node.op == "AND":
-            validate_and(validator, node)
+            validate_and(validator, node, scope)
         if node.op in {"INSIDE CELL", "NOT INSIDE CELL"}:
             _validate_cell_filters(validator, node)
         if node.modifiers and isinstance(node.modifiers[0], (ast.RdbDestination, ast.RdbLayoutChoice)):
@@ -691,6 +885,21 @@ def validate_semantic_node(validator, node, scope, pending):
                 f"{node.op} requires at least {min_operands} operand(s)",
                 node,
             )
+        maximum = DRCOP_MAX_OPERANDS.get(node.op)
+        if maximum is not None and len(node.operands) > maximum:
+            validator.error(
+                f"semantic.{node.op.lower().replace(' ', '_')}.arity",
+                f"{node.op} takes at most {maximum} operands",
+                node.operands[maximum],
+            )
+        if node.operands and node.op == "EXPAND EDGE":
+            _expand_edge_fields(validator, node)
+        if node.operands and node.op == "DFM NARAC":
+            if not node.modifiers:
+                validator.error("semantic.drc.missing_modifier", "DFM NARAC requires BY property", node)
+            elif (len(node.modifiers) != 1 or not isinstance(node.modifiers[0], tuple)
+                  or node.modifiers[0][0] != "BY"):
+                validator.error("semantic.dfm.narac_property", "Expected a single BY property", node)
         min_constraints = DRCOP_MIN_CONSTRAINTS.get(node.op)
         if min_constraints is not None and len(node.constraints) < min_constraints:
             validator.error(
@@ -728,7 +937,8 @@ def validate_semantic_node(validator, node, scope, pending):
         validator._validate_value(node.constraints, op_scope)
         modifier_context = "scalar" if contract and contract.positive_scalar_groups else "generic"
         for modifier in node.modifier_nodes:
-            role = "ratio_value" if node.op in net_ratio.OPS and isinstance(modifier.value, ast.BracketExpr) else modifier_context
+            formula = isinstance(modifier.value, ast.BracketExpr) and (node.op in {"DENSITY", "DENSITY CONVOLVE"} or node.op in net_ratio.OPS)
+            role = "measurement_value" if formula else modifier_context
             validator._validate_value(modifier, op_scope, context=role)
         return
 

@@ -181,14 +181,7 @@ DIRECTIVE_DIALECT_PROFILES = (
     _directive_entry("lvs_root", ("LVS",), ("LVS",), "directive_root"),
     _directive_entry("pex_root", ("PEX",), ("PEX",), "directive_root"),
     _directive_entry("dfm_root", ("DFM",), ("DFM",), "directive_root"),
-    _directive_entry(
-        "polygon_directive",
-        ("POLYGON",),
-        ("DRC",),
-        "region_definition",
-        support_level="limited",
-        tags=("generic_semantics",),
-    ),
+    _directive_entry("polygon_directive", ("POLYGON",), ("DRC",), "region_definition"),
     _directive_entry(
         "rdb_directive",
         ("RDB",),
@@ -322,16 +315,17 @@ def iter_program_profile_matches(program):
 
 
 def analyze_program_dialects(program):
-    if program is None:
-        return ProgramDialectProfile((), (), (), (), {}, {})
+    return profile_from_matches(iter_program_profile_matches(program))
 
+
+def profile_from_matches(matches):
     feature_counts = Counter()
     dialect_counts = Counter()
     families = set()
     tags = set()
     limited_support = set()
 
-    for entry, _node in iter_program_profile_matches(program):
+    for entry, _node in matches:
         _record_feature(entry, feature_counts, dialect_counts, families, tags, limited_support)
 
     return ProgramDialectProfile(

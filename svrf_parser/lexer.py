@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .ascii_format import ascii_marker
-from .pex_syntax import thickness_span
+from .bracket_syntax import litho_body_span, postprocess_span, thickness_span
 from .exceptions import LexerError
 from .keywords import _KEYWORD_ALIASES
 from .tokens import Token, TokenType, number_value
@@ -28,6 +28,10 @@ _TOKEN_RE = re.compile(
     """,
     re.VERBOSE | re.DOTALL,
 )
+
+# A backtracked numeric prefix may be part of a name. Require something
+# other than digits, periods and exponent markers before treating it as one.
+_NUMERIC_NAME = re.compile(r"[0-9]+(?:\.+[0-9]*)?(?:[Ee][0-9]*)?[A-DF-Za-df-z_][A-Za-z0-9_.]*\??")
 
 _ESCAPE_MAP = {
     "n": "\n",
@@ -58,6 +62,36 @@ def tvf_body_span(text, start, end):
 
 
 _STRING_SPECIAL = {'"': re.compile(r'["\\\r\n]'), "'": re.compile(r"['\\\r\n]")}
+
+
+def _text_attribute(tokens):
+    # LAYOUT PROPERTY TEXT requires a number; retain its trailing-field span.
+    previous = (t for t in reversed(tokens) if t.type != TT.NEWLINE)
+    token = next(previous, None)
+    if token and token.raw in {"+", "-"}:
+        token = next(previous, None)
+    for word in ("TEXT", "PROPERTY", "LAYOUT"):
+        if not token or token.type != TT.IDENT or token.value != word:
+            return False
+        token = next(previous, None)
+    return True
+
+
+def _fault_separator(tokens):
+    # A single '&' is not a general SVRF operator. Look back over the
+    # first (possibly qualified) layer of EXCLUDE FAULTS BETWEEN.
+    previous = (t for t in reversed(tokens) if t.type != TT.NEWLINE)
+    token = next(previous, None)
+    while token and token.type in {TT.IDENT, TT.NUMBER, TT.STRING}:
+        token = next(previous, None)
+        if not token or token.raw not in {":", "::"}:
+            break
+        token = next(previous, None)
+    for word in ("BETWEEN", "FAULTS", "EXCLUDE"):
+        if not token or token.type != TT.IDENT or token.value != word:
+            return False
+        token = next(previous, None)
+    return True
 
 
 def encrypted_payload_end(text, start):
@@ -94,7 +128,7 @@ class Lexer:
         return self._tokens
 
     def _tokenize(self):
-        tvf = None
+        body = None
         eq_open = eq_end = 0
         ascii_depth, template = 0, None
         while self.pos < self.length:
@@ -109,15 +143,15 @@ class Lexer:
                 self._append_token(TT.FORMAT_TEXT, raw, line, col, offset, raw=raw)
                 template = None
                 continue
-            if tvf and self.pos == tvf[0]:
-                offset, end = tvf
+            if body and self.pos == body[0]:
+                offset, end, kind = body
                 if end is None:
                     raise LexerError("Unterminated TVF function block", self.line, self.col)
                 line, col = self.line, self.col
                 raw = self.text[offset:end]
                 self._advance(raw)
-                self._append_token(TT.TVF_BODY, raw, line, col, offset, raw=raw)
-                tvf = None
+                self._append_token(kind, raw, line, col, offset, raw=raw)
+                body = None
                 continue
             if ch in ('"', "'"):
                 self._scan_string(ch)
@@ -128,6 +162,11 @@ class Lexer:
                 raise LexerError("Unable to match token", self.line, self.col)
 
             kind = match.lastgroup
+            if (kind == "MISMATCH" or kind == "NUMBER" and match.end() < self.length
+                    and self.text[match.end()].isdigit()):
+                name = _NUMERIC_NAME.match(self.text, self.pos)
+                if name and (kind == "MISMATCH" or not _text_attribute(self._tokens)):
+                    match, kind = name, "IDENT"
             lexeme = match.group(0)
             line = self.line
             col = self.col
@@ -144,6 +183,8 @@ class Lexer:
                 elif kind == "SYMBOL" and lexeme in {"<", ">"} and self.text.startswith(lexeme, self.pos):
                     kind, lexeme = "OPERATOR", lexeme * 2
                     self.pos += 1
+            elif lexeme == "&" and _fault_separator(self._tokens):
+                kind = "SYMBOL"
             if kind == "NEWLINE":
                 self.line += 1
                 self.col = 1
@@ -210,10 +251,24 @@ class Lexer:
                     extent = thickness_span(self.text, start_offset, self.length)
                     if extent and extent[1] is not None:
                         eq_open, eq_end = extent
+                    elif (not start_offset or self.text[start_offset - 1] != ":") and (
+                            command := postprocess_span(self.text, start_offset, self.length)):
+                        # Keep the brackets as normal tokens, including for empty-command errors.
+                        a, b = command[0] + 1, command[1] - 1
+                        while a < b and self.text[a] in " \t\f\r\n":
+                            a += 1
+                        while b > a and self.text[b - 1] in " \t\f\r\n":
+                            b -= 1
+                        if a < b:
+                            body = (a, b, TT.SHELL_TEXT)
                 if value == "DFM" or ascii_depth and value in {"FORMAT", "END"}:
                     ascii_depth, template = ascii_marker(self.text, value, start_offset, self.length, ascii_depth)
-                if value == "TVF":
-                    tvf = tvf_body_span(self.text, start_offset, self.length)
+                if value == "TVF" and (span := tvf_body_span(self.text, start_offset, self.length)):
+                    body = (*span, TT.TVF_BODY)
+                if value == "LITHO" and (span := litho_body_span(self.text, start_offset, self.length)):
+                    # Leave unclosed bodies to statement recovery at the next definition.
+                    if span[1] is not None:
+                        body = (*span, TT.LITHO_BODY)
                 value = _KEYWORD_ALIASES.get(value, value)
                 self._append_token(
                     TT.IDENT,
@@ -232,6 +287,7 @@ class Lexer:
                 f"Unexpected character {lexeme!r}",
                 line,
                 col,
+                width=len(lexeme),
             )
 
         self._tokens.append(
@@ -281,6 +337,7 @@ class Lexer:
         start_offset = self.pos
         cursor = start_offset + 1
         parts = []
+        continuation = None
         special = _STRING_SPECIAL[quote]
         while match := special.search(self.text, cursor):
             end = match.start()
@@ -288,6 +345,7 @@ class Lexer:
             ch = match[0]
             if ch == quote:
                 end += 1
+                continuation = None
                 break
             if ch != "\\":
                 break
@@ -298,6 +356,8 @@ class Lexer:
             escaped = self.text[end + 1]
             cursor = end + 2
             if escaped in "\r\n":
+                if continuation is None:
+                    continuation = end + 1, len(parts)
                 parts.append("\n")
                 if escaped == "\r" and self.text.startswith("\n", cursor):
                     cursor += 1
@@ -306,6 +366,10 @@ class Lexer:
         else:
             parts.append(self.text[cursor:])
             end = self.length
+        if continuation is not None:
+            # An unterminated continuation must not hide the next statement.
+            end, keep = continuation
+            parts[keep:] = ["\\"]
         raw = self.text[start_offset:end]
         self._advance(raw)
         self._append_token(TT.STRING, "".join(parts), line, col, start_offset, raw=raw)

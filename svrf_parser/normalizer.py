@@ -12,14 +12,15 @@ from .clause_cst import (
     OperandClause,
     ScalarClause,
     StatementClauseCst,
+    TypedDeviceCst,
     TypedDirectiveCst,
 )
 
 
 def normalize_statement_clause_cst(clause_cst: StatementClauseCst):
-    if isinstance(clause_cst, TypedDirectiveCst):
+    if isinstance(clause_cst, (TypedDirectiveCst, TypedDeviceCst)):
         from copy import deepcopy
-        return deepcopy(clause_cst.directive)
+        return deepcopy(clause_cst.node)
     parse_kind = clause_cst.parse_kind
     if parse_kind == "directive":
         return _normalize_directive(clause_cst)

@@ -54,12 +54,15 @@ print([s.name for s in result.program.statements if hasattr(s, "name")])
 ### Includes and symbol policy
 
 - Validation expands standalone `INCLUDE` and `#INCLUDE` **before parsing**. An include can supply part of an expression or a rule body. Relative paths, including nested ones, use `run_directory` or the process working directory, not the including file's directory. For anonymous text, provide `run_directory` to enable expansion. Use `follow_includes=False` to retain include nodes instead.
-- Python normally looks for unresolved layer names in sibling files when validating a named file. Set `classify_external=False` to skip that search and keep the original diagnostic and source location. This is independent of include expansion. For an isolated audit, use both `--no-includes` and `--no-classify-external` with `audit_sample_corpus.py`.
+- Cycle detection tracks active files by device and file ID when available, falling back to resolved paths. A hard link back to an active file is a cycle; including the same fragment again after it returns is allowed.
+- Python normally looks for unresolved layer names in sibling files of any extension when validating a named file. It skips active inputs and reuses matches and misses within one validation run. The C CLI checks only explicit `--companion` files. Set `classify_external=False` to skip that search and keep the original diagnostic and source location. This is independent of include expansion. For an isolated audit, use both `--no-includes` and `--no-classify-external` with `audit_sample_corpus.py`.
 - Both preprocessor branches remain in the AST. `#PRAGMA ENV` supplies a default for an unset environment variable in include paths; `#PRAGMA DEFENV` also covers empty values. Defaults follow source order without changing the process environment. Missing files and cycles carry source locations and include stacks.
 - By default, standalone include lines inside ordinary block comments can expand. Set `include_in_block_comments=False` to disable this. Line comments, TVF function scripts, embedded filename-list arguments, and opaque or partially parsed protected blocks do not trigger include reads.
 - Inside a protected macro conditional, both `INCLUDE` and `#INCLUDE` can expand. If the payload needs its enclosing macro to be understood, the resolver checks that occurrence against already-read text, without opening a file to decide whether the payload is plaintext. Including the same fragment at top level does not inherit the macro's decision.
-- `unresolved_policy="strict"` is the default. With `strict=False` and `unresolved_policy="practical"`, repeated unresolved references can be grouped and a `symbol_manifest` can acknowledge known external, scalar, or layer-like names. The [example JSON manifest](examples/symbol_manifest.example.json) shows global entries and per-file rules; it is not a deck or a required input. Python can look for companion evidence in sibling files when a filename is available.
+- `unresolved_policy="strict"` is the default. With `strict=False` and `unresolved_policy="practical"`, repeated unresolved references can be grouped and a `symbol_manifest` can acknowledge known external, scalar, or layer-like names. The [example JSON manifest](examples/symbol_manifest.example.json) shows global entries and per-file rules; it is not a deck or a required input.
 - Practical policy does not erase definite errors, variable-order violations, or conditional availability findings. `semantic.reference.conditional` means a name is defined on only some paths; `semantic.reference.unavailable_branch` means its definition is in a mutually exclusive branch. Separate conditionals are not evaluated as a simulation of one Calibre run.
+- The validator uses the last reachable `#DEFINE` or `#UNDEFINE` for each control. Redefinition is allowed. When all paths agree on a presence or literal test, validation skips the unreachable arm; the AST and formatter retain both arms. If paths disagree or an external value is unknown, both arms remain possible.
+- Standalone and expression macro calls are checked for writes, including nested calls resolved at the call site. A known write invalidates only the affected control; it does not assign a guessed value. Unknown includes, opaque bodies, unresolved calls, recursion and ambiguous parameter substitutions can invalidate earlier assumptions.
 
 ## What the tree preserves
 
@@ -93,9 +96,44 @@ Maps for one direct selector must agree on `MAXIMUM RESULTS` and `MAXIMUM VERTIC
 
 Rule-check selections (`DRC`, `DFM` and `ERC` `SELECT CHECK` / `UNSELECT CHECK`) keep each rule or group name in a separate `StringLiteral`, including numeric, wildcard and colon-qualified names. DFM's `NODAL` and ERC's `ABORT LVS` / `SVDB [ONLY]` are option nodes rather than names. ERC options must precede the names on the primary statement line. The longer DRC `BY LAYER` and `IF EMPTY` heads take original layer names; only the former permits quoted layer wildcards. The parser records the selection; it does not run the checks or inspect layout data.
 
+A `GROUP` names rule checks, not a layer. A group alone cannot supply an operand of `COPY`, `AND`, `CONNECT` or `SCONNECT`, including a `BY` contact. A real layer may share the name; only its declarations count when checking which conditional branches define it. Quoted layer names containing `*` or `?` match exact declarations in layer sets. A `LAYOUT RENAME TEXT` destination must resolve to a single original layer, not a set.
+
+For these operations and `LAYOUT WINDOW LAYER`, an unquoted qualified name such as `Tech::Wire` with no known declaration is treated as potentially external, even in strict mode. A declaration confined to another rule or macro instead produces `semantic.reference.local_scope_only`. A visible layer declaration, including a forward declaration, takes precedence.
+
+Derived layers may refer to later declarations. A reference that closes a direct or indirect cycle in a reachable configuration produces `semantic.assignment.cycle`, even without an extraction statement. Diagnostics point to the participating operands, not to unrelated users of those layers. Rule-local definitions stay in their own scope. The check follows typed layer operands, not scalar bounds or literal net names.
+
+For standalone `CMACRO` and enabled `FMACRO` calls, assigning a formal parameter in the macro body defines the corresponding output layer in the caller's scope. Other derived layers are private to each invocation. The validator follows nested calls, checks actual layer inputs used by those assignments and reports cycles at the input arguments. A rule can shadow a global layer but cannot define the same derived layer twice on an active path.
+
+```svrf
+LAYER MetalA 1
+DMACRO Relay SourcePin TargetPin {
+  TmpWire = COPY SourcePin
+  TargetPin = COPY TmpWire
+}
+CMACRO Relay MetalA WireA
+CMACRO Relay WireA WireB
+```
+
+Here `WireA` and `WireB` are visible after the calls, but `TmpWire` is not. The source tree keeps both calls. For a standalone macro fragment with no top-level layer, variable or rule declarations, the validator leaves unresolved actual inputs open for the including deck. This does not suppress cycle checks. This is not general text expansion: dynamic names and opaque bodies are not evaluated. The validator reports `semantic.macro.layer_limit` when it stops expanding a large call graph.
+
+For top-level calls, the connectivity checks follow these assignments through private intermediates and nested calls. A layer derived from `NET` cannot bypass extraction restrictions by passing through a macro. A macro output is not an original `ATTACH` source. Copies of the same input at the same depth can represent the same contact for `SCONNECT`; a copy is not equated with its input. Numbered input `4` and the name `"004"` are distinct. Unresolved calls and bodies containing other kinds of statements can leave connectivity uncertain.
+
+At a line break, `INSIDE EDGE` and `OUTSIDE EDGE` with two layer inputs can start a separate operation. With just one input they can continue the preceding expression. For example, in a rule body the last line below is an output operation, not part of the definition of `Kept`:
+
+```text
+LAYER Metal 1
+LAYER Mask 2
+Check {
+    Kept = Metal NOT Mask
+    OUTSIDE EDGE Kept Mask
+}
+```
+
 Within a map, AREF cell names and rectangle sizes must be unique, even when the two dimensions are swapped. Reusing a cell across maps requires the same output layer, datatype, ordered dimensions and substitute point lists. AUTOREF prefixes must agree for a shared output filename, including whether a prefix was explicit. Unknown environment values are not compared as if they were literals.
 
 A two-point `SUBSTITUTE` rectangle must give its lower-left corner first. With three or more points, validation checks for a simple polygon: concave outlines and an explicit closing point are legal; proven crossings, backtracking and zero-area outlines are not. Unresolved coordinates or inconclusive numeric comparisons are not reported as errors.
+
+`POLYGON` and `LAYOUT POLYGON` check coordinate pairs, rectangle order and provable outline errors using the same geometry checks. `LAYOUT POLYGON` also checks the vertex count and separates the layer, optional datatype and cell name. `TEXT x y` removes database text at a location; `TEXT name x y layer` adds or renames a label. `LAYOUT TEXT` keeps the label, coordinates, original layer, optional text type and cell name distinct. Labels and cell names preserve case. `TEXT PRINT MAXIMUM` checks the count and up to four `OVERFLOW` destinations. These checks do not open or modify the layout database.
 
 Six output controls can be declared only once on an active preprocessor path: `ERC RESULTS DATABASE`, `ERC MAXIMUM RESULTS`, `ERC MAXIMUM VERTEX`, `LVS EXECUTE ERC`, and the DRC and ERC forms of `CELL NAME`. A duplicate is located at the later statement, even across expanded includes. Mutually exclusive declarations are allowed; partial overlap is a warning, promoted to an error in strict mode. Selection statements are repeatable.
 
@@ -114,6 +152,10 @@ The Python registry reads its directive option contracts from the packaged speci
 `LVS REPORT WARNINGS` preserves the scope, warning types, counts, optional label limits and `CELL LIST` selector. Each `ReportWarningLimit` in `Directive.arguments` has `warning_type`, `maximum` and `max_labels`; an omitted type or label limit is null. Only `GLOBAL NAMES`, `OPENS`, `SHORTS` and an untyped group accept a label limit. Independent `HCELL ONLY` and `TOP ONLY` switches can coexist. A conditional conflict is distinguished from a definite duplicate. Quote `"WARNINGS"` to use the keyword itself as a plain `LVS REPORT` filename.
 
 `LAYOUT PATH` exposes one `LayoutInputFile` per database. Its `path` preserves case and distinguishes a bare `TraceName` from a quoted `StringLiteral`; its `options` belong only to that file. Bare `STDIN` is an exclusive `GeometryOption`; quoted `"STDIN"` is a filename. `LAYOUT PRIMARY` likewise preserves case and requires quotes around an asterisk. `LAYOUT MAGNIFY` now always has two keywords: read `AUTO`, `PLACE`, `X` and `Y` from its arguments, not from a third keyword. Validation checks positive factors, per-file precision ratios, reachable `PLACE`/`MAG` and LEFDEF conflicts, and the quoted OpenAccess versions `22.43`, `22.50` and `22.60`. It does not open a layout database or determine the actual top cell.
+
+`LAYOUT RENAME TEXT` stores each substitution as a `LayoutTextEdit` with `delimiter`, `search`, `replacement`, `flags` and a source range. The search must be nonempty; an empty replacement is allowed. A layer-only move uses `BY LAYER` followed by `TO`. `LAYOUT IGNORE TEXT` requires `CELL LIST`. Options such as `CELL LIST`, `BY LAYER`, `TO`, `DATABASE` and `RULES` are `GeometryOption` nodes with their own operands. Validation checks flag conflicts, repeated options, case-insensitive list references and whether `TO` names a single original layer. It does not compile regular expressions or modify a layout database.
+
+`LAYOUT IGNORE LAYER` accepts names and wildcard patterns, with an optional leading `INVERSE`. `LAYOUT RENAME CELL` preserves both cell names and the optional input filename. Validation checks for mixed ignore modes, duplicate source cells, a wildcard primary with `LAYOUT RENAME ALL YES`, and a primary still using the old name after an unqualified cell rename. These checks account for conditional branches.
 
 `LAYOUT PATH2`, `LAYOUT PRIMARY2` and `LAYOUT SYSTEM2` describe a second input database. When one is present, the other two are required on the same active preprocessor paths; the order does not matter. The optional `LAYOUT BUMP2` also requires all three. Each `PATH2` entry owns its filename and options just as in `PATH`, but bare `STDIN` here is a filename. `PRIMARY2` preserves the top cell's spelling. `SYSTEM2` keeps the format and optional quoted OpenAccess version in `arguments`. It accepts GDS variants, OASIS, AUTO, LEFDEF, OA/OPENACCESS and MFG, not primary-only netlist formats. Each database uses its own format: LEFDEF needs at least two filenames, which may come from separate declarations. No filename extension is used to infer an input's role.
 
@@ -135,11 +177,25 @@ In a partial deck, an explicit declaration is checked as written; a known incomp
 
 In `NET AREA RATIO`, conditional `ACCUMULATE` and `RDB` fragments remain inside the operation as `IfDef` and `OperationClause` nodes, rather than becoming independent checks. Parenthesized `DFM DP` argument groups retain their position without claiming to validate multi-patterning options. Device argument macros preserve `DeviceAuxLayers`, conditional property names, and `HIDDEN PROPERTY` declarations. A missing closing property bracket is diagnosed without dropping the macro or the next statement.
 
+In device macros, consecutive or nested conditional `[PROPERTY` headers can share one program and closing `]`. Only open headers receive the shared statements. An already closed empty program stays empty. Each header retains its own source range; the shared assignments retain their original locations.
+
 In `A CONVEX EDGE == 1`, the endpoint count is in `DRCOp.constraints`. In the detailed form, `ANGLE1`, `ANGLE2`, their optional lengths (`LENGTH1`, `LENGTH2`), and `WITH LENGTH` each own their comparisons in a `GeometryOption`. A line break does not make an endpoint keyword a layer. Validation distinguishes a basic count from a pair of detailed angles and reports duplicate clauses.
 
 For `A NOT INTERACT B SINGULAR ONLY` and `A NOT ENCLOSE RECTANGLE 2 3 ORTHOGONAL ONLY`, the selection options are in `DRCOp.modifiers`, not in the operand list or in separate rule statements. Compound operators such as `OR EDGE`, `NOT INSIDE`, and `NOT TOUCH OUTSIDE EDGE` can span lines, including blank lines and ordinary comments. Their keywords never continue through a preprocessor directive or a new assignment or rule header. Both `NOT INSIDE A B` and `A NOT INSIDE B` produce one binary operation with the same two layers.
 
 In `DFM FILL WRAP A B OUTPUT "First" "Second"`, the inputs stay in `operands`; `OUTPUT` and its quoted names stay in `modifiers`, in order and with their spelling intact. A standalone `OUTPUT` directive on the following line remains a separate statement.
+
+`DRC TOLERANCE FACTOR`, `FACTOR NOT` and `FACTOR NAR` store one located numeric expression. The first two require positive values; NAR accepts zero but excludes one. Each factor setting may occur once per active configuration. Mutually exclusive alternatives are allowed. A list-valued variable cannot stand for a scalar tolerance; unknown values are not assumed to be zero.
+
+`DFM ASSERT` checks statically known numbers, layer types and scope. For a direct `CMACRO` call with a single unconditional, assertion-only definition and matching arity, `DFM ASSERT LAYERS` checks named layer arguments in the calling scope, including `NODAL` connectivity. It does not expand arbitrary macro bodies. `PEX EXCEPTION SEVERITY` can downgrade or suppress a required-layer mapping diagnostic when its level is known in that branch.
+
+Integer-only fields check the original decimal spelling, including its exponent. For example, `10e-1` is exactly one, but `1.00000000000000001` is not a valid layer number or severity and cannot downgrade a missing PEX mapping. This distinction applies to literal warning limits, mask IDs, grid offsets, line-wrap counts and selected DFM, LVS, PEX and PERC settings. Real-valued fields and arithmetic expressions retain their normal numeric evaluation.
+
+VIA, VERTEX, WITH NEIGHBOR and WITH EDGE compare literal count bounds exactly when floating-point rounding would make them equal. For example, `> 9007199254740992 <= 9007199254740993` is not an empty interval.
+
+For `PEX NETLIST`, `3DIC`, file selectors and report commands, an operation following a completed field keeps its layer inputs. For example, `PEX NETLIST Out DSPF LAYOUTNAMES 7 AREA < 2` ends the output request before `7`. Quoted keywords and compact path components are not treated as independent options.
+
+`DFM SPEC FILL` resolves named stack outputs separately from shape names. Statically known stacks are checked for numbering, group limits, quoted shape names and bounded outputs. A known pattern without named outputs rejects an explicit output selector; dynamic declarations remain unresolved. The observed `DFM SPEC FILL GUIDE "name"` extension requires a quoted name to distinguish it from a specification named `GUIDE`. This is sample-based compatibility, not a claim of documented syntax.
 
 In `First AND NOT CONNECTED Second`, the inputs stay in source order. The AST is a `DRCOp` with two layer operands and a single `NOT CONNECTED` modifier; `modifier_site(0)` locates that phrase in the original source, even through an include. `CONNECTED` and `LVSCAREFUL` are also modes, not layer names. Only the two connectivity modes mark the result as connectivity-dependent. A one-layer polygon count, such as `AND Base >= 2 < 5`, uses `constraints` instead. Validation checks mode arity and literal count bounds; it does not count polygons in a layout. Plain `A AND B` remains a `BinaryOp`. In a layer expression, `NOT A B` is the ordered difference of two inputs; it is distinct from scalar negation.
 
@@ -167,6 +223,8 @@ The [packaged dictionary](svrf_parser/svrf_spec/data/command_dictionary.json) in
 
 For `DFM RDB GDS` and `DFM RDB OASIS`, the destination comes first. Each `RdbLayerMapping` keeps its input layer and optional output layer number and datatype. `DEFAULT` uses the matching format's file default. A preprocessor choice between two format headers can share one table, including conditional rows, without duplicating the mappings. Filenames and quoted `PIPE` destinations are data: the parser does not open or execute them.
 
+For a shared literal output file, validation compares hierarchy options, numeric maxima, cell prefixes and suffixes, and the prefixes of operations using `AUTOREF`. Either all writers use `METACELL` or none do. Different layers may target different subcells, but one input layer cannot span subcells or repeat a layer number and datatype in the same subcell. Default options accumulate in source order; an explicit setting overrides its own field. Mutually exclusive writers do not conflict. A conflict on only some reachable branches is a warning unless strict mode promotes it. Dynamic filenames and pipe commands are not treated as known file identities.
+
 `DFM RDB ASCII` keeps each semicolon-terminated entry between `FORMAT SPECS` and `END FORMAT SPECS` as an `RdbAsciiSpec`: its priority order, `DBU` flag, template, and input layers stay together. An inline `RdbAsciiTemplate` retains the bracketed source, including leading whitespace and line endings. Words such as `INCLUDE` inside it are text. `FORMAT FILE` preserves a quoted filename without reading it. At least one entry must name a layer; other entries may print text only. Two operations that definitely name the same literal output file are diagnosed, but mutually exclusive branches can use the same name.
 
 `DFM RDB DEF` separates the output filename and input layers from the backannotation options. Each `RdbDefLayerMap` records the LEF/DEF output name, object type, optional mask digits, and SVRF input layer. A mask such as `013` is not converted to the number 13. `DIEAREA` coordinate pairs, including `*`, and ordered `COMPONENTS`, `VIASTACK`, and `WIRINGMODE` options survive formatting and reparsing.
@@ -181,11 +239,102 @@ To reproduce the inventory against an extracted reference without writing a repo
 python -B coverage_analysis.py reference/toc.json --worked-examples --no-write
 ```
 
-The reference dictionary contains 2,112 marked example blocks across 714 topics. With `SVRF_MANUAL_ROOT` set, the suite checks **865 whole blocks (41.0%) in 435 topics (60.9%)**. The other 279 example-bearing topics have no whole block selected: 46 layer operations and 233 specifications. An unselected block can be a fragment, report output or another language; it is not a parser failure. Another 115 dictionary topics have no marked example block: 57 have a local usage line for deriving tests and 58 do not.
+The reference dictionary contains 2,112 marked example blocks across 714 topics. With `SVRF_MANUAL_ROOT` set, the suite selects **1,621 whole blocks (76.8%) in 668 topics (93.6%)**. This covers 140/143 layer operation topics and 528/571 specification topics with marked examples. An unselected block can be a fragment, report output or another language; it is not a parser failure. Another 115 dictionary topics have no marked example block: 57 have a local usage line for deriving tests and 58 do not.
 
-- 498 curated examples from 205 topics must parse and round-trip; 198 self-contained cases must also validate without diagnostics. Tests check fields and source positions for virtual connections, source inputs, layout rename controls and LVS supply-abort settings. The forbidden `PORTS ONLY` combinations and the negative `SNAP` grid are checked for their diagnostics, not counted as valid. See [the manual evidence inventory](BENCHMARK.md#direct-manual-evidence-2026-12-10).
-- 107 blocks from 90 topics contain only documented closed keyword forms. Each row must produce one directive with the expected fields and pass strict validation. Another 275 single-line blocks from 153 topics check the statement kind, argument spellings and order for simple open-ended directives. These checks use the source examples as expectations, not the other parser. Eleven positional blocks also appear in the curated suite.
-- Set `SVRF_NATIVE_EXE` to compare C against the same inputs. Four closed-choice blocks also appear in the curated suite. **435/714 measures direct example evidence, not complete grammar or semantic conformance.** The optional inventory command counts test selections without running them or distributing reference text.
+- 1,522 curated examples from 595 topics must parse and round-trip; 863 self-contained cases must also validate without diagnostics. One deliberate case-sensitivity conflict is checked for its exact error rather than counted as a clean case. Separate tests check fields, source positions, error recovery and expected diagnostics. See [the manual evidence inventory](BENCHMARK.md#operand-contracts-2026-12-28).
+- 107 blocks from 90 topics contain only documented closed keyword forms. Each row must produce one directive with the expected fields and pass strict validation. Another 20 single-line blocks from 19 topics check the statement kind, argument spelling, numeric values and order for simple open-ended directives. Nine closed-choice and 19 positional blocks also appear in the curated suite. Each is counted only once.
+- Set `SVRF_NATIVE_EXE` to compare C against the same inputs. **668/714 measures direct example evidence, not complete grammar or semantic conformance.** The optional inventory command counts test selections without running them or distributing reference text.
+
+For the other 46 topics with marked examples, tests supply one standalone case per topic based on the documented syntax. Of the 79 original blocks in these topics, 52 are reports, netlists or scripts that must not validate as standalone SVRF. Neither the constructed cases nor the negative tests increase whole-example coverage.
+
+`RESOLUTION` accepts one or two positive integer grid steps. A fractional literal that rounds to an integer in floating point still fails validation. `LAYER RESOLUTION` requires original layer names before the steps. Validation reports overlapping grid settings, including repeated names within a list, without treating mutually exclusive branches as duplicates. `EXCLUDE` distinguishes cell names from original layer references. `FLAG` keeps warning limits and list options separate from the mode.
+
+`UNIT CAP` and `UNIT RES` expand only in unit declarations. Named scales are `GeometryOption` nodes and numeric scales are `NumberLiteral` nodes. `DRC MAGNIFY DENSITY` and `DRC MAGNIFY NAR` accept scalar expressions. `DRC NAR RDB` keeps the file prefix and report options separate. `ERC TVF` checks the function reference and the CCI prerequisite without executing Tcl.
+
+Numeric `UNIT INDUCTANCE` scales must equal one of `1e-18`, `1e-15`, `1e-12`, `1e-9`, `1e-6`, `1e-3` or `1` as written. For example, `10e-4` is valid, but a decimal that merely rounds to a permitted scale is not. Simple variable aliases preserve fractional grid steps and the side of the boundary at one for `PEX DENSITY` and `DFM ANALYZE`. General arithmetic still uses floating point.
+
+In `DFM SPEC FILL`, a top-level `WINDOW` or `GWINDOW` and its immediately following `STEP` take one or two dimensions each. Known dimensions must be positive. A step cannot exceed the corresponding dimension, and a regular window must span a whole number of steps on both axes. For example, `WINDOW 6 8 STEP 2 4` passes, while `WINDOW 6 7 STEP 2` fails on the second axis. These checks do not apply to a fill primitive's own `STEP`.
+
+`DRC PRIORITIZE CHECK` and `DRC TERMINATE EXECUTIVE CHECK` preserve check name spelling. `ERC PATH ALSO` and `ERC PATHCHK` keep the conditions and flags separate. `LAYOUT MERGE ON INPUT` distinguishes a switch from a layer list. `LAYOUT TOP LAYER` checks each layer reference. `DRC HYPER CONNECT` and `PERC NETLIST` detect repeated settings in overlapping branches. An annotated layout netlist also requires device annotation and property declarations.
+
+`PEX CAPACITANCE PARAMETERS` checks positive limits on calibrated layers. `PEX GATE FRINGE SINGLE` checks polygon layers against device seeds, physical mappings and connectivity. External calibration tables are not read. `PEX REDUCE PARALLEL MOS` preserves the original property program and its structured `property_block`. `PEX REPORT COUPLING CAPACITANCE` separates the filename, count, split flag, threshold and naming mode. The count must be an integer from 0 to 2,000,000,000 when known.
+
+`LVS DEVICE TYPE`, `LVS MAP DEVICE`, `LVS FILTER` and `LVS FILTER UNUSED OPTION` retain device selectors, pin mappings, filter conditions and options as located fields. `LVS PROPERTY INITIALIZE` keeps both the original bracketed program and a structured `property_block`. `HCELL` checks conflicting mappings across branches. `LVS DB CONNECTIVITY LAYER` rejects known non-polygon layers.
+
+`LVS CONFIGURE UNUSED FILTER` retains device selectors and subtypes. `LVS APPLY UNUSED FILTER` checks the filter and cell list across conditional branches, including forward references. `LVS EXCLUDE HCELL` respects quoted wildcard patterns when testing conflicting mappings. `LVS FLATTEN INSIDE CELL` accepts a side selection before `YES` or after it, as shown in the manual examples. `LVS HCELL REPORT` separates the filename, grouping and expansion threshold.
+
+An incomplete `DRC`, `ERC`, `LAYOUT`, `SOURCE`, `PERC` or `UNIT` command does not take the first word of a following definition or operation. For example, `DRC RECON ADD CHECK::P = COPY 37` reports the missing keyword on `DRC RECON ADD` and keeps `CHECK::P` as an assignment. A complete command still takes priority. Dedicated readers such as DRC count limits and PERC LDL pad mappings can report syntax errors at the conflicting word instead. Qualified layer operands may wrap on either side of `:` or `::`. `LVS NETLIST` requires a recognized subcommand, not free-form report text. A closed option or filename does not consume the layer of a following postfix measurement such as `M1 AREA > 1`.
+
+`DRC RECON ADD CHECK` and `DRC RECON REMOVE CHECK` distinguish the seven predefined check sets from ordinary check names. The formatter preserves this distinction: `RECON_MP` selects a set, while `"RECON_MP"` names a check.
+
+A complete `LVS SPICE` command takes precedence over a shorter prefix. For example, `LVS SPICE STRICT WL YES` is valid. In `LVS SPICE STRICT YES LAYER M 7`, validation flags the incomplete command and the parser retains `LAYER M 7` as a separate declaration. An assignment or rule name can also reuse a final keyword, including a qualified name split over lines. Unknown extensions are not added to the command dictionary.
+
+`PERC PATTERN PATH` preserves filename case and does not open the file. Only one global path can be active at a time. When `LVS COMPARE CASE` enables name or type sensitivity, pattern matching requires both `LAYOUT CASE YES` and `SOURCE CASE YES` in that configuration. A per-load `PATTERN` override is separate. Settings inside a local `DFM SPEC SVRF` body are validated independently.
+
+`PERC LOAD` distinguishes qualified names such as `INIT::Pins` from clause keywords. Explicit selectors are case-sensitive and must not repeat in the same active selection. Distinct `PERC GROUP` entries can share procedures. Validation uses the expanded members when checking `SELECTTYPE INFO`, including forward group declarations and conditional selections. It does not verify that the Tcl procedures exist or execute them.
+
+`LVS POWER NAME`, `LVS GROUND NAME` and `LVS SPICE MULTIPLIER NAME` store names as located `TraceName` or `StringLiteral` nodes rather than plain strings. Supply checks account for name comparison settings and statically known string variables. `LVS SOFTCHK` accepts an optional side and an independent `ALL` flag. The validator checks lower-layer participation in `SCONNECT` and distinguishes polygon inputs from known edge or error layers. `LVS SOFTCHK MAXIMUM RESULTS` accepts `ALL` or a positive integer limit.
+
+`DEVICE` checks pin layer references separately from pin labels. Diagnostics for unresolved seed, pin, auxiliary, text and signature layers point to the individual operand. The serialized device fields are unchanged.
+
+`LVS BLACK BOX PORT` distinguishes a qualified layer such as `DEPTH::Via` from the longer `DEPTH` command. Device seed layers, short controls and SPICE cell and parameter selections retain their operands. `PERC GROUP`, report options and waivers check combinations across conditional branches.
+
+`CAPACITANCE ORDER` retains the conductor sequence as located layer names. In the documented `CAPACITANCE INTRINSIC` and `CAPACITANCE CROSSOVER` forms, the trailing `INSIDE OF` option owns the shielding layers. Checks cover named references, known non-polygon inputs, repeated conductors, explicit `CONNECT BY` vias, overlapping order declarations and shield positions when all required ranks are known. A guarded `DISCONNECT` separates stacks only where incremental connectivity and the disconnect both apply. These are static checks; they do not infer physical stack membership, simulate connectivity or compute capacitance.
+
+`LAYOUT PLACE CELL` requires an integer reflection flag of 0 or 1. `PERC LDL LAYOUT REDUCE TOP LAYERS` distinguishes numeric original-layer IDs from quoted names. `LVS BLACK BOX PORT` checks for both datatype and texttype mappings when text and geometry share the same mapped target.
+
+`LVS RECOGNIZE GATES` retains the mode, ordered flags and optional cell list. Its longer `TOLERANCE` form separates device subtypes from numeric tolerances. `LVS ISOLATE SHORTS` checks grouping and text filters. `LVS SHORT EQUIVALENT NODES` checks scoped settings and prerequisites for `MATRIX`.
+
+`PEX EXTRACT INCLUDE` and `EXCLUDE` preserve selection options and net names. Splitting `PEX EXTRACT` and `INCLUDE` over lines does not trigger a file read. For literal inductance requests, `?` in an inclusion pattern matches zero or more characters of the final net name, never a hierarchy separator. A recursive selector can match that name at any depth. The validator does not infer a mapping between layout and source names.
+
+`PEX XACT LEFDEF` keeps net selectors as names, not layer references. `PEX REPORT` distinguishes paths and report options from the legacy `DISTRIBUTED NONE` and `LUMPED NONE` switches. `PEX NETLIST POSTPROCESS` preserves a bracketed command as text. The parser neither executes it nor follows `INCLUDE` tokens inside it.
+
+`DFM SPEC CONTOUR` accepts polygon or property inputs and named outputs. `DFM CONTOUR "Plan" Band` refers to output `Band` of specification `Plan`, not to two layers. Validation distinguishes missing specifications from missing outputs and checks conditional availability. Fill optimizer and space-group clauses retain separate layer, numeric and option fields.
+
+`LAYOUT CONVERT CIRCLE` and `LAYOUT CONVERT MULTIGON SAMPLE` check numeric limits. Grating and photonics layer lists distinguish original layers from quoted patterns. PEX directives keep netlist options, fieldsolver settings, corner variations, via mappings, scaling and reduction thresholds as separate fields. Validation distinguishes layer references and numeric variables from filenames and literal labels.
+
+`PEX DENSITY`, `PEX FRACTURE` and `PEX INDUCTANCE` accept selectors after layer or net names. For example, `PEX DENSITY OUTSIDE::Metal ACTUAL YES` refers to a qualified layer, not the `PEX DENSITY OUTSIDE` command. Resistance parameters support continued `RSH` and `TRIM_VIAS` clauses. PERC current-density constraints preserve bracketed programs without executing Tcl.
+
+`SVRF MESSAGE`, `SVRF ERROR`, `SVRF VERSION`, `SVRF DBDIFF OPTIONS`, `SVRF FDI OPTIONS`, `PEX REPORT FS3` and the `LVS WRITE [INJECTED] SOURCE NETLIST` and `LVS WRITE [INJECTED] LAYOUT NETLIST` forms require one quoted argument. Validation checks version syntax, not the installed Calibre version. The parser preserves alternate spellings such as `LVS ERC SELECT DEVICE`, `LVS SI SELECT CONNECTS`, `LAYOUT DUMMY LAYER` and `LAYOUT ALLOW DUPLICATE CELLS`.
+
+`DFM OR`, `DFM EMPTY`, `DFM EXPAND ENCLOSURE`, `DFM EXTEND`, `DFM RECTANGLES`, `DFM STAMP`, `DFM REMOVE EDGE`, `DFM FILTER` and `DFM CELLBOUNDARY` have operation-specific parsing. `DFM PATTERN` handles `MEASURE`, `ANALYZE`, `CAPTURE`, `CLASSIFY`, `CLUSTER`, `EXPORT`, `FILTER` and `SMOOTH`. Tests distinguish layer inputs, property names, file names and constraints by their source ranges. The parser does not compute geometry or perform pattern classification.
+
+For DFM operations, the parser distinguishes a wrapped qualified name from the start of the next statement. Validation checks original layer numbers for `DFM OR EDGE`, polygon inputs and numeric bounds for `DFM RECTANGLES`, and the polygon layer supplied to `DFM TRANSFORM CLUSTER`. Formatting preserves required parentheses around option-like scalar names in `DFM SEGMENT`.
+
+`DFM OR EDGE` is distinct from `DFM OR EDGE::layer`. Both parsers keep layer references, numeric operands and options separate for `DFM SEGMENT`, `STRIPE`, `JOGCLEAN`, `TRANSFORM`, `DENSITY`, `GCA` and `CLASSIFY`. Shape operations include `DFM CIRCLE GENERATE`, circle, stadium and teardrop analysis, and `DFM CREATE LAYER POLYGONS`. Static checks cover known layer kinds, vertex counts, segment lengths, distribution modes, classification tolerances and density window dimensions.
+
+`DFM SPEC EXTEND` supports single-layer, two-color and gap forms with named references. `LAYOUT NET LIST` retains the order and spelling of patterns. Validation checks for duplicate definitions, unresolved references and cycles on reachable conditional branches.
+
+`PEX NETLIST` output requests and `PEX NETLIST 3DIC` keep filenames and options in order, including the original case of unquoted paths. The base output form also accepts the `LUMPED` and `DISTRIBUTED` prefixes found in older decks. Validation checks pin separators against the output format and rejects incompatible location and naming options. It warns about ignored or conflicting options such as `TOTEM` with `LAYERMAP`. `PEX BA MAPFILE`, `PEX CMP MODE` and `LAYOUT PLACE CELL` use the full directive head and located arguments.
+
+The full directive name is part of the AST for these output controls. Code that inspected the first positional argument of `PEX NETLIST` or `PEX REPORT` should match the full keyword instead. Names, quoted strings, options and scalar expressions retain their source positions.
+
+- `PEX NETLIST`: `CAPACITANCE UNIT`, `LINEWRAP`, `NODE PREFIX`, `CONNECTION SECTION`, `UPPERCASE`, `GLOBAL NETS`, `GROUNDLAYER`, `MOSFET PROPERTY` and `VIA DEVICE`. `LINEWRAP` accepts `NO` or a finite integer of at least 80. Global nets must be selected by `PEX EXTRACT EXCLUDE`.
+- `PEX REPORT`: `SHORTS`, `OPENS`, `NETSUMMARY` and `POINT2POINT`. Quoted report filenames are distinct from option keywords.
+
+Validation checks 61 additional settings, including 43 LVS settings, for repeated declarations. Only well-formed declarations count. Mutually exclusive preprocessor branches may set the same option. A possible duplicate is a warning in tolerant mode and an error in strict mode. A definite duplicate is always an error.
+
+Formatting preserves grouped `PREC` expressions in `LAYOUT PATH` and `LAYOUT PATH2`. Numeric fields in DFM polygon operations reject nested layer operations even inside arithmetic expressions.
+
+The three precision directives accept a positive number or two positive integers. In the two-argument form the **second** number is divided by the **first**. Each setting may appear once per active configuration. `PRECISION` sets the measurement grid, `LAYOUT PRECISION` checks the expected input precision, and `DRC RESULTS DATABASE PRECISION` applies to results. Known numeric variables are checked, including the second operand on a new line. A named environment input to `PRECISION` can set the grid. Unresolved values and disagreeing branches do not establish a scale for grid checks.
+
+`LAYOUT WINDOW` and `LAYOUT WINDEL` accept signed coordinate pairs across lines. Each operand has its own source range. Two pairs specify an ordered rectangle; longer lists must form a simple polygon when their coordinates are known. The separate `CELL`, `LAYER` and `CLIP` forms are unchanged.
+
+`LVS COMPARE CASE STRICT YES` with `LVS COMPARE CASE YES` requires both `SOURCE CASE YES` and `LAYOUT CASE YES`. Enforcement by itself does not enable case-sensitive comparison. For incremental connectivity, the next `CONNECT` block after `DISCONNECT` resets the prior connections. Validation checks for a `NET AREA` input that loses connectivity without a reconnection.
+
+The parser joins consecutive static `tvf::VERBATIM` bodies with a newline before tokenizing them. Block comments, protected regions, TVF functions and bracketed LITHO or PEX payloads can span these boundaries. Diagnostics still point into the original script. Text inside a comment or an opaque function cannot introduce an active include. Parsing and include discovery stop at dynamic Tcl without executing it.
+
+Standalone include operands preserve quoted whitespace and braced variable names. An embedded include used as a statement argument stays embedded even across a line break. A closing `#ENDCRYPT` preserves a following declaration or delimiter on the same line.
+
+`PRECISION 0.125` is a valid single scale, but `PRECISION 1.00000000000000001 3` is not a valid integer ratio. This distinction survives formatting and simple variable references:
+
+```svrf
+VARIABLE Scale 1.00000000000000001
+VARIABLE Alias Scale
+PRECISION Alias 3
+```
+
+The ratio is invalid even though the floating-point value of `Alias` is `1`. Precision ratios and integer count checks retain this information through aliases and unary signs. A reference is not rejected for rounding if reachable definitions disagree or its value is unknown. Arithmetic expressions still use floating-point evaluation. A standalone arithmetic expression can continue after a line break without consuming the next assignment, directive or rule.
 
 To run the layout-input, original-layer and extraction-warning suites together:
 
@@ -203,24 +352,81 @@ For parallel verification, configure the companion C build with `SVRF_PYTHON_REF
 | --- | --- |
 | `reference.selection` | Original-layer declarations, guarded aliases and cycles, rule names and check selection |
 | `reference.results` | Warning types and label counts, cell-list scopes, output files, result maps and report settings |
-| `reference.measurements` | Primary and secondary layout inputs, placement, numeric expressions, transforms, layout windows and preserving layers |
+| `reference.measurements` | Primary and secondary layout inputs, text, cell and layer edits, placement, four-side enclosure rules, numeric expressions, transforms, layout windows and preserving layers |
 | `reference.virtual` | Net-name spelling, cell selectors, guarded providers, report options and positive limits |
-| `reference.trace` | Located device selectors, property identity, programmed comparisons, case settings and the tracing cutoff |
-| `reference.macro-numbers` | Numeric macro arguments, nested forwarding, guard combinations and error locations |
+| `reference.trace` | Device parameters and programs, located selectors, property identity, programmed comparisons, case settings and the tracing cutoff |
+| `reference.integer-fields` | Exact numeric layer IDs, counts, signed operands, overflow, underflow and recovery at the next statement |
+| `reference.integer-controls` | Precision ratios, layout inputs, text types, DRC limits, sizing, PEX controls and warning counts |
+| `reference.variable-precision` | Rounded fractions in integer fields, aliases, unary signs, conditional definitions, quoted names and real-valued controls |
+| `reference.output-integers` | Result limits, map counts and layers, layout severity, histogram bins, space-group bevels and DEF/LEF precision |
+| `reference.source-boundaries` | Include operands, split TVF literals, protected regions, filenames and property block recovery |
+| `reference.macro-numbers` | Numeric macro arguments, continued calls, nested forwarding, guard combinations and recovery |
+| `reference.device-layers` | Device seed selection, annotation programs, extraction dependencies and push settings |
+| `reference.reduction` | Device reduction selectors, property controls, computations, diagnostics and recovery |
+| `reference.text` | Text and port layer lists, mapping exclusions, depth expressions and recovery |
+| `reference.dfm` | DFM spacing, edge output, shielding, fill specifications, compression and recovery |
+| `reference.density` | Density calculations, guarded macro options, grids, reports and convolution parameter blocks |
+| `reference.extraction-controls` | PEX net selectors, slots, fill models, reports and device pin controls |
+| `reference.dfm-specifications` | Contour specifications and output references, fill options and layout property audits |
+| `reference.comparison-controls` | LVS gate recognition, short controls and netlist options, PERC reduction and voltage limits |
+| `reference.geometry-contracts` | DFM polygon edits, partitioning, shifts, startup and limit settings, parasitic variation and XCELL |
+| `reference.extraction-contracts` | PEX mapping, gate extraction, coupling reduction, fieldsolver settings, sensitivity, netlist escaping and DRC RDB selection |
+| `reference.check-settings` | DRC tolerance factors, RECON, density and check text, ERC check text, DFM assertions and PERC properties |
+| `reference.extraction-models` | PEX gate resistance, ignored capacitance and resistance, temperature and exception severity |
+| `reference.netlist-reduction` | PEX netlist filters, pin order, analog/digital reduction, via reduction, MINCAP and RONLY |
+| `reference.layout-checks` | DRC print layers and limits, layout base cells and layers, clone polygons and text properties |
+| `reference.comparison-settings` | LVS case, SPICE options and numeric limits, split gate ratios, PERC probe and pad layers |
+| `reference.command-prefixes` | 121 incomplete command prefixes across DRC, ERC, LAYOUT, SOURCE, PERC and UNIT; overlapping names and operations |
+| `reference.include` | Run-directory resolution, repeated inputs, cycles, invalid paths and source locations |
+| `reference.source-policy` | Per-file diagnostics, companion evidence, ASCII symbol matching, manifest rules and postfix operations |
+| `reference.layer-roles` | Layer sets, conditional derivations, resolution steps, device layers and contacts |
+| `reference.group-selectors` | Rule groups, check selectors, PERC groups and device seed names |
+| `reference.net-selectors` | Layout and PEX net selectors, PEX resistance layers, LVS supplies and short controls |
+| `reference.lvs-option-edges` | Case choices, box ports, SPICE exclusions, HCELL pins, report options and preferred nets |
+| `reference.geometry-edges` | Database precision, placement, polygon fields, port layers and edge selection |
+| `reference.ratio-edges` | DISCONNECT boundaries, wrapped ACCUMULATE inputs and conditional formulas |
+| `reference.pex-output-edges` | Netlist delimiters, position files, selectors, exact scale and count validation |
+| `reference.topic-contracts` | 46 constructed syntax cases and 52 non-deck blocks from the local reference |
+| `reference.operand-edges` | Numeric-looking identifiers, Boolean operands, DFM edge selectors and statement recovery |
+| `reference.layer-fields` | Layer maps, window coordinates, curve conversion and polygon layer roles |
+| `reference.connection-fields` | CONNECT, SCONNECT, virtual connections, ERC paths, LVS selections and property tracing |
+| `reference.pex-mode-edges` | Pin order, netlist modes, marker, sensitivity and control programs |
+| `reference.pex-layer-edges` | Capacitance parameters, layer and port mappings, and XCELL selectors |
+| `reference.text-mask-edges` | Text options, text selections, database flags and statement-leading MASK operands |
+| `reference.drc-selector-edges` | RECON sets, check ordering, print layers and DRC counts |
+| `reference.drc-output-edges` | Text checks, NAR database paths and RDB selection |
+| `reference.input-edges` | Layout base, input layer and property controls |
+| `reference.spice-boundaries` | All 16 closed SPICE heads, malformed prefixes, name collisions, adjacent directives and operations |
+| `reference.pattern-paths` | PERC pattern case prerequisites, duplicate paths and LDL layer selection |
+| `reference.lefdef-heads` | Malformed DFM LEFDEF limits and error recovery |
+| `reference.tolerance-edges` | Numeric tolerance expressions, configuration-specific duplicates and local scopes |
+| `reference.parasitic-settings` | PEX floating nets, TICER reduction, unmapped layers, inductance exclusions and via capacitance |
+| `reference.worked.inventory` | All selected whole examples: strict ASTs, node offsets, diagnostics and native format round trips |
 
 ```sh
-ctest --preset msvc -R "reference[.](selection|results|measurements|virtual|trace|macro-numbers)$" --parallel 6 --output-on-failure
+ctest --preset msvc -R "reference[.](selection|results|measurements|virtual|trace|macro-numbers|density|dfm|text|reduction|device-layers)$" --parallel 11 --output-on-failure
 ```
 
 To run the manual-dependent groups concurrently:
 
 ```sh
-ctest --preset msvc -L worked-controls --parallel 6 --output-on-failure
+ctest --preset msvc -L worked-controls --parallel 12 --output-on-failure
 ```
 
-Use the `gcc` preset for GCC. The groups are `reference.worked.source`,
-`reference.worked.layout`, `reference.worked.supply`, `reference.worked.virtual`,
-`reference.worked.trace` and `reference.worked.macro-numbers`. The last checks five examples from the Macros chapter, including its commented-out negative case. These prose examples are separate from the marked dictionary coverage above. Without `SVRF_MANUAL_ROOT` these groups are reported as skipped, not passed.
+Use the `gcc` preset for GCC. List the 42 manual-dependent groups with
+`ctest --preset msvc -L worked-controls -N`. For the typed layout, LVS, PERC and PEX
+directives, run the synthetic and manual groups together with
+`ctest --preset msvc -R "reference[.](worked[.])?(directive-fields|pex-fields|selectors|pex-parameters|extraction-controls|dfm-specifications|comparison-controls|geometry-contracts|extraction-contracts|check-settings|extraction-models|netlist-reduction|layout-checks|comparison-settings|parasitic-settings)$" --output-on-failure`.
+
+The device-layer group checks eight marked blocks from `DEVICE LAYER`, `LVS ANNOTATE DEVICES` and `LVS PUSH DEVICES`, including companion device declarations. Four unmarked listings and a template example with adapted comments are separate checks. Run both groups with `ctest --preset msvc -R "reference[.](worked[.])?device-layers$" --output-on-failure`.
+
+The reduction group checks 13 marked blocks from ten `LVS REDUCE` topics. One also has a positional test. Five further programs and one fragment with an added selector come from the computation chapter and do not increase dictionary coverage. To run both reduction groups, use `ctest --preset msvc -R "reference[.](worked[.])?reduction$" --output-on-failure`.
+
+The text group checks 16 marked blocks across nine topics, including `ATTACH`, `DRC MAP TEXT` and the port depth settings. It also checks the SVRF portions of three examples containing ellipses, without counting those as whole blocks. To run just the text suites, use `ctest --preset msvc -R "reference[.](worked[.])?text$" --output-on-failure`.
+
+The DFM group checks two marked `DFM SPACE` examples and ten `DFM FILL` blocks, including the paired database writers. The unmarked `RECTANGLE_FILTER` example is a separate check.
+
+The enclosure group checks two marked blocks and four unmarked listings. The trace group checks six marked `DEVICE` examples, the two device computation samples and both `HIDDEN PROPERTY` examples. The four chapter examples do not count toward the dictionary inventory. The layout group checks 25 marked blocks from six layout-edit topics. It also enables the commented `LAYOUT RENAME TEXT ORDER` switch in memory to test `DICTIONARY` without counting a second example. The density group checks 20 marked blocks: eight for `DENSITY` and twelve for `DENSITY CONVOLVE`. It also checks the unmarked `LITHO FILE` example. The macro and density groups also check the numeric arguments and density option fragments in the Macros chapter, including the commented-out negative numeric example. These prose examples are separate from the marked dictionary coverage above. Without `SVRF_MANUAL_ROOT` these groups are reported as skipped, not passed.
 
 Substitute the `gcc` preset for a GCC build. The measurements group also checks
 one deck where a single `MAG` has two independent findings and a path-width
@@ -240,6 +446,14 @@ The selection group also combines a selector, an output map and a `SNAP` assignm
 Ordinary numeric bounds can use the 12 standard math functions, including two-argument `MIN` and `MAX`. Thus `DRC TOLERANCE LENGTH ABS(-181)` reports the same angle error as a literal 181. The original expression stays in the AST. Numeric `!` is preserved in `UnaryOp.op` (layer negation remains `NOT`); it tests for zero and `~` tests for a nonpositive value; `^ % * /` share precedence and group left to right. When all reachable definitions agree, these checks can use earlier numeric variables, including local `DMACRO` declarations. They do not substitute quoted text, read environment variables or evaluate property formulas as ordinary math. Parsed reals too large or too small for a float retain their SVRF spelling when formatted; their rounded values are not used to prove a bound.
 
 `STAMP A BY B` is a `BinaryOp`: `left` is the input and `right` supplies connectivity. With an explicit `ABUT ALSO`, a `ConstrainedExpr` wraps that same node and owns the located option. Both inputs must be original layers or layer sets, or derived polygons. The validator can reject known edge or error inputs; it cannot establish physical connectivity from a rule file alone.
+
+`TEXT LAYER`, `PORT LAYER TEXT`, `PORT LAYER POLYGON`, `PORT LAYER MERGED POLYGON` and `DRC MAP TEXT LAYER` use the full command as `Directive.keywords`. The layer list in `arguments` now consists of located names, quoted strings or layer numbers rather than untyped words. A list can continue across lines. In `DRC MAP TEXT LAYER Labels IGNORE 7 8`, the last argument is a `GeometryOption` named `IGNORE` with its own layer list. `IGNORE` can also appear without a preceding list. A known derived layer is invalid in either list.
+
+`TEXT DEPTH`, `PORT DEPTH`, `DRC MAP TEXT DEPTH` and `LVS BLACK BOX PORT DEPTH` keep `PRIMARY` or `ALL` in `keywords`. A numeric depth is a single expression in `arguments`. Validation checks known depths for non-negative integer values, without assuming a value for an environment variable or an unbound macro parameter. These settings describe selection; the parser does not extract layout text or construct ports.
+
+`DFM SPACE [Via] Metal < 2 BY EXT COUNT == 0 BY LAYER Metal` selects edges from `Via`. The brackets survive formatting as an `EdgeDirectedLayer`. `DRCOp.constraints` holds only the distance bounds. `COUNT` has its own bounds and `BY LAYER` selects one of the two inputs. Both constraints must have an upper bound. Without brackets, output is an error layer by default or polygons with `REGION`. `RECTANGLE_FILTER` requires a single input, `BY INT`, one axis and `REGION`.
+
+`DFM FILL Plan First COLOR Red COMPRESS "Cell_"` stores the specification and output names in `operands`, using `TraceName` for bare names and `StringLiteral` for quoted names. Read `COLOR`, compression options, `ENVELOPE` and `BLOCKOUT` from ordered `GeometryOption` modifiers. Only `BLOCKOUT` takes a polygon input. Validation checks static specification visibility, explicit output names in a single unambiguous definition, option combinations and positive integral versions. Dynamic macro names and conditional output lists are not guessed. The parser does not generate fill or verify that a database writer includes every hierarchy layer.
 
 `RECTANGLES` puts the two lengths and one or two spacings in `DRCOp.operands`. Each must be positive. Its located options distinguish nonnegative offsets, a four-coordinate `INSIDE OF` window, an `INSIDE OF LAYER` polygon restriction, and `MAINTAIN SPACING`. A layer restriction and a window cannot both be present. Negative window coordinates need parentheses.
 
@@ -317,6 +531,25 @@ When two alternative operation headers share following rows, `GridDirectionChoic
 
 `DFM CRITICAL AREA` keeps its primary input in `DRCOp.operands`. Each `S` clause becomes a `DefectRadius` with its own scalar `value` and optional `output` marker. Without a marker the default is the largest radius; the AST does not invent an `OUTPUT` token. The optional `OPENVIA` enclosure and `EXCLUDE EDGE` input are layers, not scalar parameters. Validation checks known radii, ordering, depth, mode-specific options and connectivity dependence for non-polygonal `SHORT`. It does not compute critical areas or inspect layout geometry.
 
+`DEVICE` and `DEV` own their bracketed fields even across line breaks. `Device.aux_layers` contains only the recognition layers before the property specification. Code reading bracketed strings from that list or looking for a following standalone `PropertyBlock` should use these fields instead:
+
+- `property_specification` is absent, a `DeviceParameters` list of located values, or a `PropertyBlock`. For example, `[6.760E-2 0]` has two values, not one exponent.
+- `annotation_layers` contains located `LayerRef` nodes after the specification. `annotation_program` holds the optional second `PropertyBlock`. No program and an explicit empty `[]` are distinct.
+- `PropertyBlock.controls` preserves preceding `DeviceDebug` instance ranges and annotation `DeviceSelect` layer lists in order. A device's annotation program can use properties declared by its computation program, including `HIDDEN PROPERTY`, subject to preprocessor guards. Temporary assignments do not cross that boundary. Conditional branches accept a single assignment, a nested `IF` or a braced body.
+- `DFM_NUM_VAL`, `DFM_STR_VAL` and `DFM_VEC_VAL` (including long forms) keep their second argument as a `DfmPropertyLabel` with its source span, even for bare keys such as `AREA` and `PERIM`. The layer and optional pin are still checked.
+
+Validation checks the numeric device type and parameter count for capacitors, resistors and MOS devices, duplicate names within the initial property list and unresolved annotation or selection layers. Parsing does not compute device properties, execute Tcl or inspect opaque payloads.
+
+`DEVICE LAYER` keeps its selector in `DRCOp.modifiers`, for example `MN(Core)` or `TEMPLATE` followed by a name. After `ANNOTATE`, input layers are located nodes and an optional `PropertyBlock` belongs to the operation, including when it starts on another line. Multiple inputs require a nonempty program. The optional `EXCLUDE UNUSED` and `PROPERTY` flags follow the annotation.
+
+`LVS ANNOTATE DEVICES` takes one named `DEVICE LAYER ... ANNOTATE` result. The validator checks its source and repeated uses on overlapping branches. It also follows derived layers into `CONNECT`, `SCONNECT` and device recognition inputs. A device's separate annotation inputs are not recognition inputs. `LVS LARGE DEVICE LAYER` takes original layer names, not numbers. These checks do not resolve template uniqueness, establish primary derivation membership or test physical contact.
+
+`LVS PUSH DEVICES` accepts `YES`, `YES LDE`, `LDE` or `NO`, plus a separate `SEPARATE PROPERTIES YES` or `NO` declaration. Each form can appear once per active configuration. Separation requires device pushdown. The trailing `AGF` in `SEPARATE PROPERTIES YES AGF` is a compatibility extension observed in rule decks, not a documented choice in the reference used by the tests.
+
+`LVS REDUCE M(core) SERIES S D YES [ TOLERANCE W 0 EFFECTIVE W W = SUM(W) ]` has a `DeviceSelector` followed by located `GeometryOption` arguments for the mode, pins and switch. Built-in forms such as `LVS REDUCE PARALLEL MOS` keep the full command in `Directive.keywords`. `LVS REDUCE SEMI SERIES MOS` remains a simple switch.
+
+For bracketed reductions, `Directive.arguments` retains the original program as its last string. The formatter uses that string, not a second copy generated from `Directive.property_block`. Read the structured block for `ReductionCheck` fields within `TOLERANCE` and `VALUE` controls, declared `EFFECTIVE` properties and computation statements. Zero tolerance is accepted for compatibility with existing rule decks. Negative tolerances, repeated tests, invalid built-in pin pairs and missing output assignments are diagnosed locally. This does not resolve duplicate rules across the deck, prove assignment on every branch or execute device reductions.
+
 `TraceProperty.device` retains its original string interface. The additional `selector` is a located `DeviceSelector` with separate component type and optional subtype; it is null for `TRACE PROPERTY NO`. Its ordered `TraceField` arguments keep each source property, layout property and tolerance with its own optional parameter. A balanced bracketed computation remains opaque, including statement-looking lines.
 
 Whole-deck validation distinguishes numeric and string comparisons, and basic rules from list-specific overrides. A duplicate uses the device type, subtype, source property and optional source SPICE parameter, not the destination or tolerance. Programs with subtypes are supported. A program and a built-in comparison for the same device type can coexist only when both name different cell lists. List declarations and case settings may follow their use. Device type and subtype case follow the respective LVS comparison options with both inputs case-sensitive; primitive device names and property names compare without case. A reachable `TRACE PROPERTY NO` cuts off later comparisons on that branch.
@@ -329,13 +562,31 @@ Pass a variable name directly: `CMACRO Take Width` is a name argument, whereas `
 
 A macro formal inside a numeric argument is checked after substitution. For example, if `Relay P` passes `(12 / P)` to another macro, calling `Relay` with `2` is valid, with a variable name is not, and with `0` reports `semantic.numeric.domain` at the caller. The same checks apply to inline calls and `DEVICE ... CMACRO`. In ordinary numeric fields, this diagnostic covers provable division or modulo by zero, an invalid real power, a negative square root, or a nonpositive logarithm. It does not evaluate property programs or guess a value for an unknown operand.
 
+A call may put its macro name on the next line. A `CMACRO` with a known signature can also take additional actuals from the following lines, up to the declared count. A new assignment, rule, operation or preprocessor directive still starts separately. For a forward call or conflicting signatures, use the explicit `FMACRO` argument list to make a split across lines unambiguous. An unclosed list or numeric group is diagnosed without consuming the next assignment or rule. The same signature lookup works across verified plaintext protection blocks.
+
 Zero is a valid tolerance. `STRING` excludes numeric tolerances and parenthesized SPICE parameters; `NO CELL LIST` excludes tolerances and computations. A scale requires both a positive factor and a quoted `UNITS` label. Only literal numeric values are range-checked.
+
+`RECTANGLE ENCLOSURE` takes two polygon inputs. Its ordered `GeometryOption` modifiers include one or more `GOOD` or `BAD` rules. Each rule has four `EnclosureSide` arguments. Read `spacing` and the optional `metric` for each side; `OPPOSITE EXTENDED` owns its distance rather than consuming another side. Spacings must be nonnegative and strictly positive with an explicit metric. Known extension distances must be positive. `ABUT` owns the angle bounds, not the side spacings. The result is a polygon layer.
 
 `RECTANGLE` and `NOT RECTANGLE` are single-layer `DRCOp` selections in either prefix or postfix form. Read the first side bounds from `constraints`, and the second side and aspect bounds from the `BY` and `ASPECT` geometry options. `MEASURE EXTENTS` is one option, not another operation. `ENCLOSE RECTANGLE` and its negative instead have three operands: the input layer, width and length. Validation checks known dimensions and option combinations; no polygons or edges are computed.
 
 `NET AREA RATIO` keeps a bracketed calculation distinct from the comparison applied to its result. In the AST, look for a `BracketExpr` modifier and separate `constraints`. `OVER` and per-layer measurement qualifiers belong to the input; a `RatioReport` owns its case-sensitive output filename, report layers and limits. Validation distinguishes `AREA(layer)`, accumulated `VALUE(layer)`, and coupled `AREA()`. It does not measure layout geometry, write reports, or infer fields hidden in conditional fragments.
 
 For `DENSITY`, `STEP 4 -1` is one subtraction; `STEP 4 (-1)` supplies a separate, invalid negative second axis. `DensityDimensions.values` preserves this difference through formatting. Validation checks positivity and even division on each statically known axis; it does not infer unknown variable values. `DensityReport.destination` preserves case in filenames and treats quoted pipe commands as data. These checks do not evaluate geometry or certify all density formulas and options.
+
+A density calculation is a `BracketExpr` in `DRCOp.modifiers`, separate from the input layers and the comparison in `constraints`. Both a leading calculation and one after grid or report options keep their brackets. `AREA()` means window area. `AREA(layer)` must use a density input, not the `INSIDE OF LAYER` boundary. The validator checks known layer identities, empty or repeated formulas, function names and argument counts. It does not evaluate window data.
+
+For `DENSITY CONVOLVE`, the first operand is the input. An optional marker is not an input to `AREA`. The operation requires a comparison and a `FILE`; `WINDOW` takes one dimension. `DensityFile.parameter_block` keeps a named parameter block, while `DensityFile.inline_text` retains the bracketed inline text. Inline parameters must be on lines between the brackets.
+
+`LITHO FILE` declarations are `Directive` nodes with two keywords and two located arguments: the case-preserving `StringLiteral` name and the bracketed `OperationClause` text. Brackets inside quoted strings or comments do not close the body. Text inside it is not expanded as SVRF `INCLUDE` statements. Duplicate names are compared without ASCII case distinctions and only on overlapping preprocessor branches. A conflict on some but not all branches is a warning unless strict mode is enabled.
+
+A convolution can refer to a later declaration. For a matching local name or inline block, static checks cover required kernel fields, mixing Gaussian and fractal kernels, nonpositive numeric fractal exponents, missing `RMAX`, `PARTIAL AUTO` without `CONVOLUTION_GRID AUTO`, and the marker/`fill_layer` pairing. Delimiter lines, comments and embedded SVRF are not kernel options. Unmatched names can denote external files: the validator does not open them, execute embedded code or validate the complete technology-file language.
+
+Run `python -B -m unittest tests.test_density tests.test_density_macros tests.test_litho tests.test_reference_density` to check both forms. The reference tests require `SVRF_MANUAL_ROOT`.
+
+A `DMACRO` can supply a sequence of density options without defining an operation. Its recognized option fragments are `DensityOptions` nodes; each keeps the same typed option fields used directly in `DENSITY`. A call that supplies those options is a `MacroCall` in the operation's `modifiers`, not a separate rule statement. A following `RDB` remains on that operation. A known macro that produces a complete operation remains a separate call in the rule body.
+
+Validation combines the direct and supplied options in order, using known numeric actuals and reachable preprocessor branches. It checks grid sizes and dependencies such as `CORNER` requiring `GRADIENT`, as well as the `PRINT ONLY` and `RDB` conflict. An unresolved fragment is not used to prove that an option is missing. The AST and formatter preserve the template and the call instead of expanding unrelated rule text.
 
 An [earlier screen of the 1,266 blocks then unselected](BENCHMARK.md#screening-the-remaining-topics) found 778 with matching trees and stable formatted output, 474 rejected by all builds, and 14 discrepancies across 12 topics. Each discrepancy was in output, a script or an illustration rather than a standalone rule. Agreement alone is not proof of correct interpretation.
 
@@ -363,7 +614,19 @@ For `DFM PROPERTY SELECT SECONDARY`, read input layers from `DRCOp.operands`. Pr
 
 `DEANGLE` requires a positive deviation that is an integer multiple of one database unit under the applicable `PRECISION`. That grid restriction does not apply to the positive factor in `MAGNIFY` or the positive marker size in `EXPAND TEXT`. The latter keeps text patterns separate from the optional original layer, including when the size is a product or function call.
 
+`DFM SHIFT` takes one input layer and a `BY` option with two scalar expressions or property labels. A qualified input such as `EDGE::wire` is a layer, not the longer `DFM SHIFT EDGE` head. `DFM DEANGLE`, `DFM MERGE` and `DFM PARTITION` produce polygon layers. `DFM MERGE` also records the merged state for later operations.
+
 `DFM SHIFT EDGE` takes a derived edge or error layer. Brackets select edge output; plain input produces error clusters. Direction, extension, offset and end selection are ordered `GeometryOption` nodes. An explicitly quoted property is a `DfmPropertyLabel` (case preserved), not a numeric variable. Validation checks incompatible output modes and known input kinds. Negative distances that suppress runtime output are not syntax errors.
+
+`WITH EDGE` accepts count comparisons on either side of the edge operand. They form a single interval, checked for nonnegative integer counts and contradictory bounds. `OR EDGE` requires derived edges. Among edge predicates, only touch variants accept `ENDPOINT ALSO` or `ENDPOINT ONLY`. An extra operand is reported at its own position, not parsed as another statement.
+
+`PEX XCELL PRECEDENCE` retains `STATEMENT` or `FILE` and optional `BEST` as located options. Validation checks for multiple settings on the same preprocessing path. `PEX MAP REQUIRED` checks physical layers, not selectors or calibrated model names. `PEX FIELDSOLVER CELL_ARRAY` and `BOUNDARY` are checked for axis conflicts. `DRC SELECT RDB` and `DRC UNSELECT RDB` distinguish operation selectors from rule and group names.
+
+Quote wildcard cell names, as required by the `PEX XCELL` syntax. For compatibility with the precedence example, the parsers also accept an attached trailing `*` on a simple unquoted name before `IDEAL`, `PRIMITIVE IDEAL` or `PCDEF [INTRINSIC]`. This exception does not extend to lists, embedded wildcards or layer names.
+
+`PEX CORNER` preserves calibrated names and checks that the first is `typical`. When declarations cover every path to a use, validation checks `PEX CORNER CUSTOM` references and `PEX XACT CORNER` requests against those declarations. XACT retains all DP names, warns at the fourth, and checks temperature expressions. `PEX MARKER` distinguishes default and named settings. `PEX REPLACE` checks connectivity and keeps `INSIDE` separate from layer operands. `PEX IDEAL` accepts an optional resistance; `PEX IDEAL XCELL` remains a separate command. `PEX PROBE FILE`, `PEX XACT NOXREF` and `PEX GENERATE DRIVER FILE TAG` preserve filenames, replacement text and tag options as typed fields.
+
+`PEX FIN`, `PEX ELAYER`, `PEX DEF PORT MAP`, `PEX RESISTANCE BAR VIA` and `PEX RESISTANCE OPEN LAYER` distinguish layer references from tags and DEF names. `PEX GROUND` and `PEX POWER` accept layout or source net names, including `?` patterns. Source names require `SOURCE PATH` and `SOURCE PRIMARY`. `PEX GROUND LAYER` resolves polygon layers instead of nets. `PEX BIAS PREFERRED DIRECTION` uses calibrated identifiers, while `PEX NETLIST EMIR_RES` distinguishes `ALL`, patterns and explicit layers.
 
 `DFM EXPAND EDGE` also accepts property names in quotes. It requires at least one nonnegative inward or outward expansion. `OFFSET` allows one expansion direction; a negative offset suppresses runtime output rather than making the rule invalid. `CORNER FILL` excludes both `EXTEND BY` and `OFFSET`. The result is merged unless `UNMERGED` is specified.
 
@@ -413,7 +676,7 @@ The primary `LAYOUT SYSTEM` format and an optional quoted OpenAccess version may
 
 Symbol lookup and connectivity recognize the same unchanged preprocessor test even under different enclosing conditions. For example, a layer declared under `#IFDEF FEATURE` is available under a later `#IFDEF FEATURE`, but not under `#IFNDEF FEATURE`. Rule- and macro-local layers can be referenced before their assignment within that scope; a `VARIABLE` used directly must still have been declared by that point. Macro signatures are checked only on compatible branches. Complete branch pairs can establish availability at any supported nesting depth. For alternatives nested in different orders, the additional check considers up to six undecided predicates; more complex configurations can remain unproven.
 
-`#UNDEFINE $mixFlag` retains the single, case-sensitive argument `$mixFlag`. It is not the rule-file target `mixFlag` or the shell target `$MIXFLAG`. Ordinary literal comparisons, including simple quoted values with spaces, ignore ASCII case; `#IFDEF_EXP` patterns retain case and are not executed. A redefinition or unresolved include in one arm cannot change its sibling. After `#ENDIF`, a possible change can invalidate an earlier assumption. The validator does not read the shell to select a configuration.
+`#DEFINE $mixFlag ready` and `#UNDEFINE $mixFlag` use a case-sensitive environment name distinct from `$MIXFLAG` and the rule-file name `mixFlag`. In a value, `$` is literal, not a lookup. Simple literal comparisons ignore ASCII case, including quoted values with spaces. The validator does not read the host environment, run `#IFDEF_EXP` patterns or infer `CALIBRE_VERSION`.
 
 ASTs and diagnostics normally contain source data. Omitting positions with `tree.to_dict(include_position=False)` still exposes identifiers, filenames, and payloads. Use `tree.to_dict(redact_source=True)` for structure without source values, and `diagnostic.to_dict(redact_source=True)` for diagnostic codes, severity, and numeric positions without messages or provenance. Corpus commands redact paths, symbols, and exception text by default; `--show-private-details` is for local debugging. Review even aggregate reports before sharing. Private decks, manuals, and local-only utilities are not required for the public tests and should stay outside a distribution.
 
@@ -457,5 +720,7 @@ Replace the file argument with a directory to try **every regular file recursive
 | [baseline.py](baseline.py) and [coverage_analysis.py](coverage_analysis.py) | Optional corpus metrics, documented command inventory, and direct manual example coverage. |
 
 The Pratt parser builds its prefix and infix dispatch registries from the packaged expression schemas. An operation such as `STAMP` uses the ordinary operation registry in a rule, an assignment or a nested expression; it does not need a second prefix-specific dispatch entry.
+
+For typed directives, [the family registry](svrf_parser/typed_directives.py) shares command ownership across parsing, formatting and validation. Match the full head before interpreting its fields: for example, `PEX NETLIST LINEWRAP` is not an output request. The C port mirrors these families in `src/typed_directives.c`. Its generated command and operation tables can be checked against the Python package with `reference.tables`.
 
 For parser changes, add a reduced regression under `tests/`. When a change affects a shared operation contract or the normalized AST, check the C port and its differential tests as well.

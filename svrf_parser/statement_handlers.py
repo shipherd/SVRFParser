@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
-from . import ast
+from . import ast, density
 from . import layout_inputs, pin_reports, report_warnings, result_limits, result_reporting, results_database, rule_selection
 from . import virtual_connect
 from . import directional_sizing, extents, layout_cell_lists, layout_exceptions, layout_preservation, layout_windows, neighbor, result_magnification, single_layer_selection, push, width_selection
-from .command_dictionary import GEOMETRY_TOLERANCES, LAYOUT_FORMATS, NAMED_DIRECTIVES, OPENACCESS_FORMATS, PROPERTY_MATCH, STMT_STARTS, match_tokens, property_name_count
-from .measurement_fields import argument as measure_argument, no_extra_field
+from .command_dictionary import (GEOMETRY_TOLERANCES, LAYOUT_FORMATS, NAMED_DIRECTIVES, OPENACCESS_FORMATS, PRECISION_HEADS,
+                                 PROPERTY_MATCH, STATEMENT_ROUTES, STMT_STARTS, compact_field_part,
+                                 dfm_control_suffix, incomplete_tokens, match_tokens, property_name_count)
+from .measurement_fields import argument as measure_argument, atom_end, head as field_head, next_field_infix, no_extra_field
 from .keywords import _DIRECTIVE_HEADS
+from . import device_layers, layout_edits, lvs_devices, lvs_reduce, typed_directives, text_controls
 from .exceptions import ParseError
 from .name_syntax import NAME_PART_TYPES
 from .modifiers import QuotedScalar
+from .rule_groups import closed_string
 from .dfm_spec_parser import DfmSpecParserMixin, _DFM_MODES
 from .pattern_match import PatternMatchParserMixin
 from .pex_thickness import parse_thickness
 from .pex_control import parse as parse_xact_control
 from .dfm_defaults import matches_defaults
+from .database_units import PrecisionArguments
 from .dfm_database import parse as parse_database
+from . import dfm_random
 from .perc_parser import PercParserMixin
 from .ratio_clauses import RatioClauseParserMixin
 from .statement_schema import STATEMENT_SCHEMA_REGISTRY
@@ -35,6 +41,20 @@ _OUTPUT_CONTROLS.update(virtual_connect.TYPED_COMMANDS)
 
 class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, PatternMatchParserMixin, PercParserMixin, RatioClauseParserMixin):
     """Statement CST dispatch and concrete statement-family handlers."""
+
+    def _reject_incomplete_dfm_control(self, end):
+        # A guarded control cannot fall back to an expression that consumes the next definition.
+        i = dfm_control_suffix(self.tokens, end)
+        if i is None:
+            return
+        stop = i
+        if self.tokens[i+1].raw in {":", "::"} and self.tokens[i+2].type in {TT.NEWLINE, TT.EOF}:
+            i, stop = i+1, i+2
+        elif not self._field_definition(i):
+            return
+        t = self.tokens[i]
+        raise ParseError("Incomplete DFM control statement", t.line, t.col, t,
+                         recovery_end=stop, recovery_limit=stop)
 
     def _consume_head_from_statement_cst(self, expected_prefix=None):
         statement_cst = self._statement_cst_at_current()
@@ -102,6 +122,9 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
     def _parse_expression_statement_from_cst(self):
         return self._parse_expression(stop_on_newline=True, context="scalar" if self._active_statement_cst("property") else "layer")
 
+    def _parse_dictionary_statement(self):
+        return self._parse_dictionary_directive(*match_tokens(self.tokens, self.pos))
+
     def _parse_statement_from_cst(self, mode, statement_cst):
         if statement_cst is None:
             return NO_UNIT_DISPATCH
@@ -130,6 +153,8 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
         return NO_UNIT_DISPATCH
 
     def _parse_statement(self, mode):
+        if mode == "top" and self._cur().type == TT.IDENT and self.tokens[self.pos+1].raw == ":":
+            typed_directives.drc_rdb_select.reject_prefix(self)
         if mode in {"top", "rule", "macro"} and self._selections[0]:
             t = self._cur()
             if (t.raw in single_layer_selection.CMP or t.value in single_layer_selection.START) and single_layer_selection.primary_at(self, self.pos) is not None:
@@ -163,25 +188,51 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
             local_control = candidate and (candidate[0].name in rule_selection.CHECK_SELECTIONS or
                                            candidate[0].name in virtual_connect.TYPED_COMMANDS)
         if ((mode in {"top", "macro"} or mode == "rule" and self._cur().value == "DFM" or local_control)
-                and self._cur().type == TT.IDENT and self._cur().value in STMT_STARTS
+                and self._cur().type == TT.IDENT and (self._cur().value in STMT_STARTS or self._cur().value == "LITHO")
                 and not self._segmenter.starts_assignment_at(self.pos) and not self._segmenter.starts_rule_check_at(self.pos, "top")):
             if self._cur().value == "PEX":
                 thickness = parse_thickness(self)
                 if thickness is not None:
                     return thickness
             hit = match_tokens(self.tokens, self.pos)
+            if not hit and mode in {"top", "macro"}:
+                partial = incomplete_tokens(self.tokens, self.pos, self._field_definition, self._prefix_boundary)
+                if partial:
+                    command, end = partial
+                    if command.route != "prefix":
+                        return self._parse_dictionary_directive(command, end)
+                    if self._ends_command_prefix(end):
+                        start = self._cur()
+                        self.pos = end
+                        return ast.Directive(keywords=command.name.split(), **self._loc(start))
+                    if (self.tokens[end].type == TT.STRING or self.tokens[end].type == TT.IDENT and
+                            (self.tokens[end+1].raw in {":", "::"} or self._compact_field_end(end, path=True) > end+1)):
+                        return self._parse_dictionary_directive(command, end)
+            if hit and hit[0].name == "DFM" and mode in {"top", "macro"}:
+                self._reject_incomplete_dfm_control(hit[1])
+            if hit and hit[0].name == "LITHO FILE":
+                return self._parse_litho_file(hit[1])
             if hit and hit[0].name == "PEX XACT CONTROL":
                 return parse_xact_control(self, hit[1])
             if hit and hit[0].name == "DFM PATTERN MATCH REPORT":
                 return self._parse_pattern_report(*hit)
             if mode != "rule" and hit and hit[0].name == "DFM DATABASE":
                 return parse_database(self, hit[1])
-            if hit and (mode in {"top", "macro"} or hit[0].name in _OUTPUT_CONTROLS or hit[0].name in rule_selection.CHECK_SELECTIONS) and hit[0].route in {"closed", "statement", "filename"}:
+            if hit and hit[0].route in STATEMENT_ROUTES and (
+                    mode in {"top", "macro"} or mode == "rule" and hit[0].name == "DFM ASSERT"
+                    or hit[0].name in _OUTPUT_CONTROLS or hit[0].name in rule_selection.CHECK_SELECTIONS):
                 return self._parse_dictionary_directive(*hit)
         if mode == "macro":
+            if (self._at_ident("DEVICE") and self._peek().value not in {":", "::"}
+                    and not device_layers.starts_at(self.tokens, self.pos)
+                    and not self._field_definition(self.pos)):
+                return self._parse_device()
             shape = self._pattern_macro_option(self.pos)
             if shape:
                 return self._pattern_clause(shape)
+            fragment = density.parse_fragment(self)
+            if fragment is not None:
+                return fragment
         if mode == "ratio_clause":
             if self._cur().type == TT.PREPROCESSOR:
                 return self._ifdef_steps(mode)
@@ -255,6 +306,22 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
             return closing_stmt
         return self._parse_unknown(mode)
 
+    def _parse_litho_file(self, end):
+        start = self._cur()
+        self.pos = end
+        name_start = self._next_non_newline_index()
+        name = self._located_literal_field(path=False)
+        if not name or not name.value:
+            self._field_error("LITHO FILE requires a name", name_start, through_boundary=True)
+        i = self._next_non_newline_index()
+        if self.tokens[i].type != TT.LITHO_BODY:
+            if self.tokens[i].raw == "[":
+                self._field_error("Unterminated LITHO FILE block", i, through_boundary=True)
+            self._field_error("LITHO FILE requires a bracketed parameter block", i, through_boundary=True)
+        self.pos = i+1
+        body = self._finish_node(ast.OperationClause(self._verbatim_tokens(i, self.pos)), i)
+        return ast.Directive(keywords=["LITHO", "FILE"], arguments=[name, body], **self._loc(start))
+
     def _compact_field_end(self, start, *, path=False):
         i = start + 1
         braced = False
@@ -264,16 +331,83 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
                 braced = True
             elif braced and t.type == TT.SYMBOL and t.value == "}":
                 braced = False
-            elif t.type not in {TT.IDENT, TT.NUMBER} and not (
-                    t.type == TT.SYMBOL and (t.value in {".", "/", "\\", ":", "::", "$", "-", "+", "~", "?", "*"}
-                                             or path and t.value == "%")):
+            elif not compact_field_part(t, path):
                 break
             i += 1
         return i
 
+    def _directive_infix(self, i, *, plain):
+        if next_field_infix(self, i, {"BY"}):
+            return True
+        if self.tokens[i].type not in NAME_PART_TYPES:
+            return False
+        op = atom_end(self, i)
+        if (op is None or not plain and op == i + 1
+                or not field_head(self, op, {"AREA", "LENGTH", "PERIMETER", "ANGLE"})):
+            return False
+        comparison = self._next_non_newline_index(op + 1)
+        if self.tokens[comparison].raw not in self._segmenter.config.comparison_symbols:
+            return False
+        rhs = self._next_non_newline_index(comparison + 1)
+        return self._segmenter.can_start_expression_token(self.tokens[rhs]) and not self._field_definition(rhs)
+
+    def _filename_infix(self, i):
+        if not self._segmenter.starts_infix_line(i):
+            return False
+        # A complete command or a prefix COPY with its own input cannot use
+        # the preceding filename as its left operand.
+        op = i + 1
+        following = match_tokens(self.tokens, op)
+        if following and following[0].route in STATEMENT_ROUTES:
+            return False
+        if field_head(self, op, {"COPY", "MERGE", "AREA", "LENGTH", "PERIMETER", "ANGLE"}):
+            rhs = self._next_non_newline_index(op + 1)
+            if self._segmenter.can_start_expression_token(self.tokens[rhs]) and not self._field_definition(rhs):
+                return False
+        return True
+
+    def _prefix_boundary(self, end):
+        """Only split a stranded prefix at a real boundary, not an extension word."""
+        token = self.tokens[end]
+        if token.type in {TT.EOF, TT.NEWLINE, TT.PREPROCESSOR, TT.RULE_COMMENT} or token.raw == "}":
+            return True
+        if self._field_definition(end) or token.raw == "(" and self._segmenter.starts_infix_line(end):
+            return True
+        if self._directive_infix(end, plain=False):
+            return True
+        if token.type == TT.IDENT and (self.tokens[self._next_non_newline_index(end+1)].raw in {":", "::"} or
+                                       self._compact_field_end(end, path=True) > end+1):
+            return False
+        return self._field_starts_statement(end)
+
+    def _ends_command_prefix(self, end):
+        if self._prefix_boundary(end):
+            return True
+        # A group can also be the input of MERGE or COPY. Resolve those heads first.
+        if self.tokens[end].raw != "(" or atom_end(self, end) is None:
+            return False
+        i = end
+        while self.tokens[i].raw == "(":
+            i = self._next_non_newline_index(i + 1)
+        if self._directive_infix(i, plain=True):
+            return True
+        token = self.tokens[i]
+        return (token.type == TT.IDENT and token.value in self._segmenter.config.expression_prefix_words
+                and (self.tokens[i+1].type in NAME_PART_TYPES or self.tokens[i+1].raw == "("))
+
     def _parse_dictionary_directive(self, command, end):
         start = self._cur()
         head = command.name.split()
+        if tuple(head) in dfm_random.HEADS:
+            return dfm_random.parse(self, head, end)
+        if family := typed_directives.FAMILIES.get(tuple(head)):
+            return family.parse(self, head, end)
+        if tuple(head) in device_layers.HEADS:
+            return device_layers.directive(self, head, end)
+        if tuple(head) in lvs_devices.HEADS:
+            return lvs_devices.parse(self, head, end)
+        if lvs_reduce.applies(head):
+            return lvs_reduce.parse(self, head, end)
         if tuple(head) in virtual_connect.HEADS:
             return virtual_connect.parse(self, head, end)
         if tuple(head) in layout_inputs.HEADS:
@@ -298,11 +432,15 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
             return layout_preservation.parse(self, head, end)
         if tuple(head) in layout_cell_lists.HEADS:
             return layout_cell_lists.parse(self,head,end)
+        if tuple(head) in layout_edits.HEADS:
+            return layout_edits.parse(self, head, end)
         if tuple(head) in layout_windows.HEADS:
             return layout_windows.parse(self,head,end)
+        if tuple(head) in text_controls.HEADS:
+            return text_controls.parse(self, head, end)
         if domain := GEOMETRY_TOLERANCES.get(tuple(head)):
             self.pos = end
-            value = measure_argument(self, (), command.name, "an angle" if domain == "angle" else "a distance",
+            value = measure_argument(self, (), command.name, "an angle" if domain == "angle" else "a " + domain,
                                      numeric=True, keep_next=True)
             no_extra_field(self, command.name)
             return ast.Directive(keywords=head, arguments=[value], **self._loc(start))
@@ -314,13 +452,18 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
                 i = self._next_non_newline_index()
                 if node.arguments and i != self.pos:
                     break
+                if node.arguments and self._directive_infix(i, plain=True):
+                    break
                 t = self.tokens[i]
                 if (t.type == TT.IDENT and self._compact_field_end(i,path=True) == i+1
-                        and (self._field_starts_statement(i) or self._segmenter.starts_infix_line(i))):
+                        and (self._field_starts_statement(i) or self._filename_infix(i))):
                     break
                 name = self._literal_field(path=True)
                 if name is None:
                     break
+                if t.type == TT.STRING and not closed_string(t.raw):
+                    raise ParseError("Unterminated quoted filename", t.line, t.col, t,
+                                     recovery_end=i+1, recovery_limit=i+1)
                 node.arguments.append(QuotedScalar(name))
                 sites.append(self._finish_node(ast.LayerRef(name),i))
             node._argument_sites = tuple(sites)
@@ -341,11 +484,22 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
             node = ast.Directive(keywords=head, arguments=layers, **self._loc(start))
             node._argument_sites = tuple(sites)
             return node
+        head_start = self.pos
         self.pos = end
-        values = []
-        precision = command.name in {"PRECISION", "LAYOUT PRECISION", "DRC RESULTS DATABASE PRECISION"}
+        precision = tuple(head) in PRECISION_HEADS
+        values = PrecisionArguments() if precision else []
+        if command.route == "prefix":
+            # A protected suffix such as DENSITY-X is one literal, not DENSITY.
+            if self.tokens[end].type == TT.STRING or self.tokens[end+1].raw in {":", "::"}:
+                values.append(self._parse_scalar_argument())
+            else:
+                self.pos = self._compact_field_end(end, path=True)
+                values.append(QuotedScalar("".join(t.raw for t in self.tokens[end:self.pos])))
         layout_system = tuple(head) in layout_inputs.SYSTEMS
-        system_sites = [] if layout_system else None
+        quoted = command.route == "quoted"
+        incomplete = command.route == "incomplete"
+        guard_first = incomplete or command.name == "LVS BOX CUT EXTENT" or command.name.startswith("LVS SPICE ")
+        sites = [] if layout_system or quoted or precision else None
         named = NAMED_DIRECTIVES.get(command.name)
         compact = precision or bool(named)
         while True:
@@ -356,11 +510,25 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
                 break
             if self._segmenter.starts_assignment_at(i) or self._segmenter.starts_rule_check_at(i, "top"):
                 break
+            # Binary defaults carry case-sensitive filenames and cell affixes.
+            # A value can itself spell an option, so check the prefix grammar.
+            if (command.name == "DFM DEFAULTS" and len(values) >= 3 and values[0] == "RDB"
+                    and values[1] in ("GDS", "OASIS") and values[-1] in ("FILE", "PREFIX", "APPEND")
+                    and not matches_defaults(values)):
+                literal = self._literal_field(path=True)
+                if literal is not None:
+                    values.append(literal)
+                    continue
             field_end = self._compact_field_end(i) if compact and token.type != TT.STRING else i+1
             option = token.type == TT.IDENT and command.forms and any(
                 form[:len(values)+1] == (*values, token.value) for form in command.forms)
             if layout_system and not values and token.type == TT.IDENT and token.value in LAYOUT_FORMATS:
                 option = True
+            if command.route == "closed" and not option and self._directive_infix(i, plain=True):
+                break
+            if ((values or guard_first) and (incomplete or quoted or precision)
+                    and not option and next_field_infix(self, i)):
+                break
             if command.name == "DFM DEFAULTS" and token.type in (TT.IDENT, TT.NUMBER, TT.STRING):
                 option = matches_defaults([*values, token.value], partial=True)
             keyword = token.type == TT.IDENT and field_end == i+1 and (
@@ -375,13 +543,18 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
             if (token.type == TT.IDENT and not option and field_end == i+1
                     and (match_tokens(self.tokens, i) or self._segmenter.starts_line_statement_at(i))):
                 break
-            minimum = 1 if compact else command.min_args
+            if precision and values.read_number(self, i, sites):
+                continue
+            minimum = 1 if compact else 0 if incomplete else command.min_args
             continuation = precision and len(values) == 1 and (
-                token.type == TT.NUMBER or token.raw in {"$", "+", "-"})
+                token.type in {TT.NUMBER, TT.IDENT} or token.raw in {"$", "+", "-"})
             if layout_system and len(values) == 1 and token.type == TT.STRING:
                 continuation = type(values[0]) is str and values[0] in OPENACCESS_FORMATS
             if i != self.pos and not option and not continuation and not named and len(values) >= minimum:
                 break
+            if quoted and token.type == TT.STRING and not closed_string(token.raw):
+                raise ParseError("Unterminated quoted argument", token.line, token.col, token,
+                                 recovery_end=i+1, recovery_limit=i+1)
             self.pos = i
             if compact and token.type != TT.STRING:
                 self.pos = field_end
@@ -396,33 +569,47 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
                 else:
                     values.append("".join(str(t.raw) for t in self.tokens[i:field_end]))
             elif token.type == TT.SYMBOL and token.value in {"(", "["}:
+                # TABLE and MATRIX data can nest brace groups inside the function body.
+                braced = command.name == "DFM FUNCTION" and token.value == "["
                 depth = [")" if token.value == "(" else "]"]
                 self._advance()
                 while depth:
                     t = self._cur()
-                    if t.type in (TT.EOF, TT.PREPROCESSOR) or (t.type == TT.SYMBOL and t.value in {"}", "{"}):
+                    if t.type in (TT.EOF, TT.PREPROCESSOR) or (
+                            not braced and t.type == TT.SYMBOL and t.value in {"}", "{"}):
                         raise ParseError("Unterminated directive argument", t.line, t.col, t)
                     self._advance()
                     if t.type == TT.SYMBOL and t.value in {"[", "("}:
                         depth.append("]" if t.value == "[" else ")")
-                    elif t.type == TT.SYMBOL and t.value in {"]", ")"} and t.value != depth.pop():
+                    elif t.type == TT.SYMBOL and t.value == "{":
+                        depth.append("}")
+                    elif t.type == TT.SYMBOL and t.value in {"]", ")", "}"} and t.value != depth.pop():
                         raise ParseError("Mismatched directive argument delimiter", t.line, t.col, t)
                 values.append(self._operation_clause(i, self.pos))
             else:
                 values.append(self._parse_scalar_argument())
-            if layout_system:
-                system_sites.append(self._finish_node(ast.LayerRef(values[-1]), i))
-        if (command.route == "closed" or tuple(head) == layout_inputs.SYSTEM) and head[0] in _DIRECTIVE_HEADS:
+            if sites is not None:
+                sites.append(self._finish_node(ast.LayerRef(values[-1]), i))
+        head_size = len(head)
+        legacy_quoted = quoted and not command.name.endswith(" LAYOUT NETLIST")
+        if (legacy_quoted or command.route == "closed" or tuple(head) == layout_inputs.SYSTEM) and head[0] in _DIRECTIVE_HEADS:
             # Keep the historic Directive keyword/argument split for existing consumers.
             remaining = head[1:] + values
             legacy = head[:1]
-            while remaining and type(remaining[0]) is str and remaining[0] in self._segmenter.config.directive_secondary_words:
+            while (remaining and (not quoted or len(legacy) < head_size) and type(remaining[0]) is str
+                   and remaining[0] in self._segmenter.config.directive_secondary_words):
                 legacy.append(remaining.pop(0))
-            if len(legacy) >= len(head):
+            if quoted or len(legacy) >= head_size:
                 head, values = legacy, remaining
         node = ast.Directive(keywords=head, arguments=values, **self._loc(start))
-        if layout_system:
-            node._argument_sites = tuple(system_sites[len(head)-2:])
+        if quoted:
+            # Legacy directives expose some command words as positional arguments.
+            indices = [i for i in range(head_start, end) if self.tokens[i].type == TT.IDENT]
+            prefix = [self._finish_node(ast.LayerRef(word), i, i+1)
+                      for word, i in zip(values, indices[len(head):])]
+            node._argument_sites = tuple(prefix + sites)
+        elif layout_system or precision:
+            node._argument_sites = tuple(sites[len(head)-head_size:])
         return node
 
     def _handle_closing_delimiter_statement(self, token):

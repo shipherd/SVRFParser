@@ -14,7 +14,7 @@ from svrf_parser.printer import SvrfPrinter
 from svrf_parser.svrf_spec.dictionary_source import build_dictionary, dictionary_leaves
 from svrf_parser.tokens import TokenType as T
 from tests.reference_worked import DECKS as _DECKS, VALIDATE as _VALIDATE, ExampleBlocks as _ExampleBlocks
-from tests.reference_worked import WorkedInventory, evidence_counts, reference_pages
+from tests.reference_worked import DIRECT_EXAMPLES, POSITIONAL_NUMBER, WorkedInventory, evidence_counts, reference_pages
 
 
 class EvidenceSelectionTests(unittest.TestCase):
@@ -24,6 +24,10 @@ class EvidenceSelectionTests(unittest.TestCase):
                                      ("POINTER", "reference", None, None, 0)])
         self.assertEqual(inventory.select("COMMAND ONE", "command ONE On // comment\ncommand one OFF")[0], "closed")
         self.assertEqual(inventory.select("COMMAND", "command Name 7"), ("positional", (("command", "Name", "7"),)))
+        for value in ("0.125", ".25", "2.5e-3", "1E+4"):
+            self.assertEqual(inventory.select("COMMAND", "command " + value)[0], "positional")
+        for value in ("1.2.3", "1+2", "2.0E", "3.5V", "..."):
+            self.assertIsNone(inventory.select("COMMAND", "command " + value)[0])
         for title, text in (("COMMAND", "command one on"), ("COMMAND", "command ..."), ("COMMAND", "// empty"),
                             ("COMMAND ONE", "command one on\nOUTPUT: something"), ("COMMAND", "command 'two words'")):
             self.assertEqual(inventory.select(title, text), (None, ()))
@@ -51,7 +55,7 @@ class WorkedExamplesTests(unittest.TestCase):
         for h in (marked, all_pre):
             h.feed(page)
             h.close()
-        for index in _DECKS["COPY"]:
+        for index in DIRECT_EXAMPLES["COPY"]:
             s = "".join(marked.blocks[index-1]).replace("\xa0", " ")
             expected = []
             for row in re.finditer(r"[^\r\n]+", s):
@@ -158,21 +162,30 @@ class WorkedExamplesTests(unittest.TestCase):
         self.assertEqual(count, 8)
 
     def test_complete_keyword_and_positional_examples(self):
+        from decimal import Decimal
+
+        def field(word):
+            text = str(word)
+            return Decimal(text) if POSITIONAL_NUMBER.fullmatch(text) else text.upper()
+
         root = Path(os.environ["SVRF_MANUAL_ROOT"])
         inventory = WorkedInventory(build_dictionary(root))
         native = os.environ.get("SVRF_NATIVE_EXE")
         labels, paths, trees, closed = [], [], [], []
         counts = {"closed": 0, "positional": 0}
+        selected = set()
         with tempfile.TemporaryDirectory() as tmp:
             for title, blocks in reference_pages(root):
                 for i, source in enumerate(blocks, 1):
                     kind, rows = inventory.select(title, source)
+                    if kind or i in _DECKS.get(title, ()):
+                        selected.add((title, i))
                     if not kind:
                         continue
                     counts[kind] += 1
                     with self.subTest(topic=title, example=i):
                         tree = parse(source, strict=True)
-                        expected = [tuple(w.upper() for w in row) for row in rows]
+                        expected = [tuple(field(w) for w in row) for row in rows]
                         def words(n):
                             yield from n.keywords
                             for arg in n.arguments:
@@ -183,7 +196,7 @@ class WorkedExamplesTests(unittest.TestCase):
                                     yield arg.name
                                 else:
                                     yield arg.value if isinstance(arg, (ast.StringLiteral, ast.NumberLiteral)) else arg
-                        actual = [tuple(str(word).upper() for word in words(n))
+                        actual = [tuple(field(word) for word in words(n))
                                   for n in tree.statements if isinstance(n, ast.Directive)]
                         self.assertTrue(len(tree.statements) == len(rows) and actual == expected,
                                         "Incorrect statement kind, boundary, or argument spelling")
@@ -200,7 +213,10 @@ class WorkedExamplesTests(unittest.TestCase):
                             paths.append(path)
                             labels.append((title, i))
                             trees.append(json.loads(json.dumps(tree.to_dict(False))))
-            self.assertEqual(counts, {"closed": 107, "positional": 275})
+            self.assertEqual(counts, {"closed": 107, "positional": 20})
+            # A move from positional checks to typed fixtures must not lose examples.
+            self.assertGreaterEqual(len(selected), 1621)
+            self.assertGreaterEqual(len({title for title, _ in selected}), 668)
             if not native:
                 return
 
@@ -423,17 +439,13 @@ class WorkedExamplesTests(unittest.TestCase):
     def test_standalone_reference_examples(self):
         root = Path(os.environ["SVRF_MANUAL_ROOT"])
         native = os.environ.get("SVRF_NATIVE_EXE")
-        toc = json.loads((root / "toc.json").read_text(encoding="utf-8-sig"))
-        topics = {n["title"].upper(): n for n in dictionary_leaves(toc)}
+        pages = dict(reference_pages(root, titles=_DECKS))
         for title, indices in _DECKS.items():
-            html = _ExampleBlocks()
-            html.feed((root / topics[title]["href"].replace("\\", "/")).read_text(encoding="utf-8"))
-            html.close()
+            blocks = pages[title]
             for index in indices:
                 with self.subTest(topic=title, example=index):
-                    self.assertGreaterEqual(len(html.blocks), index)
-                    # HTML indentation in published code can use nonbreaking spaces.
-                    source = "".join(html.blocks[index-1]).replace("\xa0", " ")
+                    self.assertGreaterEqual(len(blocks), index)
+                    source = blocks[index-1]
                     try:
                         tree = parse(source, strict=True)
                     except SVRFError:
@@ -441,6 +453,17 @@ class WorkedExamplesTests(unittest.TestCase):
                     self.assertIsNotNone(tree, "Worked example did not parse strictly")
                     self.assertTrue(tree.structurally_equal(parse(SvrfPrinter().emit(tree), strict=True)),
                                     "Formatting changed the curated reference example")
+                    if index == 2 and title in ("LVS CENTER DEVICE PINS", "LVS NETLIST INTERNALLY FLOATING PINS"):
+                        rows = tree.statements
+                        self.assertEqual(len(rows), 2 if title == "LVS CENTER DEVICE PINS" else 1)
+                        for statement in rows:
+                            self.assertIsInstance(statement, ast.Directive)
+                            self.assertEqual(statement.keywords, ["LAYOUT", "NETLIST"])
+                        if len(rows) == 2:
+                            self.assertEqual(rows[0].arguments, ["PIN", "LOCATIONS", "YES"])
+                        self.assertEqual(len(rows[-1].arguments), 2)
+                        self.assertEqual(rows[-1].arguments[0], "WRITE")
+                        self.assertTrue(rows[-1].arguments[1])
                     if title == "DENSITY":
                         grids = [n for n in tree.walk() if isinstance(n, ast.DensityDimensions)]
                         matches = list(re.finditer(r"\b(WINDOW|STEP)\s+([\d.]+)(?:[ \t]+(\(-\d+\)|-\d+))?", source, re.I))
@@ -473,7 +496,7 @@ class WorkedExamplesTests(unittest.TestCase):
                             fmt = subprocess.run([native, "--strict", "--format", "-"], input=source.encode(),
                                                  capture_output=True, timeout=30)
                             self.assertTrue(fmt.returncode == 0 and tree.structurally_equal(parse(fmt.stdout.decode(), strict=True)))
-                    if title in {"AND", "OR"}:
+                    if title in {"AND", "OR"} and index in DIRECT_EXAMPLES[title]:
                         # These particular blocks use two simple names per operation. Read their order
                         # and positions from the original rows, not from the lexer or the formatter.
                         expected = []
@@ -560,7 +583,7 @@ class WorkedExamplesTests(unittest.TestCase):
                             self.assertEqual(t.kind, "INLINE")
                             self.assertTrue(t.value == source[t.start_offset:t.end_offset], "Template text changed")
                         # Block 2 is output, block 3 an external template, and block 4 its referencing clause.
-                        for fragment in ("".join(html.blocks[2]) + " InputLayer ;", "".join(html.blocks[3])):
+                        for fragment in (blocks[2] + " InputLayer ;", blocks[3]):
                             wrapped = ("R { DFM RDB ASCII OUTPUT FILE out FORMAT SPECS\n"
                                        + fragment + "\nEND FORMAT SPECS\n}").replace("\xa0", " ")
                             part = parse(wrapped, strict=True)
@@ -572,11 +595,12 @@ class WorkedExamplesTests(unittest.TestCase):
                                                 "ASCII template fragment ASTs differ")
                     if title in {"DFM RDB", "DFM RDB CSG", "DFM RDB GDS/OASIS"}:
                         ops = [n for n in tree.walk() if isinstance(n, ast.DRCOp) and n.op.startswith("DFM RDB")]
-                        self.assertEqual([len(n.operands) for n in ops], [4] if title.endswith("OASIS") else [1])
+                        expected = ([4] if index == 1 else [1, 1, 2]) if title.endswith("OASIS") else [1]
+                        self.assertEqual([len(n.operands) for n in ops], expected)
                         self.assertTrue(all(isinstance(n.modifiers[0], ast.RdbDestination) for n in ops))
-                        if title.endswith("OASIS"):
+                        if title.endswith("OASIS") and index == 2:
                             # The second block consists of three operations without their enclosing rule.
-                            wrapped = ("Example {\n" + "".join(html.blocks[1]) + "\n}").replace("\xa0", " ")
+                            wrapped = "Example {\n" + blocks[1] + "\n}"
                             part = parse(wrapped, strict=True)
                             self.assertEqual([len(n.operands) for n in part.statements[0].body], [1, 1, 2])
                             if native:
@@ -589,14 +613,13 @@ class WorkedExamplesTests(unittest.TestCase):
                         reports = [s for rule in tree.walk() if isinstance(rule, ast.RuleCheckBlock)
                                    for s in rule.body if isinstance(s, ast.Directive) and s.keywords == title.split()]
                         self.assertEqual([len(s.arguments) for s in reports], [2] * index)
-                    if title == "DFM SPEC PATTERN MATCH LAYER_MAP":
+                    if title == "DFM SPEC PATTERN MATCH LAYER_MAP" and index in DIRECT_EXAMPLES[title]:
                         rows = [n for n in tree.walk() if isinstance(n, ast.PatternMapEntry)]
                         self.assertEqual(len(rows), 2)
                         self.assertTrue(all(isinstance(n.layout, ast.LayerRef) for n in rows))
                         # Blocks 3-5 are alternative MAP clauses, not standalone statements.
                         for part, expected in ((3, (True, True)), (4, (False, False)), (5, (True,))):
-                            wrapped = ("".join(html.blocks[0]) + "\nDFM SPEC PATTERN MATCH LAYER_MAP SampleMap\n"
-                                       + "".join(html.blocks[part-1])).replace("\xa0", " ")
+                            wrapped = blocks[0] + "\nDFM SPEC PATTERN MATCH LAYER_MAP SampleMap\n" + blocks[part-1]
                             checked = validate_svrf(wrapped, strict=True, follow_includes=False)
                             self.assertFalse(checked.diagnostics, "Layer-map fragment failed validation")
                             rows = [n for n in checked.program.walk() if isinstance(n, ast.PatternMapEntry)]

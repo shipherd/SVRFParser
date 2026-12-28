@@ -33,7 +33,9 @@ class ManualGapTests(unittest.TestCase):
     def test_compound_specifications_do_not_create_layers_or_operations(self):
         program = parse("LAYER M1 1\nLAYER M2 2\nLAYER RESOLUTION M1 M2 2 4\nSNAP OFFGRID YES", strict=True)
         resolution, snap = program.statements[2:]
-        self.assertEqual((["LAYER", "RESOLUTION"], ["M1", "M2", 2, 4]), (resolution.keywords, resolution.arguments))
+        first, second, x, y = resolution.arguments
+        self.assertEqual(resolution.keywords, ["LAYER", "RESOLUTION"])
+        self.assertEqual((first.name, second.name, x.value, y.value), ("M1", "M2", 2, 4))
         self.assertEqual((["SNAP", "OFFGRID"], ["YES"]), (snap.keywords, snap.arguments))
         quoted = parse('LAYER "RESOLUTION" 1', strict=True)
         self.assertEqual(quoted.to_dict(False), parse(SvrfPrinter().emit(quoted), strict=True).to_dict(False))

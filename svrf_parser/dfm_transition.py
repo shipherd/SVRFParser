@@ -1,7 +1,7 @@
 """Transition fields retain their nesting, including unnamed numeric table rows."""
 
 from . import ast
-from .measurement_fields import argument, bounds, head, keep_infix_line, no_extra_field, phrase, resume_before_field
+from .measurement_fields import argument, bounds, guard_count, head, keep_infix_line, no_extra_field, phrase, resume_before_field
 from .tokens import TokenType as T
 from .transition_syntax import COMMON, FORMATS, LEGACY, OP, ROOTS
 
@@ -164,7 +164,10 @@ def _read(p, key):
         args.append(p._finish_node(ast.StringLiteral(str(literal)),j))
         args+=_children(p,{"MAXIMUM","NOEMPTY","WINDOW","INSIDE","BY"})
     elif key=="MAXIMUM":
-        args=_choice(p,key,{"ALL"},optional=True) or [_arg(p,key)]
+        args=_choice(p,key,{"ALL"},optional=True)
+        if not args:
+            guard_count(p, FORMATS, "RDB MAXIMUM")
+            args=[_arg(p,key)]
     elif key=="WINDOW":
         args=_fixed(p,key,"no")+_choice(p,key,{"STEP"},optional=True)
     elif key=="INSIDE":

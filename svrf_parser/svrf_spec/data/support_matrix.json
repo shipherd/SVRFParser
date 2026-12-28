@@ -43,13 +43,12 @@
         "luj1752242843309\\iddc028bbf-ba2d-4d09-b069-717e96433bbb.html"
       ],
       "name": "polygon_directive",
-      "note": "Coordinate-pair counts and literal rectangle corner order are checked without evaluating layout geometry.",
+      "note": "Checks coordinate pairs, original layers, rectangle order and provable simple-polygon violations.",
       "parser_support": "full",
-      "semantic_support": "limited",
-      "support_level": "limited",
+      "semantic_support": "full",
+      "support_level": "full",
       "tags": [
-        "generic_semantics",
-        "manual_review"
+        "stable"
       ]
     },
     {

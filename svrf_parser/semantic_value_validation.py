@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import ast, net_ratio, transition_syntax
+from . import ast, edge_selection, measurement_formula, transition_syntax
 from .property_fields import value_fields
 from .dfm_voltage import children as voltage_children
 from .geometry_measure import validate_angle
@@ -58,8 +58,8 @@ class ValueValidationMixin:
                 pending.append((current.value, current.context(current_context)))
                 continue
             if isinstance(current, ast.AstNode):
-                if current_context == "ratio_value":
-                    fields = net_ratio.formula_fields(current)
+                if current_context == "measurement_value":
+                    fields = measurement_formula.formula_fields(current)
                     if fields is not None:
                         pending.extend(reversed(fields))
                         continue
@@ -122,6 +122,9 @@ class ValueValidationMixin:
                 if isinstance(current, ast.GeometryOption):
                     pending.extend((current.arguments[i], option_role(current,i)) for i in reversed(range(len(current.arguments))))
                     continue
+                if isinstance(current, ast.EnclosureSide):
+                    pending.extend(((current.metric, "scalar"), (current.spacing, "scalar")))
+                    continue
                 if isinstance(current, ast.TransitionClause):
                     pending.extend((x, transition_syntax.role(current.kind,i,x))
                                    for i,x in reversed(list(enumerate(current.arguments))))
@@ -133,7 +136,7 @@ class ValueValidationMixin:
                     pending.extend(((current.step, "scalar"), (current.layer, "layer")))
                     continue
                 if isinstance(current, ast.RatioInput):
-                    pending.extend(((current.scale, "ratio_value"), (current.layer, "layer")))
+                    pending.extend(((current.scale, "measurement_value"), (current.layer, "layer")))
                     continue
                 if isinstance(current, ast.RatioReport):
                     pending.extend(((current.fields, "generic"), (current.destination, "literal")))
@@ -171,6 +174,8 @@ class ValueValidationMixin:
                     pending.append((current.value, "scalar"))
                     continue
                 if isinstance(current, ast.BinaryOp):
+                    if current.op in edge_selection.MODES:
+                        edge_selection.validate_layers(self, current, scope)
                     if current.op == "STAMP":
                         from .offgrid import selection_layer_kind
                         for x in (current.left,current.right):
@@ -181,6 +186,11 @@ class ValueValidationMixin:
                     pending.append((current.left, left))
                     continue
                 if isinstance(current, ast.UnaryOp):
+                    # The layer parser also uses NOT for symbolic ! and compound selectors.
+                    if (current_context == "layer" and current.op == "NOT"
+                            and isinstance(current.operand, (ast.LayerRef, ast.NumberLiteral, ast.StringLiteral))
+                            and (current.source_text or "").lstrip("( \t\r\n")[:3].upper() == "NOT"):
+                        self.error("semantic.drc.missing_operand", "NOT requires two layers", current)
                     if current.op == "COPY":
                         from .offgrid import selection_layer_kind
                         if selection_layer_kind(self,scope,current.operand) == "error":
@@ -195,6 +205,8 @@ class ValueValidationMixin:
                     continue
                 if isinstance(current, ast.ConstrainedExpr):
                     base = current.expr
+                    if isinstance(base, ast.BinaryOp) and base.op in edge_selection.COUNT:
+                        edge_selection.validate_bounds(self, current.constraints, scope)
                     if isinstance(base, ast.UnaryOp) and base.op == "ANGLE":
                         validate_angle(self, current)
                         base = base.operand

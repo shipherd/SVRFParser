@@ -146,7 +146,8 @@ class ReferenceDimensions(unittest.TestCase):
                                                  ("LayerRef", text.upper(), (start, end)))
                                 external.add(text.upper())
                             bound, = op["constraints"]
-                            self.assertEqual((bound["op"], offsets(bound)), (m["cmp"], (base+m.start("cmp"), base+m.end("cmp"))))
+                            self.assertEqual((bound["op"], offsets(bound)),
+                                             (m["cmp"], (base+m.start("cmp"), base+m.end("bound"))))
                             self.assertEqual((bound["value"]["value"], offsets(bound["value"])),
                                              (float(m["bound"]), (base+m.start("bound"), base+m.end("bound"))))
                             self.assertEqual(op["modifiers"], re.sub(r"\s*<\s*", "<", m["options"].upper()).split())

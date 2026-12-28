@@ -2,10 +2,12 @@
 
 from collections import defaultdict
 
-from . import ast
-from .measurement_fields import argument, bounds, check_interval, head
+from . import ast, directive_scalars
+from .measurement_fields import argument, atom_end, bound, check_count_interval, head
+from .numeric_expression import integral_operand
 from .preprocessor_guards import coverage
 from .scalar_values import constant_number, scoped_lookup
+from .tokens import TokenType as T
 
 BASE = "DFM REDUNDANT VIAS"
 NON = "DFM NON REDUNDANT VIAS"
@@ -24,12 +26,35 @@ def _field(p, choices):
     return None
 
 
+def _next_directive(p, i):
+    # A keyword on its own can still name a variable or a report.
+    return (p.tokens[i].type == T.IDENT and p.tokens[i+1].type in {T.IDENT, T.STRING, T.NUMBER}
+            and not head(p, i+1, _REPORT) and p._field_starts_statement(i))
+
+
 def _name(p, choices, label, *, path=False):
     i = p._next_non_newline_index()
+    if path and _next_directive(p, i):
+        directive_scalars.issue(p, i, label)
     value = None if head(p, i, choices) else p._literal_field(path=path)
     if not value:
         p._field_error(label, i)
     return p._finish_node(ast.StringLiteral(str(value)), i)
+
+
+def _counts(p):
+    limits = []
+    while True:
+        i = p._next_non_newline_index()
+        if p.tokens[i].raw not in p._segmenter.config.comparison_symbols:
+            return limits
+        # A dangling sign or open group must not absorb the next directive.
+        j = p._next_non_newline_index(i + 1)
+        while p.tokens[j].raw in {"+", "-", "!", "~"}:
+            j = p._next_non_newline_index(j + 1)
+        if _next_directive(p, j) or p.tokens[j].raw == "(" and atom_end(p, j) is None:
+            directive_scalars.issue(p, j, COUNT + " requires a constraint value")
+        limits.append(bound(p, i, _REPORT, COUNT, keep_next=True))
 
 
 def parse(p, op, loc):
@@ -38,13 +63,16 @@ def parse(p, op, loc):
     if op == BASE and head(p, i, {"COUNT"}):
         p.pos = i + 1
         spec = _name(p, _REPORT, "Expected a via count specification name")
-        limits = bounds(p, _REPORT, COUNT)
+        limits = _counts(p)
         if not limits:
             p._field_error("DFM REDUNDANT VIAS COUNT requires a count constraint")
         while (i := _field(p, _REPORT)) is not None:
             p.pos = i + 1
             name = _name(p, _REPORT, "RDB requires a filename", path=True)
             options.append(p._finish_node(ast.GeometryOption("RDB", [name]), i))
+        if (p.tokens[p.pos].type == T.NUMBER and not head(p, p.pos+1, {"COPY"})
+                and not directive_scalars.boundary(p, p.pos)):
+            directive_scalars.issue(p, p.pos, "Unexpected extra value after " + COUNT)
         return ast.DRCOp(COUNT, [spec], limits, options, **loc)
 
     layer = argument(p, _FIELDS, op, "an input layer", layer=True)
@@ -77,12 +105,37 @@ def record(v, n, scope, *, definition=False):
 
 
 def record_transition(v, name, site, scope):
-    if site is not None and ("$" in name or scope.macro_owner and name.upper() in scope.macro_owner.params):
-        return
     _record_spec(v, "transition", name, site, scope)
 
 
+def record_extend(v, node, scope):
+    if isinstance(node, ast.Directive):
+        args = node.arguments
+        if not args:
+            return
+        name = args[0].value if isinstance(args[0], ast.StringLiteral) else args[0].name
+        site = None
+    else:
+        site = node.operands[0]
+        name = site.value if isinstance(site, ast.StringLiteral) else site.name
+    _record_spec(v, "extend", name, site, scope)
+
+
+def record_contour(v, node, scope):
+    if isinstance(node, ast.Directive):
+        name = node.arguments[0].value
+        _record_spec(v, "contour", name, None, scope)
+        for arg in node.arguments[1:]:
+            if isinstance(arg, ast.GeometryOption) and arg.kind == "OUTPUT":
+                _record_spec(v, ("output", name.upper()), arg.arguments[0].value, None, scope)
+    else:
+        _record_spec(v, "contour", node.operands[0].value, node, scope)
+
+
 def _record_spec(v, kind, name, site, scope):
+    if kind in ("transition", "extend", "contour") and site is not None:
+        if "$" in name or scope.macro_owner and name.upper() in scope.macro_owner.params:
+            return
     region = v.symbol_table.guards.resolve(scope.branch_path)
     if region is not None:
         v.via_specs.append(((kind, name.upper()), scope.lexical_owners, scope.macro_owner, region, site))
@@ -107,10 +160,34 @@ def finish(v):
                 if key[0] is not True or pos < order or macro is not None and owner is not macro:
                     prior.add(path)
         level = coverage(prior, region)
+        if key[0] == "contour":
+            spec, output = site.operands
+            if level != 2:
+                v.warning("semantic.dfm_contour.conditional_spec" if level else "semantic.dfm_contour.unknown_spec",
+                          "The contour specification is not available on every path" if level
+                          else "No matching DFM SPEC CONTOUR", spec)
+                continue
+            name = output.value if isinstance(output, ast.StringLiteral) else output.name
+            if "$" in name or macro and name.upper() in macro.params:
+                continue
+            output_key = ("output", key[1]), name.upper()
+            paths = {path for depth in range(len(owners) + 1)
+                     for _, _, path in specs.get((output_key, owners[:depth]), ())}
+            level = coverage(paths, region)
+            if level != 2:
+                v.warning("semantic.dfm_contour.conditional_output" if level else "semantic.dfm_contour.unknown_output",
+                          "The contour output is not available on every path" if level
+                          else "No matching OUTPUT in DFM SPEC CONTOUR", output)
+            continue
         if level == 2:
             continue
         full = coverage(all_defs, region)
-        if key[0] == "transition":
+        if key[0] == "extend":
+            if level:
+                v.warning("semantic.dfm_extend.conditional_spec", "The extension specification is not available on every path", site)
+            else:
+                v.warning("semantic.dfm_extend.unknown_spec", "No matching DFM SPEC EXTEND", site)
+        elif key[0] == "transition":
             if level:
                 v.warning("semantic.transition.conditional_spec","The via specification is not available on every path",site)
             else:
@@ -121,6 +198,17 @@ def finish(v):
             v.warning("semantic.via.conditional_spec", "The required specification is not available on every path", site)
         else:
             v.warning("semantic.via.unknown_spec", "No matching via redundancy specification", site)
+
+
+def _count_value(v, c, lookup):
+    if integral_operand(c.value, lookup, quoted_refs=True):
+        x = constant_number(c.value, lookup=lookup, on_error=v.error, quoted_refs=True, require_finite=True)
+        if x is None:
+            return None
+        if x >= 0 and x.is_integer() and not (x == 0 and c.op == "<"):
+            return x
+    v.error("semantic.via.count", "Expected a nonnegative integer count; < 0 is not permitted", c.value)
+    return None
 
 
 def validate(v, n, scope):
@@ -140,8 +228,5 @@ def validate(v, n, scope):
     if n.op != COUNT:
         return
     lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
-    for c in n.constraints:
-        x = constant_number(c.value, lookup=lookup)
-        if x is not None and (x < 0 or not x.is_integer() or x == 0 and c.op == "<"):
-            v.error("semantic.via.count", "Expected a nonnegative integer count; < 0 is not permitted", c.value)
-    check_interval(v, n.constraints, "semantic.via.interval", lookup)
+    values = [_count_value(v, c, lookup) for c in n.constraints]
+    check_count_interval(v, n.constraints, "semantic.via.interval", values[:2])

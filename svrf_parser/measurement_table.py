@@ -1,8 +1,9 @@
 """DFM growth arguments, spacing/width rows and their operation-level report."""
 
-from . import ast
+from . import ast, directive_scalars
 from .conditional_fields import OPENERS, field_choice
-from .measurement_fields import argument, bounds, head, phrase
+from .measurement_fields import argument, bounds, head, keep_infix_line, phrase
+from .numeric_expression import integral_operand
 from .offgrid import layer_lookup
 from .preprocessor_guards import GuardIndex, compatible, coverage, guarded_fields
 from .scalar_values import constant_number, scoped_lookup
@@ -29,14 +30,23 @@ def grow(p, loc):
             p._field_error(f"{op} requires {key}", i)
         p.pos = i+1
         j = p._next_non_newline_index()
-        if key != "SPACE" and p.tokens[j].type == T.STRING:
+        if key != "SPACE" and p.tokens[j].type == T.STRING and not p._field_definition(j):
             p.pos = j+1
             value = p._finish_node(ast.StringLiteral(p.tokens[j].value), j)
         else:
             value = argument(p, _GROW, op + " " + key, "a numeric value", numeric=True)
         fields.append(_option(p, key, [value], i))
-    if head(p, i := p._next_non_newline_index(), _GROW):
-        p._field_error("Repeated DFM GROW field", i)
+    i = p._next_non_newline_index()
+    if head(p, i, _GROW) and not keep_infix_line(p, i, op):
+        directive_scalars.issue(p, i, "Repeated DFM GROW field")
+    # A nested GROW may still be followed by another operand of its parent.
+    start = p._expression_start
+    if not start or p.tokens[start-1].type == T.NEWLINE or p.tokens[start-1].raw in {"=", "{"}:
+        t = p.tokens[p.pos]
+        if (t.type in {T.NUMBER, T.STRING} or t.raw in {"(", "$"} or
+                t.type == T.IDENT and t.value not in p._segmenter.config.infix_words):
+            if not directive_scalars.boundary(p, p.pos):
+                directive_scalars.issue(p, p.pos, "Unexpected extra value after DFM GROW")
     return ast.DRCOp(op=op, operands=[layer], modifiers=fields, **loc)
 
 
@@ -306,8 +316,9 @@ def validate_grow(v, n, scope):
             if not value.value:
                 v.error("semantic.grow.property", "Expected a nonempty growth property name", value)
             continue
-        x = constant_number(value, lookup=lookup, on_error=v.error)
-        if m.kind == "ITERATIONS" and x is not None and (x <= 0 or not x.is_integer()):
+        iterations = m.kind == "ITERATIONS"
+        x = constant_number(value, lookup=lookup, on_error=v.error, require_finite=iterations)
+        if iterations and x is not None and (x <= 0 or not x.is_integer() or not integral_operand(value, lookup)):
             v.error("semantic.grow.iterations", "ITERATIONS must be a positive integer", value)
 
 

@@ -10,16 +10,23 @@ _CMP = PARSER_SPEC.table("comparison_symbols")
 _KINDS = {"DATATYPE", "TEXTTYPE"}
 
 
-def _independent(p, i, *, target=False, optional=False):
+def _independent(p, i, *, wrapped=False, target=False, optional=False):
     t = p.tokens[i]
     j = p._next_non_newline_index(i+1)
     after = p.tokens[j]
     if (after.raw in {"=", "{", ":", "::"} or
             after.offset == t.end_offset and after.type == T.IDENT) and p._field_definition(i):
         return True
-    return (i != p.pos and (p._segmenter.starts_infix_line(i) or
+    return (wrapped and (p._segmenter.starts_infix_line(i) or
             target and j == i+1 and (after.raw in {"?", "/", "*", "<", ">", "<=", ">=", "==", "!="}
                                       or optional and after.raw in {"+", "-", "%", "^", "&&", "||"})))
+
+
+def _missing(p, label, i, *, independent_number=False):
+    t = p.tokens[i]
+    if independent_number or (t.type == T.IDENT and p._field_starts_statement(i)):
+        raise ParseError(label, t.line, t.col, t, recovery_end=i, recovery_limit=i)
+    p._field_error(label, i)
 
 
 def _number(p, label, *, real=False, optional=False, target=False):
@@ -27,12 +34,12 @@ def _number(p, label, *, real=False, optional=False, target=False):
     signed = p.tokens[i].raw in {"+", "-"}
     j = p._next_non_newline_index(i+1) if signed else i
     t = p.tokens[j]
-    if t.type != T.NUMBER or _independent(p, j, target=target, optional=optional):
+    # A sign on the same line does not make the digits a new statement.
+    wrapped = j != (i+1 if signed else p.pos)
+    if t.type != T.NUMBER or _independent(p, j, wrapped=wrapped, target=target, optional=optional):
         if optional and not signed:
             return None
-        if t.type == T.NUMBER:
-            raise ParseError(label, t.line, t.col, t, recovery_end=p.pos, recovery_limit=j)
-        p._field_error(label, j)
+        _missing(p, label, j, independent_number=t.type == T.NUMBER)
     if not real and not isinstance(t.value, int):
         p._field_error(label, j)
     p.pos = j+1
@@ -92,7 +99,7 @@ def parse(p, start, map_index):
     node = ast.LayerMap(gds_num=_selector(p), **p._loc(start))
     i = p._next_non_newline_index()
     if not head(p, i, _KINDS):
-        p._field_error("Expected DATATYPE or TEXTTYPE", i)
+        _missing(p, "Expected DATATYPE or TEXTTYPE", i)
     node.map_type = p.tokens[i].value
     p.pos = i+1
     node.type_num = _selector(p)

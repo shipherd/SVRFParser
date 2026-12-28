@@ -57,11 +57,12 @@ class CrossParserChecks(unittest.TestCase):
         want=[(code,severity,pos,pos+len(site))] if code else []
         self.check_diagnostics(src, want, strict)
 
-    def check_diagnostics(self, src, want, strict=True):
+    def check_diagnostics(self, src, want, strict=True, *, ordered=False):
+        compare = self.assertEqual if ordered else self.assertCountEqual
         ds = validate_svrf(src, strict=strict, follow_includes=False).diagnostics
-        self.assertCountEqual([(d.code,d.severity,d.start_offset,d.end_offset) for d in ds], want)
+        compare([(d.code,d.severity,d.start_offset,d.end_offset) for d in ds], want)
         if os.getenv("SVRF_NATIVE_EXE"):
             flags = ["--strict"] if strict else []
             rc = int(any(severity == "error" for _, severity, _, _ in want))
             data = json.loads(self.native(src,*flags,"--validate","--no-includes","--diagnostics",rc=rc))
-            self.assertCountEqual([(d["code"],d["severity"],d["start_offset"],d["end_offset"]) for d in data], want)
+            compare([(d["code"],d["severity"],d["start_offset"],d["end_offset"]) for d in data], want)

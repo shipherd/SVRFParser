@@ -6,6 +6,7 @@ from .measurement_fields import (argument, atom_end, bound, check_measurement_bo
 from .offgrid import layer_lookup, selection_layer_kind
 from .operation_schema import LENGTH_SELECTIONS, SELECTION_CONTRACTS, SCALAR_SELECTION_MEASURES
 from .operation_sites import SELECTION_WORDS, candidate
+from .numeric_expression import valid_layer_literal
 from .scalar_values import scoped_lookup
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as T
@@ -241,7 +242,7 @@ def validate(v, node, scope):
     if node.op in LENGTH_SELECTIONS:
         _validate_length(v, node, layer, scope, path=measure == "path_length")
         return
-    if isinstance(layer, ast.NumberLiteral) and not (0 <= layer.value <= 1048575 and int(layer.value) == layer.value):
+    if isinstance(layer, ast.NumberLiteral) and not valid_layer_literal(layer):
         v.error("semantic.polygon_selection.layer_number", "Original layer number must be an integer from 0 to 1048575", layer)
     elif layer_lookup(v, scope)(layer) in {"edge", "error"}:
         v.error("semantic.polygon_selection.layer_kind", node.op+" requires a polygon layer", layer)

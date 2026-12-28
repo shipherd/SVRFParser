@@ -1,8 +1,11 @@
 """Sizing with a per-polygon property, a different grammar from ordinary SIZE."""
 
 from . import ast
-from .measurement_fields import argument, head, keep_infix_line, no_extra_field, phrase, resume_before_field
-from .name_syntax import name_from_span, spelled_name
+from .exceptions import ParseError
+from .measurement_fields import (argument, atom_end, head, keep_infix_line, no_extra_field,
+                                 phrase, resume_before_field, scalar_end)
+from .name_syntax import SpelledName, name_from_span, spelled_name
+from .numeric_expression import integral_operand
 from .offgrid import layer_lookup
 from .scalar_values import constant_number, scoped_lookup
 from .tokens import TokenType as T
@@ -14,10 +17,54 @@ _MERGE = {"MIN", "MAX", "AVG"}
 _MASK = {"INSIDE OF", "OUTSIDE OF"}
 
 
+def _resume_operand(p, *, layer=False):
+    resume_before_field(p, 1, {"BY"} if layer else _KEYS)
+    i = p._next_non_newline_index()
+    if i == p.pos:
+        return
+    # BY and the two mask phrases can look like a new infix operation.
+    end = atom_end(p, i)
+    if end is None:
+        return
+    if layer:
+        follows = head(p, end, {"BY"})
+    else:
+        follows = head(p, end, {"INSIDE", "OUTSIDE"}) and head(p, p._next_non_newline_index(end+1), {"OF"})
+    if follows:
+        p.pos = i
+
+
+def _bevel_stop(p, i):
+    if p.tokens[i].type != T.IDENT:
+        return False
+    # A sign or dangling qualifier cannot take the next directive as its operand.
+    end = atom_end(p, i)
+    if end is not None and p._starts_line_statement_at(end-1):
+        if p.tokens[end-2].type == T.NEWLINE or (end == i+1 and p.tokens[end].type in {T.NUMBER, T.STRING}):
+            return True
+    return head(p, i, _KEYS)
+
+
+def _bevel_error(p, i, message):
+    # Keep a wrapped, malformed field together without consuming an adjacent directive.
+    end = p.pos
+    while (p.tokens[end].type not in {T.NEWLINE, T.EOF, T.PREPROCESSOR, T.RULE_COMMENT}
+           and p.tokens[end].raw not in {"{", "}"} and not p._starts_line_statement_at(end)):
+        end += 1
+    t = p.tokens[i]
+    raise ParseError("DFM SIZE BEVEL requires " + message, t.line, t.col, t,
+                     recovery_end=end, recovery_limit=end)
+
+
 def _value(p, key):
-    resume_before_field(p, 1, _KEYS)
+    _resume_operand(p)
     i = p._next_non_newline_index()
     named = key in {"BY", "STEP"}
+    # Bound an unfinished count before a group can absorb the following directive.
+    if (key == "BEVEL" and p._segmenter.can_start_expression_token(p.tokens[i]) and not p._field_definition(i)
+            and scalar_end(p, i, _bevel_stop) is None and not keep_infix_line(p, i, OP)):
+        p.pos = i
+        _bevel_error(p, i, "a numeric value")
     value = argument(p, _KEYS, OP+" "+key, "a size or property" if named else "a numeric value",
                      numeric=not named, keep_next=True)
     if named and isinstance(value, (ast.LayerRef, ast.StringLiteral)):
@@ -31,7 +78,7 @@ def _value(p, key):
 
 
 def parse(p, loc):
-    resume_before_field(p, 1, {"BY"})
+    _resume_operand(p, layer=True)
     layer = argument(p, _KEYS, OP, "an input layer", layer=True, keep_next=True)
     mods, seen = [], set()
     while True:
@@ -53,11 +100,14 @@ def parse(p, loc):
         p.pos, args = i+1, []
         if key in {"BY", "STEP", "TRUNCATE", "BEVEL"}:
             args.append(_value(p, key))
-            if key == "BEVEL" and head(p, j := p._next_non_newline_index(), {"ALLOW"}):
+            if (key == "BEVEL" and head(p, j := p._next_non_newline_index(), {"ALLOW"})
+                    and not keep_infix_line(p, j, OP)):
                 n = p._next_non_newline_index(j+1)
-                if p.tokens[n].type != T.NUMBER or p.tokens[n].raw != "45":
-                    p._field_error("DFM SIZE BEVEL requires ALLOW 45", j)
-                p.pos = n+1
+                # Claim the wrapped option even on error, but not a following definition.
+                number = p.tokens[n].type == T.NUMBER and not p._field_definition(n)
+                p.pos = n+1 if number else j+1
+                if not number or p.tokens[n].raw != "45":
+                    _bevel_error(p, j, "ALLOW 45")
                 args.append(p._finish_node(ast.GeometryOption("ALLOW 45", []), j))
         elif key == "ALLOW":
             p._field_error("ALLOW 45 requires DFM SIZE BEVEL", i)
@@ -68,7 +118,8 @@ def parse(p, loc):
         elif key == "OVERLAP":
             phrase(p, ("ONLY",), key)
             key = "OVERLAP ONLY"
-        elif key == "OVERUNDER" and head(p, j := p._next_non_newline_index(), _MERGE):
+        elif (key == "OVERUNDER" and head(p, j := p._next_non_newline_index(), _MERGE)
+              and not keep_infix_line(p, j, OP)):
             p.pos = j+1
             args.append(p._finish_node(ast.GeometryOption(p.tokens[j].value, []), j))
         mods.append(p._finish_node(ast.GeometryOption(key, args), i))
@@ -84,12 +135,20 @@ def check_tail(p):
     no_extra_field(p, OP)
 
 
+def _scalar_operand(x):
+    if isinstance(x, ast.DfmSizeName):
+        # With case preserved, a distinct spelling indicates a quoted property.
+        return None if isinstance(x.name, SpelledName) else ast.LayerRef(x.name)
+    return x
+
+
 def fact_fields(op):
     for layer in op.operands:
         yield "layer", layer
     for f in op.modifiers:
-        if f.arguments and not isinstance(f.arguments[0], (ast.DfmSizeName, ast.GeometryOption)):
-            yield ("layer" if f.kind in _MASK else "scalar"), f.arguments[0]
+        if f.arguments and not isinstance(f.arguments[0], ast.GeometryOption):
+            if (x := _scalar_operand(f.arguments[0])) is not None:
+                yield ("layer" if f.kind in _MASK else "scalar"), x
 
 
 def validate(v, op, scope):
@@ -107,19 +166,22 @@ def validate(v, op, scope):
             polygon(f.arguments[0])
         elif key in {"UNDEROVER", "OVERUNDER", "OVERLAP ONLY"}:
             mode = key
+        elif key == "BEVEL":
+            bevel = f
+            x = f.arguments[0]
+            value = constant_number(x, lookup=number, on_error=v.error, require_finite=True)
+            if value is not None and (value <= 0 or not value.is_integer() or not integral_operand(x, number)):
+                v.error("semantic.dfm_size.bevel", "DFM SIZE BEVEL must be a positive integer", x)
         else:
             x = f.arguments[0]
-            value = None if isinstance(x, ast.DfmSizeName) else constant_number(x, lookup=number, on_error=v.error)
+            scalar = _scalar_operand(x)
+            value = None if scalar is None else constant_number(scalar, lookup=number, on_error=v.error)
             if key == "BY":
                 by, distance = x, value
             elif key == "STEP":
                 numeric_step = value is not None
                 if numeric_step and value < 0:
                     v.error("semantic.dfm_size.step", "DFM SIZE STEP must be nonnegative", x)
-            elif key == "BEVEL":
-                bevel = f
-                if value is not None and (value <= 0 or not value.is_integer()):
-                    v.error("semantic.dfm_size.bevel", "DFM SIZE BEVEL must be a positive integer", x)
             elif key == "TRUNCATE" and value is not None and value < 0:
                 v.error("semantic.dfm_size.truncate", "DFM SIZE TRUNCATE must be nonnegative", x)
     if distance is not None:

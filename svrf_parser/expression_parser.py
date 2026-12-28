@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from . import ast, directional_sizing, extents, neighbor, offgrid, single_layer_selection, width_selection
 from .operation_sites import led_primary
-from .boolean_geometry import MODE_WORDS, later_and, mode_at, parse_and
+from .boolean_geometry import MODE_WORDS, later_and, mode_at, parse_and, standalone_inputs
 from .property_fields import OPENERS as PROPERTY_CONTROLS, property_atom, property_choice
 from .exceptions import ParseError
-from . import dfm_edge_geometry, layout_extents, transforms
+from . import dfm_edge_geometry, edge_selection, layout_extents, transforms
 from .measurement_fields import no_extra_field, reject_bracket_field
 from .sizing import postfix_across_newline, reject_extra_by
 from . import dfm_size
@@ -60,6 +60,10 @@ class ExpressionParserMixin:
         if not stop_on_newline:
             self._skip_newlines()
         left = self._nud(stop_tokens, stop_on_newline)
+        if rbp == 0 and self._expression_context == "layer" and isinstance(left, ast.UnaryOp) and left.op == "FLATTEN":
+            no_extra_field(self, "FLATTEN")
+        if rbp == 0 and isinstance(left, ast.DRCOp) and left.op == "DFM OR" and self._cur().raw == "[":
+            reject_bracket_field(self, "A DFM OR modifier")
         if rbp == 0 and isinstance(left, ast.DRCOp) and (left.op in transforms.OPS or left.op in layout_extents.OPS):
             transforms.check_transform_tail(self, left.op)
         if rbp == 0 and isinstance(left, ast.DRCOp) and (left.op in dfm_edge_geometry.OPS or left.op == rectangles.FILL or left.op in DRAWN_CHECKS):
@@ -76,6 +80,8 @@ class ExpressionParserMixin:
             # A subsequent operator nests this reduction, so finish its own range now.
             self._finish_node(left, start)
             token = self._cur()
+            if not rbp and self._expression_context == "layer" and isinstance(left, (ast.BinaryOp, ast.DRCOp, ast.ConstrainedExpr)):
+                edge_selection.check_tail(self, left)
             if rbp < 50 and self._expression_context == "layer":
                 i = self._next_non_newline_index() if token.type == TT.NEWLINE else self.pos
                 if rbp < 35 and (self._neighbors[0] or self._selections[0]):
@@ -174,8 +180,20 @@ class ExpressionParserMixin:
                 if head is not None:
                     left = parse_and(self, left, head, stop_tokens, stop_on_newline)
                     continue
-            if not rbp and token.raw in _COMPARISON_SYMBOLS and isinstance(left, ast.DRCOp) and left.op in DRAWN_CHECKS:
+            if (not rbp and token.raw in _COMPARISON_SYMBOLS and isinstance(left, ast.DRCOp)
+                    and (left.op in DRAWN_CHECKS or left.op == "DFM OR")):
                 self._field_error(left.op+" has no constraint", self.pos)
+            if (not rbp and token.raw in _COMPARISON_SYMBOLS and isinstance(left, (ast.BinaryOp, ast.DRCOp))
+                    and left.op in edge_selection.MODES and left.op not in edge_selection.COUNT):
+                self._field_error(left.op + " has no constraint", self.pos)
+            if (not stop_tokens and self._expression_context == "layer"
+                    and token.type == TT.IDENT and token.value in {"NOT", "OR"}
+                    and ((not rbp and getattr(left, "op", None) in {"AND", "OR EDGE"})
+                         or (rbp == 20 and start and self.tokens[start-1].value == "AND"))):
+                _, words, end = self._segmenter.expression_head(self.pos)
+                touch = words == ("NOT", "TOUCH", "EDGE")
+                if (touch or words == ("OR", "EDGE")) and standalone_inputs(self, end, 2, touch=touch):
+                    break
             lbp = self._led_binding_power()
             if lbp <= rbp:
                 if rbp < 30 and self._expression_context not in {"modifier", "dfm", "dfm_property"}:
@@ -374,6 +392,11 @@ class ExpressionParserMixin:
             self._advance()
             operand = self._parse_expression(35, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
             return ast.UnaryOp(op=f"{sign}=", operand=operand, **loc)
+        if self._cur().type == TT.NEWLINE:
+            operand = self._next_non_newline_index()
+            token = self.tokens[operand]
+            if token.raw == "(" or token.type == TT.NUMBER and not self._field_definition(operand):
+                self.pos = operand
         if sign == "-" and self._cur().type == TT.NUMBER:
             value_token = self._advance()
             return ast.NumberLiteral(value=-value_token.value, **loc)
@@ -429,6 +452,8 @@ class ExpressionParserMixin:
         return PREFIX_EXPRESSION_SCHEMA_REGISTRY.match(self._collect_prefix_expression_tags(token))
 
     def _parse_ident_nud(self, token, loc, stop_tokens, stop_on_newline):
+        if self._peek().raw == "(" and self._active_statement_cst("property"):
+            return self._parse_function_call()
         if self._expression_context == "layer" and token.value in extents.FIELDS:
             primary = extents.primary_at(self, self.pos)
             if primary is not None:
@@ -446,7 +471,7 @@ class ExpressionParserMixin:
             if (hit and hit[0].route == "operation" and not self._segmenter.starts_assignment_at(self.pos)
                     and not (self._peek().type == TT.SYMBOL and self._peek().value in {":", "::"})):
                 return self._parse_generic_operation()
-        if token.value in {"CMACRO", "FMACRO"} and self._peek().type in (TT.IDENT, TT.STRING):
+        if token.value in {"CMACRO", "FMACRO"} and self._macro_callee_at(self.pos+1) is not None:
             return self._parse_macro_invocation(inline=True)
         if token.value in {"INTERNAL", "EXTERNAL", "ENCLOSURE", "INTERACT"} and not self._can_start_expression_token(self._peek()):
             if (token.value != "INTERACT" and self._peek().type == TT.NEWLINE
@@ -460,7 +485,9 @@ class ExpressionParserMixin:
             if name is not None:
                 return self._parse_function_call()
             return self._parse_ident_layer_ref(token, loc, stop_tokens, stop_on_newline)
-        if token.value in {"CUT", "TOUCH"} and self._expression_context != "dfm":
+        if ((token.value in {"CUT", "TOUCH"} and self._expression_context != "dfm")
+                or (token.value in {"INSIDE", "OUTSIDE"} and self._expression_context == "layer"
+                    and self._segmenter.expression_head(self.pos)[0] is None and self._peek().value != "OF")):
             # These words are also infix operators and can be bare layer names.
             i = self._next_non_newline_index(self.pos + 1)
             nxt = self.tokens[i]

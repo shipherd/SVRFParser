@@ -1,8 +1,9 @@
 """Fields of a DFM HISTOGRAM report; no data or output file is opened."""
 
 from . import ast
-from .measurement_fields import argument, head, phrase
-from .scalar_values import constant_number
+from .measurement_fields import argument, head, no_extra_field, phrase
+from .numeric_expression import integral_operand
+from .scalar_values import constant_number, scoped_lookup
 from .tokens import TokenType as T
 
 OP = "DFM HISTOGRAM"
@@ -74,12 +75,15 @@ def parse_histogram(p, loc):
             if key == "BIN":
                 key = "BINS"
         options.append(p._finish_node(ast.GeometryOption(key, args), i))
+    no_extra_field(p, OP)
     return ast.DRCOp(OP, operands, [], options, **loc)
 
 
-def validate_histogram(v, node):
+def validate_histogram(v, node, scope):
     for opt in node.modifiers:
         if isinstance(opt, ast.GeometryOption) and opt.kind == "BINS" and opt.arguments:
-            value = constant_number(opt.arguments[0])
-            if value is not None and not value.is_integer():
-                v.error("semantic.histogram.bin_count", "The histogram bin count must be an integer", opt.arguments[0])
+            count = opt.arguments[0]
+            lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
+            value = constant_number(count, lookup=lookup)
+            if value is not None and (not value.is_integer() or not integral_operand(count, lookup)):
+                v.error("semantic.histogram.bin_count", "The histogram bin count must be an integer", count)

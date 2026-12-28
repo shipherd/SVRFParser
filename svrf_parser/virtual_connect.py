@@ -28,15 +28,22 @@ def _word(p, i, choices):
     return None
 
 
-def _name(p, i):
+def _name(p, i, *, virtual=False):
     t = p.tokens[i]
     if t.type not in {T.IDENT, T.NUMBER, T.STRING} and t.raw not in {"?", "*", "$", ":", "::"}:
         return None
     if p._field_definition(i):
         return None
     end = i + 1 if t.type == T.STRING else p._compact_field_end(i)
-    if t.type == T.IDENT and end == i + 1 and (
-            p._field_starts_statement(i) or i != p.pos and p._segmenter.starts_infix_line(i)):
+    plain = t.type == T.IDENT and end == i + 1
+    if plain and p._field_starts_statement(i):
+        return None
+    if i != p.pos and virtual:
+        # A continuation can precede a complete directive or start a layer operation.
+        infix = p._filename_infix(i) if plain else p._directive_infix(i, plain=True)
+        if infix:
+            return None
+    elif i != p.pos and plain and p._segmenter.starts_infix_line(i):
         return None
     p.pos = end
     field = (ast.StringLiteral(t.value) if t.type == T.STRING else
@@ -65,7 +72,7 @@ def parse(p, words, end):
             fields = []
             if key in {"CELL", "CELL LIST"}:
                 while not _word(p, j := p._next_non_newline_index(), _SELECTORS):
-                    value = _name(p, j)
+                    value = _name(p, j, virtual=True)
                     if value is None:
                         break
                     fields.append(value)
@@ -73,7 +80,7 @@ def parse(p, words, end):
                         break
             args.append(p._finish_node(ast.GeometryOption(key, fields), i))
         else:
-            field = _name(p, i)
+            field = _name(p, i, virtual=True)
             if field is None:
                 break
             args.append(field)

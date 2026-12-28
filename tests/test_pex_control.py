@@ -7,6 +7,13 @@ from svrf_parser.printer import SvrfPrinter
 
 
 class PexControlTests(unittest.TestCase):
+    def test_netlist_subcommand_retains_numeric_value(self):
+        source = "PEX NETLIST LINEWRAP 100"
+        tree = parse(source, strict=True)
+        rendered = SvrfPrinter().emit(tree)
+        self.assertEqual(rendered.strip(), source)
+        self.assertTrue(tree.structurally_equal(parse(rendered, strict=True)))
+
     def check(self, source):
         tree = parse(source,strict=True)
         formatted = SvrfPrinter().emit(tree)

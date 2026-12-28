@@ -2,6 +2,7 @@
 
 from . import ast
 from .measurement_fields import argument, head, no_extra_field, phrase
+from .numeric_expression import integral_operand
 from .scalar_values import constant_number, scoped_lookup
 from .tokens import TokenType as T
 
@@ -13,7 +14,7 @@ HEADS = {SEVERITY, DATABASE}
 _GROUPS = (
     (2, 0, """AREF_ANGLED AREF_DIAGONAL AREF_PLACEMENT AREF_UNPLACED REPETITION_TYPE_8_9_10_11
         EXCLUDE_CELL_NAME EXPAND_CELL EXTENT_CELL INSIDE_CELL MISSING_REFERENCE RENAME_CELL TOP_CELL_CHOSEN
-        TOP_CELL_MULTIPLE LAYER_DIRECTORY DATATYPE_MAP_SOURCE DATATYPE_MAP_TARGET CIRCLE LAYOUT_MULTIGON_LAYER
+        TOP_CELL_MULTIPLE LAYER_DIRECTORY DATATYPE_MAP_SOURCE DATATYPE_MAP_TARGET LAYOUT_MULTIGON_LAYER
         MALFORMED_MULTIGON XGEOMETRY_UNSUPPORTED END_RECORD_BEFORE_END_OF_FILE XELEMENT_UNSUPPORTED
         XNAME_UNSUPPORTED PATH_BIG PATH_SNAP PATH_WIDTH_ABSOLUTE PLACEMENT_ANGLE_ABSOLUTE
         PLACEMENT_MAGNIFICATION_ABSOLUTE PLACEMENT_MAGNIFICATION_NONPOSITIVE PLACEMENT_MAGNIFIED
@@ -22,19 +23,22 @@ _GROUPS = (
         PRECISION_LAYOUT PRECISION_RULE_FILE"""),
     (2, 3, """ARRAY_PITCH_ZERO CIRCLE_RADIUS_ZERO CTRAPEZOID_AREA_ZERO CTRAPEZOID_DEGENERATE
         TRAPEZOID_AREA_ZERO TRAPEZOID_DEGENERATE PATH_DEGENERATE PATH_EXTENSION PATH_NONSIMPLE
-        PATH_SPIKE PATH_WIDTH_ODD PATH_WIDTH_ZERO PLACEMENT_MULTIPLE POLYGON_ACUTE POLYGON_AREA_ZERO
+        PATH_SPIKE PATH_WIDTH_ODD PLACEMENT_MULTIPLE POLYGON_ACUTE POLYGON_AREA_ZERO
         POLYGON_DEGENERATE POLYGON_NONSIMPLE POLYGON_NOT_CLOSED POLYGON_SPIKE RECTANGLE_SIDE_ZERO"""),
     (3, 0, "TEXT_LENGTH"),
-    (4, 0, "DUPLICATE_CELL LAYER_BUMP_DUPLICATE"),
+    (4, 0, "CIRCLE DUPLICATE_CELL LAYER_BUMP_DUPLICATE"),
+    (4, 3, "PATH_WIDTH_ZERO"),
     (4, 15, "BOX_RECORD NODE_RECORD PATH_ANGLED PATH_COINCIDENT PATH_EXTENSION_MULTIPLE PATH_VARIABLE PATH_WIDTH_MULTIPLE"),
     (4, 27, "PATH_ENDSEGMENT_SHORT PATH_NONORIENTABLE POLYGON_NONORIENTABLE"),
-    (6, 0, "EMPTY_BASE_LAYER EMPTY_LAYER LAYER_OVER_BUMP UNUSED_DATA"),
+    (6, 0, "EMPTY_BASE_LAYER EMPTY_LAYER UNUSED_DATA"),
     (6, 15, "PATH_ACUTE"),
     (6, 63, "PATH_NEGATIVE"),
+    (7, 0, "LAYER_OVER_BUMP"),
     (8, 447, "PATH_CIRCULAR"),
 )
 LEVELS = {name: (last, rdb) for last, rdb, names in _GROUPS for name in names.split()}
 LEVELS["MAGNIFICATION AUTO"] = (2, 0)
+RESERVED = {"LAYER_BUMP_DUPLICATE": {2, 3}, "PATH_WIDTH_ZERO": {3}}
 PATH_BLOCKED = {"PATH_NONORIENTABLE": {4}, "PATH_ENDSEGMENT_SHORT": {3, 4},
                 "PATH_ACUTE": {5, 6}, "PATH_NEGATIVE": {0, 3}}
 _OPTIONS = {"BY", "TOP", "CELL", "EXIT", "MAG"}
@@ -106,7 +110,8 @@ def validate(v, node, scope):
             v.error(_PREFIX + "unknown_name", "Unknown input exception name", args[0])
         v._validate_value(value, scope, context="scalar")
         n = constant_number(value, lookup=lookup, on_error=v.error)
-        if n is not None and (not n.is_integer() or n < 0 or domain and n > domain[0]):
+        if n is not None and (not n.is_integer() or not integral_operand(value, lookup)
+                              or n < 0 or n in RESERVED.get(name, ()) or domain and n > domain[0]):
             v.error(_PREFIX + "level", "Severity must be an integer in the range for this exception", value)
         elif domain:
             if len(args) > 2 and (not domain[1] or n is not None and not (domain[1] & (1 << int(n)))):

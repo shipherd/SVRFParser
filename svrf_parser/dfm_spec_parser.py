@@ -285,7 +285,7 @@ class DfmSpecParserMixin:
     def _dfm_spec_effect(statement):
         # None preserves the incoming fill context; a boolean replaces it.
         if isinstance(statement, ast.DfmSpec):
-            return statement.kind not in {"VIA", "PATTERN MATCH"}
+            return statement.kind not in {"VIA", "PATTERN MATCH", "RANDOM"}
         if isinstance(statement, (ast.DfmClause, ast.Define, ast.Include)):
             return None
         return False
@@ -305,6 +305,8 @@ class DfmSpecParserMixin:
                 and self.tokens[index + offset].value == word
                 for offset, word in enumerate(head)
             ):
+                if mode == "dfm_mat" and self._segmenter.starts_rule_check_at(index, "top"):
+                    return None
                 if not self._segmenter.starts_assignment_at(index):
                     return head
         return None
@@ -399,12 +401,16 @@ class DfmSpecParserMixin:
                 break
             self.pos = index
             if self._cur().type == TT.SYMBOL and self._cur().value in {"<", "<=", ">", ">=", "==", "!=", "<>"}:
-                arguments.extend(self._parse_constraints())
+                op = self._advance()
+                value = self._parse_expression(35, context="scalar")
+                arguments.append(self._finish_node(ast.Constraint(op.value, value), index))
             else:
                 start = self.pos
                 if self._match(TT.SYMBOL, "["):
                     items = []
                     self._skip_newlines()
+                    if mode == "dfm_mat" and self._at_symbol("]"):
+                        self._field_error("Expected a nonempty DFM MAT interval", start)
                     while not self._at_symbol("]"):
                         items.append(self._parse_expression(0, stop_tokens={"]"}, stop_on_newline=False, context="modifier"))
                         self._skip_newlines()
@@ -420,7 +426,10 @@ class DfmSpecParserMixin:
         head = self._dfm_fill_clause_head_at(start, mode) or ()
         self.pos += len(head)
         minimum = _MIN_ARGUMENTS.get(head[0], 0) if head else 0
-        node = ast.DfmClause(keywords=list(head), arguments=self._parse_dfm_fill_arguments(mode, minimum=minimum), **self._loc(self.tokens[start]))
+        arguments = self._parse_dfm_fill_arguments(mode, minimum=minimum)
+        if mode == "dfm_mat" and not arguments:
+            self._field_error("Expected a DFM MAT clause value", start)
+        node = ast.DfmClause(keywords=list(head), arguments=arguments, **self._loc(self.tokens[start]))
         return self._finish_node(node, start)
 
     def _parse_dfm_spec_fill(self):
@@ -428,7 +437,13 @@ class DfmSpecParserMixin:
         self._expect(TT.IDENT, "DFM")
         self._expect(TT.IDENT, "SPEC")
         kind = self._expect(TT.IDENT).value
-        variant = self._advance().value if self._cur().type == TT.IDENT and self._cur().value in _VARIANTS else ""
+        variant = ""
+        if self._cur().type == TT.IDENT:
+            following = self.tokens[self.pos + 1]
+            # Observed extension: GUIDE is also a legal ordinary specification name.
+            guide = kind == "FILL" and self._cur().value == "GUIDE" and following.type == TT.STRING
+            if guide or (self._cur().value in _VARIANTS and following.raw not in {":", "::"}):
+                variant = self._advance().value
         name = self._parse_name()
         arguments = self._parse_dfm_fill_arguments()
         body = self._parse_sequence("dfm_fill", stop_preprocessors={"#ELSE", "#ENDIF"})
@@ -438,4 +453,39 @@ class DfmSpecParserMixin:
         del schema, modifier_starters
         operands = [self._parse_expression(50)]
         clauses = self._parse_sequence("dfm_mat", stop_preprocessors={"#ELSE", "#ENDIF"})
+        if not clauses:
+            self._field_error("DFM MAT requires a modification clause")
         return ast.DRCOp(op=op_name, operands=operands, modifiers=clauses, **self._loc(start))
+
+    def _parse_dfm_optimize_operation(self, start):
+        from .measurement_fields import head, keep_infix_line, no_extra_field
+
+        options = ("BALANCE", "NOWARN", "NOPUSH")
+        i = self._next_non_newline_index()
+        token = self.tokens[i]
+        if token.type != TT.STRING or self._field_definition(i):
+            self._field_error("DFM OPTIMIZE requires a quoted specification name", i)
+        self.pos = i + 1
+        operands = [self._finish_node(ast.StringLiteral(token.value), i)]
+        i = self._next_non_newline_index()
+        token = self.tokens[i]
+        if (token.type in {TT.IDENT, TT.NUMBER, TT.STRING} and not self._field_definition(i)
+                and not head(self, i, options) and not keep_infix_line(self, i, "DFM OPTIMIZE")
+                and (token.type != TT.IDENT or self.tokens[i+1].raw in {":", "::"}
+                     or not self._field_starts_statement(i) and token.value not in self._segmenter.config.infix_words)):
+            self.pos = i
+            operands.append(self._parse_expression(50))
+
+        modifiers = []
+        # BALANCE belongs to the optional output layer, not the specification.
+        previous = 0 if len(operands) == 1 else -1
+        while head(self, i := self._next_non_newline_index(), options):
+            keyword = self.tokens[i].value
+            order = options.index(keyword)
+            if order <= previous:
+                self._field_error("Repeated or misplaced DFM OPTIMIZE option", i)
+            previous = order
+            self.pos = i + 1
+            modifiers.append(self._finish_node(ast.GeometryOption(keyword, []), i))
+        no_extra_field(self, "DFM OPTIMIZE")
+        return ast.DRCOp("DFM OPTIMIZE", operands, [], modifiers, **self._loc(start))

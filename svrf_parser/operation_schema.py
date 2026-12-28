@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .command_dictionary import match_tokens
+from .exceptions import ParseError
+from .name_syntax import scan_name_end
 from .svrf_spec import OPERATION_SCHEMA_SPEC, PARSER_SPEC
 from .tokens import TokenType
 
@@ -16,8 +19,59 @@ CONNECTIVITY_DEPENDENCY = {
                      "NET AREA RATIO COUPLED", "STAMP", "NET INTERACT"), "always"),
     **dict.fromkeys(("CUT", "ENCLOSE", "INTERACT", "TOUCH", "NOT CUT", "NOT ENCLOSE",
                      "NOT INTERACT", "NOT TOUCH"), "by_net"),
-    **dict.fromkeys(("AND", "INT", "EXT", "ENC", "WITH NEIGHBOR", "NOT WITH NEIGHBOR"), "filter"),
+    **dict.fromkeys(("AND", "INT", "EXT", "ENC", "DFM SPACE", "WITH NEIGHBOR", "NOT WITH NEIGHBOR"), "filter"),
 }
+
+
+def _lefdef_recovery_end(tokens, i, nonl):
+    # A name, even a keyword, may start a definition or the next infix operation.
+    while i < len(tokens):
+        if tokens[i].raw in {"+", "-"}:
+            i = nonl(i + 1)
+            continue
+        end = scan_name_end(tokens, i, len(tokens))
+        if end is None:
+            break
+        if end < len(tokens) and tokens[end].raw in {"=", "{"}:
+            break
+        if (end < len(tokens) and tokens[end - 1].type != TT.NEWLINE and tokens[end].type == TT.IDENT
+                and tokens[end].value != "BY" and tokens[end].value in PARSER_SPEC.table("infix_bp")):
+            rhs = nonl(end + 1)
+            if rhs < len(tokens) and tokens[rhs].type != TT.EOF and tokens[rhs].raw not in {":", "::", "=", "{"}:
+                break
+        if tokens[i].type == TT.IDENT and match_tokens(tokens, i):
+            break
+        i = end
+    return i
+
+
+def _reject_lefdef_head(tokens, index, nonl):
+    """Keep broken limit controls out of the open-ended DFM operation fallback."""
+    i = nonl(index)
+    if i >= len(tokens) or tokens[i].type not in {TT.IDENT, TT.STRING}:
+        return
+    j = nonl(i + 1)
+    second = tokens[j].value if j < len(tokens) and tokens[j].type == TT.IDENT else None
+    if tokens[i].type == TT.IDENT and tokens[i].value == "WARNING":
+        if second == "LIMIT":
+            if j + 1 >= len(tokens) or tokens[j + 1].raw not in {":", "::"}:
+                return
+            site = j + 1
+        else:
+            site = j if j < len(tokens) and tokens[j].type != TT.EOF else i
+    else:
+        first = tokens[i].value.upper()
+        if not (second == "LIMIT" and first in {"WARNINGS", "ERROR", "WARNING"}
+                or second == "WARNING" and first == "LIMIT"):
+            return
+        site = i
+
+    end = _lefdef_recovery_end(tokens, i, nonl)
+    if end == i:
+        return
+    t = tokens[site]
+    raise ParseError("Expected DFM LEFDEF WARNING LIMIT", t.line, t.col, t,
+                     recovery_end=end, recovery_limit=end)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +124,8 @@ class OperationSchemaRegistry:
             return contract.single_operand_role
         if index < len(contract.operand_roles):
             return contract.operand_roles[index]
+        if contract.name == "DFM RECTANGLES":
+            return "scalar"
         return contract.variadic_operand_role
 
     @staticmethod
@@ -136,7 +192,9 @@ class OperationSchemaRegistry:
         idx += 1
 
         updates = {}
-        if second == "PROPERTY":
+        if second == "LEFDEF":
+            _reject_lefdef_head(tokens, idx, next_non_newline_index)
+        elif second == "PROPERTY":
             updates = {
                 "modifier_family": "dfm_property",
                 "allow_nonstatement_expression_newline": True,

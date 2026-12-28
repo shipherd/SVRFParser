@@ -2,9 +2,13 @@
 
 from . import ast
 from .conditional_fields import OPENERS, field_choice
-from .measurement_fields import atom_end, head, no_extra_field
+from .drc_print import _postfix
+from .exceptions import ParseError
+from .lvs_spice_option import _prefix_operation
+from .measurement_fields import atom_end, head
+from .pex_netlist_files import _missing_env_name
 from .preprocessor_guards import coverage, guarded_fields
-from .results_database import destination
+from .rule_groups import closed_string
 from .tokens import TokenType as T
 
 PINS = ("LVS", "REPORT", "PINSWAPPED")
@@ -48,19 +52,57 @@ def _name(p, i, *, model=False):
     return p._finish_node(name, i)
 
 
-def _by_gate(p, i):
-    return head(p, i, {"BY"}) and head(p, p._next_non_newline_index(i+1), {"GATE"})
+def _svdb_boundary(p, i, *, directory=False):
+    t = p.tokens[i]
+    if t.type in {T.EOF, T.PREPROCESSOR, T.RULE_COMMENT} or t.raw == "}" or p._field_definition(i):
+        return True
+    if t.raw == "[":
+        return head(p, p._next_non_newline_index(i+1), {"PROPERTY"})
+    if t.type == T.IDENT and p._compact_field_end(i, path=True) == i+1 and p._field_starts_statement(i):
+        return True
+    if not p._segmenter.starts_infix_line(i):
+        if directory and t.type == T.NUMBER and p._compact_field_end(i, path=True) > i+1:
+            return False
+        return _next_expression(p, i)
+    # BY starts an option even if its required GATE is malformed. A prefix
+    # operation with its own inputs likewise does not need the preceding field.
+    op = atom_end(p, i)
+    if p.tokens[op].value == "BY" or p._field_definition(op):
+        return False
+    if _postfix(p, op):
+        return True
+    if head(p, op, p._segmenter.config.infix_words):
+        return not _prefix_operation(p, op)
+    return not p._field_starts_statement(op)
+
+
+def _svdb_error(p, i, message):
+    end = i
+    while not _svdb_boundary(p, end):
+        if p.tokens[end].raw == "[":
+            end = (p._segmenter.closing_bracket(end) or end) + 1
+        elif p.tokens[end].raw == "(":
+            end = atom_end(p, end) or end+1
+        else:
+            end = p._compact_field_end(end, path=True)
+        end = p._next_non_newline_index(end)
+    t = p.tokens[i]
+    raise ParseError(message, t.line, t.col, t, recovery_end=end, recovery_limit=end)
+
+
+def _svdb_key(p, i, choices):
+    return head(p, i, choices) and p._compact_field_end(i, path=True) == i+1 and not _svdb_boundary(p, i)
 
 
 def _flag(p, i):
-    if not head(p, i, _TAILS) or (_next_expression(p, i) or p._segmenter.starts_infix_line(i)) and not _by_gate(p, i+1):
+    if not _svdb_key(p, i, _TAILS):
         return None
     key = p.tokens[i].value
     p.pos = i+1
     for tail in _TAILS[key]:
         j = p._next_non_newline_index()
-        if not head(p, j, {tail}):
-            p._field_error(key+" requires "+tail, j)
+        if not _svdb_key(p, j, {tail}):
+            _svdb_error(p, j, key+" requires "+tail)
         p.pos = j+1
         key += " "+tail
     return p._finish_node(ast.GeometryOption(key, []), i)
@@ -68,9 +110,17 @@ def _flag(p, i):
 
 def parse(p, words, end):
     if tuple(words) == SVDB:
-        node = destination(p, words, end, following_option=_by_gate)
-        if not node.arguments:
+        node = ast.Directive(keywords=words, **p._loc(p._cur()))
+        p.pos = end
+        i = p._next_non_newline_index()
+        if _svdb_boundary(p, i, directory=True):
             return node
+        if p.tokens[i].type == T.STRING and not closed_string(p.tokens[i].raw):
+            _svdb_error(p, i, "Unterminated SVDB directory name")
+        name = p._located_literal_field(path=True)
+        if name is None:
+            _svdb_error(p, i, "Expected an SVDB directory name")
+        node.arguments.append(name)
         while True:
             i = p._next_non_newline_index()
             t = p.tokens[i]
@@ -78,7 +128,8 @@ def parse(p, words, end):
             if flag is None:
                 break
             node.arguments.append(flag)
-        no_extra_field(p, "MASK SVDB DIRECTORY")
+        if not _svdb_boundary(p, i):
+            _svdb_error(p, i, "Unexpected field after MASK SVDB DIRECTORY")
         return node
 
     node = ast.Directive(keywords=words, **p._loc(p._cur()))
@@ -124,6 +175,8 @@ def validate(v, node, scope):
         return
     if not args[0].value:
         v.error("semantic.directive.invalid_value", "Expected a nonempty SVDB directory name", args[0])
+    elif _missing_env_name(args[0].value):
+        v.error("semantic.directive.invalid_value", "Expected an environment variable name in SVDB directory", args[0])
     seen = {}
     guards = v.symbol_table.guards
     for flag, region in guarded_fields(args[1:], guards, guards.resolve(scope.branch_path)):

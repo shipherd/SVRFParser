@@ -4,6 +4,7 @@ from . import ast
 from .exceptions import ParseError
 from .measurement_fields import argument, atom_end, bound, check_measurement_bounds, no_extra_field, recover_field_row, scalar_end
 from .offgrid import layer_lookup
+from .numeric_expression import valid_layer_literal
 from .scalar_values import scoped_lookup
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as T
@@ -131,7 +132,7 @@ def fact_fields(node):
 
 def validate(v, node, scope):
     layer = node.operands[0]
-    if isinstance(layer, ast.NumberLiteral) and not (0 <= layer.value <= 1048575 and int(layer.value) == layer.value):
+    if isinstance(layer, ast.NumberLiteral) and not valid_layer_literal(layer):
         v.error("semantic.width.layer_number", "Original layer number must be an integer from 0 to 1048575", layer)
     elif layer_lookup(v, scope)(layer) in {"edge", "error"}:
         v.error("semantic.width.layer_kind", node.op + " requires an original or derived polygon layer", layer)

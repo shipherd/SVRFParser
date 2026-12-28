@@ -1,7 +1,10 @@
 """Free-order elements of a geometric AND; scalar logical operators use Pratt."""
 
 from . import ast
+from .numeric_expression import constant_number, integral_operand
+from .scalar_values import scoped_lookup
 from .exceptions import ParseError
+from .measurement_fields import atom_end, check_count_interval
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as TT
 
@@ -67,6 +70,23 @@ def later_and(p, i):
     return and_head_after(p._segmenter, i, p._ternary_separator)
 
 
+def standalone_inputs(p, i, count, *, touch=False):
+    """Only claim a new primary when its simple inputs finish the statement."""
+    seg = p._segmenter
+    for _ in range(count):
+        t = p.tokens[i]
+        if t.type == TT.IDENT and (t.value in INFIX or t.value in seg.config.expression_prefix_words
+                                   or t.value == "ENDPOINT" or p._field_definition(i)):
+            return False
+        i = atom_end(p, i)
+        if i is None:
+            return False
+    if (touch and p.tokens[i].type == TT.IDENT and p.tokens[i].value == "ENDPOINT"
+            and p.tokens[i+1].type == TT.IDENT and p.tokens[i+1].value in {"ALSO", "ONLY"}):
+        i += 2
+    return p.tokens[i].type in {TT.NEWLINE, TT.EOF, TT.RULE_COMMENT, TT.PREPROCESSOR} or p.tokens[i].raw == "}"
+
+
 def parse_and(p, left, head, stop_tokens, stop_on_newline):
     start = p._expression_start
     indent = p.tokens[start].col
@@ -102,11 +122,17 @@ def parse_and(p, left, head, stop_tokens, stop_on_newline):
             break
         if t.type == TT.IDENT and t.value in INFIX and (args or i > head):
             break
+        # An infix AND still needs its RHS, which may itself be COPY.
+        if args and i > head and t.type == TT.IDENT and t.value == "COPY":
+            bare = (start == head and not modes and not stop_tokens and isinstance(args[0], ast.LayerRef)
+                    and (not start or p.tokens[start-1].type == TT.NEWLINE or p.tokens[start-1].raw == "{"))
+            if (len(args) >= 2 or counts or bare) and standalone_inputs(p, i+1, 1):
+                break
         if i != p.pos:
             if seg.starts_line_statement_at(i) or seg.starts_operation_at(i):
                 break
             if i > head and args:
-                after = seg.scan_name_end(i)
+                after = atom_end(p, i) if t.raw == "(" else seg.scan_name_end(i)
                 if len(args) >= 2 or (after is not None and seg.infix_after_input(after) and not mode_at(p, after)[0]):
                     break
                 if not modes and (after is None or not mode_at(p, after)[0]) and t.col <= indent:
@@ -130,7 +156,7 @@ def parse_and(p, left, head, stop_tokens, stop_on_newline):
     return p._finish_node(result, start)
 
 
-def validate_and(validator, node):
+def validate_and(validator, node, scope):
     modes, counts = node.modifiers, node.constraints
     if modes and len(node.operands) != 2:
         validator.error("semantic.boolean.arity", "An AND selection mode requires two layers", node.modifier_site(0))
@@ -138,15 +164,15 @@ def validate_and(validator, node):
         validator.error("semantic.boolean.mode_conflict", "Specify only one AND selection mode", node.modifier_site(1))
     if counts and len(node.operands) != 1:
         validator.error("semantic.boolean.arity", "A polygon count requires a single input layer", counts[0])
+    lookup = scoped_lookup(validator.scalar_values, scope, validator.symbol_table.guards) if counts else None
+    endpoints = []
     for c in counts:
         v = c.value
-        if isinstance(v, ast.NumberLiteral) and (v.value < 0 or isinstance(v.value, float) and not v.value.is_integer()
-                                                or c.op == "<" and v.value == 0):
+        x = constant_number(v, lookup=lookup)
+        if not integral_operand(v, lookup, quoted_refs=True) or x is not None and (
+                x < 0 or not x.is_integer() or c.op == "<" and x == 0):
             validator.error("semantic.boolean.count", "Expected a non-negative integer count; < 0 is not permitted", v)
-    if len(counts) > 1:
-        lo, hi = {">", ">="}, {"<", "<="}
-        a, b = counts[:2]
-        if not (a.op in lo and b.op in hi or a.op in hi and b.op in lo):
-            validator.error("semantic.boolean.interval", "Expected one lower and one upper bound", b)
-        elif len(counts) > 2:
-            validator.error("semantic.boolean.interval", "An AND interval accepts at most two bounds", counts[2])
+            x = None
+        if len(endpoints) < 2:
+            endpoints.append(x)
+    check_count_interval(validator, counts, "semantic.boolean.interval", endpoints)

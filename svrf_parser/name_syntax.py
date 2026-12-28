@@ -11,6 +11,22 @@ def ascii_name_key(value):
     return value.translate(_FOLD)
 
 
+def matches_name(pattern, name, wildcard="*"):
+    """Match one SVRF wildcard (zero or more characters); other symbols are literal."""
+    parts = pattern.split(wildcard)
+    if len(parts) == 1:
+        return name == pattern
+    if not name.startswith(parts[0]) or not name.endswith(parts[-1]):
+        return False
+    start, end = len(parts[0]), len(name)-len(parts[-1])
+    for part in parts[1:-1]:
+        at = name.find(part, start, end)
+        if at < 0:
+            return False
+        start = at + len(part)
+    return start <= end
+
+
 class SpelledName(str):
     """An identifier with its original token spelling for the formatter."""
     __slots__ = ("spelling",)

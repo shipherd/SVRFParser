@@ -71,6 +71,51 @@ class LayoutWindows(CrossParserChecks):
                 parts = (hier,mode,halo) if cmd==HEADS[1] else (halo,mode)
                 self.assertEqual([f.source_text for f in fields],[sep.join(p.split()) for p in parts if p])
 
+    def test_wrapped_fields_before_by_layer(self):
+        for sep in ('\n','\r\n'):
+            for cmd, left, right in (
+                (HEADS[0], '', 'Leaf'),
+                (HEADS[0], ' Leaf', 'Other'),
+                (HEADS[0], ' LIST', 'Bank'),
+                (HEADS[0], ' Leaf HALO', '2'),
+                (HEADS[0], ' Leaf HALO OVER', '(2*Gap)'),
+                (HEADS[1], ' Leaf HIER PRESERVE', 'Wire'),
+                (HEADS[1], ' Leaf HIER PRESERVE Wire', 'Ns::Mask'),
+            ):
+                body = cmd+left+sep+right+' BY LAYER Wire PRIMARY'
+                with self.subTest(body=body):
+                    tree, _ = self.trees(BASE+body)
+                    node, = tree.statements[4:]
+                    self.assertEqual(node.source_text,body)
+                    self.assertEqual(node.arguments[-1].kind,'BY LAYER')
+                    self.check(BASE+body)
+        self.check(BASE+HEADS[0]+' Leaf HALO\n0 BY LAYER Wire','semantic.window_cell.distance','0')
+
+    def test_required_field_preserves_infix_line(self):
+        prefixes = (HEADS[0], HEADS[1]+' LIST', HEADS[0]+' Leaf BY LAYER',
+                    HEADS[1]+' Leaf HIER PRESERVE', HEADS[0]+' Leaf HALO OVER')
+        for prefix, row in product(prefixes, ('"Wire" AND Via','Ns::Mask OR Wire','1 XOR Wire')):
+            src = prefix+'\r\n'+row+'\r\nKeep {COPY Wire}'
+            with self.subTest(prefix=prefix,row=row):
+                tree, ds = parse_with_diagnostics(src)
+                self.assertEqual(len(ds),1)
+                bad, operation, keep = tree.statements
+                self.assertIsInstance(bad,ast.ErrorNode)
+                self.assertIsInstance(operation,ast.BinaryOp)
+                self.assertEqual((bad.source_text,operation.source_text,keep.name),(prefix,row,'KEEP'))
+                if os.getenv('SVRF_NATIVE_EXE'):
+                    self.assertEqual(json.loads(self.native(src,'--ast')),json.loads(json.dumps(tree.to_dict(False))))
+
+    def test_window_keywords_as_next_infix_input(self):
+        for prefix, row in ((HEADS[0]+' Leaf','HALO AND Wire'),
+                            (HEADS[0]+' Leaf BY LAYER Wire','PRIMARY OR Wire'),
+                            (HEADS[1]+' Leaf HIER','PRESERVE XOR Wire'),
+                            (HEADS[1]+' Leaf ORIGINAL','OCCUPIED AND Wire')):
+            with self.subTest(row=row):
+                tree, _ = self.trees(prefix+'\n'+row)
+                a,b = tree.statements
+                self.assertEqual((a.source_text,b.source_text),(prefix,row))
+
     def test_exact_forward_and_conditional_lists(self):
         for command in HEADS:
             self.check(command+' LIST Bank\nLAYOUT CELL LIST Bank "M*"')
@@ -83,6 +128,8 @@ class LayoutWindows(CrossParserChecks):
                 self.check(src,'semantic.window_cell.conditional_cell_list','Bank',strict,'error' if strict else 'warning')
 
     def test_domain_restrictions(self):
+        self.check('LAYER "$" 1\n'+HEADS[0]+' Leaf BY LAYER "$"')
+        self.check(HEADS[1]+' Leaf HIER PRESERVE $Dynamic')
         for cmd in HEADS:
             self.check(BASE+cmd+' Wire HALO (Gap-.5)','semantic.window_cell.distance','(Gap-.5)')
             self.check(BASE+cmd+' Wire HALO Missing','semantic.reference.scalar_undefined','Missing')
@@ -119,6 +166,8 @@ class LayoutWindows(CrossParserChecks):
         for cmd,tail in ((HEADS[0],''),(HEADS[1],'LIST'),(HEADS[0],'LIST $Var'),(HEADS[1],'A LIST Names'),
                          (HEADS[0],'MiX*'),(HEADS[0],'A HALO OVER'),(HEADS[1],'A HALO OVER 2'),
                          (HEADS[0],'A HIER'),(HEADS[1],'A PRESERVE Wire'),(HEADS[1],'A HIER PRESERVE'),
+                         (HEADS[0],'A BY LAYER $'),(HEADS[1],'A HIER PRESERVE Wire $'),
+                         ('LAYOUT WINDOW LAYER','""'),('LAYOUT WINDEL LAYER','Wire\n("")'),
                          (HEADS[0],'A BY LAYER 2'),(HEADS[1],'A PRIMARY'),(HEADS[1],'A OCCUPIED'),
                          (HEADS[0],'A BY LAYER'),(HEADS[1],'A ORIGINAL Extra')):
             src = cmd+' '+tail+'\nKeep {COPY Wire}'

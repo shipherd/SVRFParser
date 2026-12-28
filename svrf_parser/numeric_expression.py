@@ -2,6 +2,7 @@
 
 import math
 import operator
+from decimal import Decimal
 
 from . import ast
 from .tokens import OutOfRangeReal
@@ -32,9 +33,92 @@ def _literal(node):
         return None
 
 
-def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
+def literal_decimal(value):
+    """Return the unsigned magnitude as written, without rounding through binary64."""
+    while isinstance(value, ast.UnaryOp) and value.op in {"+", "-"}:
+        value = value.operand
+    if not isinstance(value, ast.NumberLiteral):
+        return None
+    if isinstance(value.value, int):
+        return Decimal(abs(value.value))
+    if not value._number_text:
+        return None
+    if _literal(value) is None or float(value._number_text) != abs(value.value):
+        return None  # The caller edited the value after parsing.
+    if not value.value:
+        return Decimal(0)
+    return Decimal(value._number_text)
+
+
+class BoundaryNumber(float):
+    """Possible sides of one for magnitudes that are indistinguishable in binary64."""
+
+    __slots__ = ("sides",)
+
+    def __new__(cls, value, sides=frozenset()):
+        result = super().__new__(cls, value)
+        result.sides = sides
+        return result
+
+
+class RoundedFraction(BoundaryNumber):
+    """A stored variable whose fractional spelling rounded to an integer."""
+
+    __slots__ = ()
+
+
+AT_ONE = frozenset({0})
+BELOW_ONE = frozenset({-1})
+ABOVE_ONE = frozenset({1})
+
+
+def unit_sides(value, lookup=None):
+    """Classify a magnitude already known to equal one in binary64, not arithmetic."""
+    while isinstance(value, ast.UnaryOp) and value.op in {"+", "-"}:
+        value = value.operand
+    if lookup is not None and isinstance(value, ast.LayerRef):
+        return getattr(lookup(value), "sides", AT_ONE) or AT_ONE
+    exact = literal_decimal(value)
+    if exact is None or exact == 1:
+        return AT_ONE
+    return BELOW_ONE if exact < 1 else ABOVE_ONE
+
+
+def integral_operand(value, lookup, *, quoted_refs=False):
+    """Preserve decimal integrality through aliases and signs, not arithmetic."""
+    while isinstance(value, ast.UnaryOp) and value.op in {"+", "-"}:
+        value = value.operand
+    if lookup is not None and (isinstance(value, ast.LayerRef) or quoted_refs and isinstance(value, ast.StringLiteral)):
+        return not isinstance(lookup(value), RoundedFraction)
+    return integral_literal(value)
+
+
+def integral_literal(value):
+    """Check spelling for literals; nonliteral fields use the normal scalar evaluator."""
+    while isinstance(value, ast.UnaryOp) and value.op in {"+", "-"}:
+        value = value.operand
+    if not isinstance(value, ast.NumberLiteral):
+        return True
+    if _literal(value) is None:
+        return False
+    if isinstance(value.value, int):
+        return True
+    if not value.value.is_integer():
+        return False
+    # A decimal fraction can round to an integer in binary64.
+    exact = literal_decimal(value)
+    return exact is None or exact == exact.to_integral_value()
+
+
+def valid_layer_literal(layer):
+    """Validate a physical layer ID without accepting a fraction rounded to one."""
+    x = layer.value
+    return 0 <= x <= 1048575 and int(x) == x and integral_literal(layer)
+
+
+def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False, require_finite=False):
     """Fold finite, known operands only. Check grammar only for explicitly numeric fields."""
-    if isinstance(node, ast.NumberLiteral):
+    if isinstance(node, ast.NumberLiteral) and not require_finite:
         return _literal(node)
     work = [(node, 0)]
     values = []
@@ -42,11 +126,13 @@ def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
         item, arity = work.pop()
         issue = None
         result = None
+        known = False
         try:
             if arity:
                 site, item = item
                 right = values.pop()
                 left = values.pop() if arity == 2 else None
+                known = right is not None and (arity == 1 or left is not None)
                 if on_error and right is not None and (
                     item in (operator.truediv, _modulus) and right == 0
                     or item is math.sqrt and right < 0 or item is math.log and right <= 0
@@ -66,6 +152,7 @@ def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
                         if result == 0 and left and right and item in (operator.mul, operator.truediv, math.pow):
                             result = None
             elif isinstance(item, ast.NumberLiteral):
+                known = True
                 result = _literal(item)
             elif isinstance(item, ast.LayerRef) or (on_error is None or quoted_refs) and isinstance(item, ast.StringLiteral):
                 result = lookup(item) if lookup else None
@@ -93,6 +180,9 @@ def constant_number(node, *, lookup=None, on_error=None, quoted_refs=False):
                     result = None
         except (ArithmeticError, ValueError):
             result = None
+        if require_finite and known and result is None and on_error:
+            on_error("semantic.directive.invalid_value", "Numeric value is outside the supported range", node)
+            return None
         if issue and on_error:
             on_error(*issue, item)
             return None

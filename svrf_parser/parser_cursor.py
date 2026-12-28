@@ -200,6 +200,10 @@ class ParserCursorMixin:
             return node
         if end_token is None or end_token.end_offset < start_token.offset:
             end_token = start_token
+        # Parentheses, comments and separate TVF segments can all be part
+        # of a literal's eventual span. Retain just the actual number token.
+        if isinstance(node, ast.NumberLiteral) and end_token.type == TT.NUMBER:
+            node._number_text = end_token.raw
         node.set_span(
             start_token.line,
             start_token.col,

@@ -4,6 +4,7 @@ from . import ast
 from .command_dictionary import match_tokens
 from .measurement_fields import argument, atom_end, head, no_extra_field, phrase, resume_before_field, scalar_end
 from .offgrid import layer_lookup
+from .numeric_expression import valid_layer_literal
 from .scalar_values import constant_number, scoped_lookup
 from .tokens import TokenType as T
 
@@ -189,7 +190,7 @@ def validate(v, node, scope):
             constant_number(layer, lookup=scoped_lookup(v.scalar_values, scope, v.symbol_table.guards),
                             quoted_refs=True, on_error=v.error)
             continue
-        if isinstance(layer, ast.NumberLiteral) and not (0 <= layer.value <= 1048575 and int(layer.value) == layer.value):
+        if isinstance(layer, ast.NumberLiteral) and not valid_layer_literal(layer):
             v.error("semantic.extents.layer_number", "Original layer number must be an integer from 0 to 1048575", layer)
         elif lookup(layer) in {"edge", "error"}:
             v.error("semantic.extents.layer_kind", "EXTENTS requires an original or derived polygon layer", layer)

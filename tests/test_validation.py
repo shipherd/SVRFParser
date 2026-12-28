@@ -148,31 +148,30 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("embedded_language", result.profile_tags)
 
     def test_validate_warns_for_recognized_limited_support_features(self):
-        text = "TVF FUNCTION Perc_ADP_properties [/* body */]\nPOLYGON 0 0 100 200 REGION1\n"
+        text = "TVF FUNCTION Perc_ADP_properties [/* body */]\nPOLYGON 0 0 100 200 1\n"
         result = validate_svrf(text, strict=False)
         self.assertTrue(result.valid)
         warnings = [diag for diag in result.warnings if diag.code == "validation.support.limited_feature"]
-        self.assertEqual(2, len(warnings))
+        self.assertEqual(1, len(warnings))
         messages = {diag.message for diag in warnings}
         self.assertTrue(any("TVF built-in language constructs" in message for message in messages))
-        self.assertTrue(any("POLYGON directives" in message for message in messages))
+        self.assertNotIn("polygon_directive", result.limited_support_features)
 
     def test_validate_warns_for_all_limited_support_directive_families_once(self):
         text = (
             "TVF FUNCTION Perc_ADP_properties [/* body */]\n"
-            "POLYGON 0 0 100 200 REGION1\n"
+            "POLYGON 0 0 100 200 1\n"
             "RDB \"./output/report.RDB\" M1 GATE\n"
-            "POLYGON 1 1 10 20 REGION2\n"
+            "POLYGON 1 1 10 20 2\n"
             "RDB other.rdb M2\n"
         )
         result = validate_svrf(text, strict=False)
         self.assertTrue(result.valid)
-        self.assertEqual(("polygon_directive", "rdb_directive", "tvf_directive"), result.limited_support_features)
+        self.assertEqual(("rdb_directive", "tvf_directive"), result.limited_support_features)
         warnings = [diag for diag in result.warnings if diag.code == "validation.support.limited_feature"]
-        self.assertEqual(3, len(warnings))
+        self.assertEqual(2, len(warnings))
         messages = {diag.message for diag in warnings}
         self.assertTrue(any("TVF built-in language constructs" in message for message in messages))
-        self.assertTrue(any("POLYGON directives" in message for message in messages))
         self.assertTrue(any("Top-level RDB directives" in message for message in messages))
 
     def test_validate_distinguishes_top_level_rdb_from_dfm_rdb_operation_support(self):
@@ -679,13 +678,20 @@ class ValidationTests(unittest.TestCase):
                 self.assertIn("semantic.directive.argument_shape", {diag.code for diag in result.errors})
 
     def test_validate_accepts_manual_softchk_forms(self):
+        prefix = "LAYER PWELL 2\nCONNECT 1\nSCONNECT 1 PWELL\n"
         for text in (
             "LVS SOFTCHK PWELL\n",
             "LVS SOFTCHK PWELL UPPER ALL\n",
+            "LVS SOFTCHK PWELL ALL\n",
         ):
             with self.subTest(text=text):
-                result = validate_svrf(text, strict=True)
+                result = validate_svrf(prefix + text, strict=True)
                 self.assertTrue(result.valid)
+
+    def test_validate_rejects_malformed_softchk_selectors(self):
+        for field in ("SIDEWAYS", "CONTACT EXTRA"):
+            result = validate_svrf("LVS SOFTCHK PWELL " + field, strict=True)
+            self.assertEqual([diag.code for diag in result.errors], ["validation.parse_error"])
 
     def test_validate_accepts_manual_report_option_and_spice_strict_forms(self):
         for text in (
@@ -764,8 +770,6 @@ class ValidationTests(unittest.TestCase):
         for text in (
             "LVS REPORT OPTION NONE A\n",
             "LVS REPORT OPTION UNKNOWN\n",
-            "LVS SOFTCHK PWELL SIDEWAYS\n",
-            "LVS SOFTCHK PWELL CONTACT EXTRA\n",
             "LVS SPICE STRICT WW YES\n",
             "LVS SPICE STRICT WL MAYBE\n",
         ):

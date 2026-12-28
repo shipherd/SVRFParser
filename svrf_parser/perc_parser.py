@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from . import ast
+from .name_syntax import scan_name_end
 from .preprocessor_schema import CONDITIONAL_OPENERS
 from .tokens import TokenType
 
@@ -11,20 +12,29 @@ _CLAUSE_WORDS = frozenset({"INIT", "PATTERN", "XFORM", "SELECT", "SELECTTYPE", "
 
 
 class PercParserMixin:
+    @staticmethod
+    def _perc_select_header(branch):
+        if len(branch) != 1 or not isinstance(branch[0], ast.PercLoad):
+            return False
+        items = branch[0].body
+        end = len(items)
+        if end and isinstance(items[-1], ast.Directive) and items[-1].keywords == ["PARALLEL"]:
+            end -= 1
+        return end > 0 and isinstance(items[end-1], ast.Directive) and items[end-1].keywords == ["SELECT"]
+
     def _perc_name_starts_at(self, index):
         token = self.tokens[index]
         if token.type == TT.SYMBOL:
             return token.value == "("
         if token.type not in {TT.IDENT, TT.STRING, TT.NUMBER}:
             return False
+        if self._field_definition(index):
+            return False
+        if self.tokens[self._next_non_newline_index(index+1)].raw in {":", "::"}:
+            return True
         if token.type == TT.IDENT and token.value in _CLAUSE_WORDS:
             return True
-        return not (
-            self._starts_line_statement_at(index)
-            or self._segmenter.starts_operation_at(index)
-            or self._segmenter.starts_assignment_at(index)
-            or self._segmenter.starts_rule_check_at(index, "top")
-        )
+        return not (self._starts_line_statement_at(index) or self._segmenter.starts_operation_at(index))
 
     def _perc_conditional_is_continuation(self, index):
         depth = 0
@@ -49,12 +59,9 @@ class PercParserMixin:
                 continue
             if not self._perc_name_starts_at(index):
                 return False
-            index += 1
-            while self.tokens[index].type == TT.SYMBOL and self.tokens[index].value == "::":
-                index += 1
-                if self.tokens[index].type not in {TT.IDENT, TT.STRING, TT.NUMBER}:
-                    return False
-                index += 1
+            index = scan_name_end(self.tokens, index, len(self.tokens))
+            if index is None:
+                return False
         return False
 
     def _starts_perc_load_item(self, index):
@@ -65,19 +72,9 @@ class PercParserMixin:
 
     def _parse_perc_name(self):
         start = self.pos
-        token = self._expect_name_token()
-        value = token.value if token.type == TT.STRING else str(token.raw)
-        while self._at_symbol("::"):
-            value += self._advance().value
-            part = self._expect_name_token()
-            value += part.value if part.type == TT.STRING else str(part.raw)
-        return self._finish_node(ast.StringLiteral(value=value, **self._loc(token)), start)
-
-    def _expect_name_token(self):
         token = self._cur()
-        if token.type in {TT.IDENT, TT.STRING, TT.NUMBER}:
-            return self._advance()
-        return self._expect(TT.IDENT, message="Expected a PERC procedure name")
+        value = self._parse_name(preserve_case=True)
+        return self._finish_node(ast.StringLiteral(value=value, **self._loc(token)), start)
 
     def _parse_perc_load_item(self):
         token = self._cur()
@@ -91,13 +88,18 @@ class PercParserMixin:
                 self._skip_newlines()
             self._expect(TT.SYMBOL, ")")
             return ast.PercGroup(items=items, **self._loc(token))
-        if token.type == TT.IDENT and token.value in _CLAUSE_WORDS:
+        if (token.type == TT.IDENT and token.value in _CLAUSE_WORDS
+                and self.tokens[self._next_non_newline_index(self.pos+1)].raw not in {":", "::"}):
             keyword = self._advance().value
             keywords = [keyword]
             arguments = []
             if keyword in {"INIT", "PATTERN", "XFORM"}:
-                arguments.append(self._parse_perc_name())
+                i = self._next_non_newline_index()
+                if keyword != "PATTERN" or self._perc_name_starts_at(i):
+                    self.pos = i
+                    arguments.append(self._parse_perc_name())
             elif keyword == "SELECTTYPE":
+                self._skip_newlines()
                 keywords.append(self._expect(TT.IDENT).value)
             return ast.Directive(keywords=keywords, arguments=arguments, **self._loc(token))
         return self._parse_perc_name()

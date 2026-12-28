@@ -2,7 +2,8 @@
 
 from . import ast
 from .exceptions import ParseError
-from .scalar_values import constant_number
+from .name_syntax import NAME_PART_TYPES, name_from_span, spelled_name
+from .numeric_expression import constant_number, integral_operand, literal_decimal
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as T
 
@@ -65,6 +66,20 @@ def resume_before_field(p, count, heads):
         p.pos = i
 
 
+def next_field_infix(p, i, keys=()):
+    """Leave the left operand of a following operation out of an open name list."""
+    if p.tokens[i].type not in {T.IDENT, T.STRING, T.NUMBER}:
+        return False
+    end = atom_end(p, i)
+    seg = p._segmenter
+    if (end is None or p.tokens[end].type != T.IDENT or
+            p.tokens[end].value not in seg.config.infix_words and p.tokens[end].value != "NOT" or
+            p.tokens[end].value in keys or p.tokens[end+1].raw in {":", "::"}):
+        return False
+    rhs = p._next_non_newline_index(end+1)
+    return seg.can_start_expression_token(p.tokens[rhs]) and not (head(p, rhs, keys) or p._field_definition(rhs))
+
+
 def keep_infix_line(p, i, op, label=None):
     if i == p.pos or not p._segmenter.starts_infix_line(i):
         return False
@@ -123,6 +138,85 @@ def recover_field_row(p, error):
         error.recovery_end = i
 
 
+def _bad_layer_field(p, command, i):
+    p.pos = i
+    try:
+        p._field_error("Expected a layer name in " + command, i)
+    except ParseError as error:
+        recover_field_row(p, error)
+        raise
+
+
+def named_layers(p, command, *, keys=()):
+    layers = []
+    while True:
+        i = p._next_non_newline_index()
+        t = p.tokens[i]
+        # Definition lookahead otherwise joins a dangling qualifier to the
+        # next line's assignment or rule name.
+        end = i + 1
+        while t.type in {T.IDENT, T.STRING} and p.tokens[end].raw in {":", "::"}:
+            if p.tokens[end+1].type not in NAME_PART_TYPES:
+                _bad_layer_field(p, command, end)
+            end += 2
+        if p._field_definition(i) or next_field_infix(p, i, keys):
+            break
+        if t.raw == "[":
+            p.pos = i
+            reject_bracket_field(p, "A layer name in " + command)
+        if t.type == T.NUMBER or t.type == T.SYMBOL and t.raw != "}":
+            _bad_layer_field(p, command, i)
+        if t.type not in {T.IDENT, T.STRING}:
+            break
+        if (t.type == T.IDENT and end == i + 1
+                and (p._field_starts_statement(i) or t.value in p._segmenter.config.infix_words)):
+            break
+        p.pos = end
+        if end > i + 1:
+            name = name_from_span(p.tokens, i, end)
+            layer = ast.LayerRef(spelled_name(p.tokens, i, end, name))
+        else:
+            layer = ast.StringLiteral(t.value) if t.type == T.STRING else ast.LayerRef(t.raw.upper())
+        layers.append(p._finish_node(layer, i))
+    if not layers:
+        keep_infix_line(p, i, command, "a layer name")
+        p._field_error(command + " requires a layer name", i)
+    return layers
+
+
+def guard_count(p, keys, label):
+    """Keep dangling signs with the count, not the following statement."""
+    end = p.pos
+    i = p._next_non_newline_index(end)
+    while p.tokens[i].raw in {"+", "-"}:
+        end = i+1
+        i = p._next_non_newline_index(end)
+    t = p.tokens[i]
+    if (p._field_definition(i)
+            or t.type == T.IDENT and p.tokens[i+1].raw not in {":", "::"} and p._field_starts_statement(i)
+            or i != end and next_field_infix(p, i, keys)):
+        raise ParseError(label + " requires a numeric value", t.line, t.col, t,
+                         recovery_end=end, recovery_limit=i)
+
+
+def _guard_numeric_group(p, i):
+    while p.tokens[i].raw in {"+", "-", "!", "~"}:
+        i = p._next_non_newline_index(i+1)
+    if p.tokens[i].raw != "(" or atom_end(p, i) is not None:
+        return
+    # An unmatched group must not absorb the next line's directive.
+    j = i + 1
+    while p.tokens[j].type not in {T.NEWLINE, T.EOF, T.PREPROCESSOR, T.RULE_COMMENT}:
+        if p.tokens[j].raw in {"{", "}"}:
+            return
+        j += 1
+    if p.tokens[j].type == T.NEWLINE:
+        end = p._next_non_newline_index(j)
+        if p._field_definition(end) or p._field_starts_statement(end):
+            t = p.tokens[i]
+            raise ParseError("Unclosed numeric group", t.line, t.col, t, recovery_end=end, recovery_limit=end)
+
+
 def argument(p, heads, op, label, *, layer=False, optional=False, numeric=False, bp=None, keep_next=False):
     i = p._next_non_newline_index()
     if keep_next and keep_infix_line(p, i, op, None if optional else label):
@@ -137,6 +231,8 @@ def argument(p, heads, op, label, *, layer=False, optional=False, numeric=False,
             return None
         p._field_error(f"{op} requires {label}", i)
     p.pos = i
+    if numeric:
+        _guard_numeric_group(p, i)
     value = p._parse_expression(bp if bp is not None else 50 if layer else 35, context="layer" if layer else "scalar")
     if numeric and isinstance(value, ast.StringLiteral):
         p._field_error("Expected a numeric measurement value", i)
@@ -180,15 +276,30 @@ def check_measurement_bounds(v, constraints, lookup, range_code, message, interv
     open_upper = width and any(c.op == "<" for c in constraints)
     for c in constraints:
         x = constant_number(c.value, lookup=lookup, on_error=v.error)
+        inexact = integer and not integral_operand(c.value, lookup)
         if len(first) < 2:
-            first.append(x)
-        if x is None:
+            first.append(None if inexact else x)
+        if inexact:
+            v.error(range_code, message, c)
+        elif x is None:
             continue
-        if x < 0 or x == 0 and c.op == "<" or integer and not x.is_integer():
+        elif x < 0 or x == 0 and c.op == "<" or integer and not x.is_integer():
             v.error(range_code, message, c)
         elif open_upper and x == 0 and c.op == ">=":
             v.error("semantic.width.lower_bound", "A >= a < b width interval cannot start at zero", c)
-    check_interval(v, constraints, interval_code, values=first)
+    if integer:
+        check_count_interval(v, constraints, interval_code, first)
+    else:
+        check_interval(v, constraints, interval_code, values=first)
+
+
+def check_count_interval(v, constraints, code, values):
+    # Only literal endpoints can break a tie introduced by scalar rounding.
+    if len(values) == 2 and values[0] == values[1] and values[0] is not None and values[0] >= 2**53:
+        exact = [literal_decimal(c.value) for c in constraints[:2]]
+        if None not in exact:
+            values = exact
+    check_interval(v, constraints, code, values=values)
 
 
 def check_interval(v, constraints, code, lookup=None, *, values=None):
@@ -210,6 +321,30 @@ def check_interval(v, constraints, code, lookup=None, *, values=None):
 
 
 def option_role(option, index=0):
+    from .pattern_measure import LAYER_FIELDS
+    if option.kind in LAYER_FIELDS:
+        return "layer"
+    if option.kind in {"LAYER_HOTSPOT", "LAYER_PATTERN_MASK", "LAYER_MASK", "LAYER_REGION", "PRESERVE", "UNMERGED"}:
+        return "layer"
+    if option.kind == "LAYER_TARGET":
+        return "layer" if index == 0 else "scalar"
+    if option.kind == "LAYER_CGLOBAL":
+        return "layer" if index == 1 else "scalar"
+    if option.kind == "LAYER_PATTERN_MARKER":
+        return "literal" if index == len(option.arguments)-1 else "layer"
+    if option.kind in {"OUTFILE", "REFERENCE_LIB", "OUTREF_ALL", "OUTFILE_NEW", "OUTFILE_COMMON", "LAYER_EMPTY",
+                       "PATTERN_KEY", "PATTERN_NAME_PREFIX", "WINDOW_MARKER"} or (
+            option.kind == "PATTERN_ATTR" and option.arguments and isinstance(option.arguments[index], ast.StringLiteral)):
+        return "literal"
+    if option.kind in {"COLOR", "TEXTTAG"} or (option.kind == "COMPRESS" and
+            option.arguments and isinstance(option.arguments[0], ast.StringLiteral)):
+        return "literal"
+    if option.kind in {"EXTENDABLE", "EXTEND_REGION", "BLOCKER", "REFERENCE", "CLUSTER"}:
+        return "layer"
+    if option.kind in {"BY LAYER", "BLOCKOUT", "EXCLUDE FAULTS BETWEEN", "PORTSLAYER", "GROUPED BY"}:
+        return "layer"
+    if option.kind in {"RESULT NETS", "CELL"}:
+        return "literal"
     if option.kind == "INSIDE OF" and len(option.arguments) == 4:
         return "scalar"
     if option.kind == "PROPERTY" and index==1 and len(option.arguments)==3 and isinstance(option.arguments[0], ast.GeometryOption):

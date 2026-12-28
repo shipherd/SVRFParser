@@ -1,7 +1,7 @@
 """Compare original layer sets at extraction operands, not at their declarations."""
 
 from . import ast
-from .name_syntax import connect_layer_key, in_layer_range, layer_name_key, original_layer_key
+from .name_syntax import ascii_name_key, connect_layer_key, in_layer_range, original_layer_key
 from .preprocessor_guards import compatible, coverage, guaranteed, split_query
 
 
@@ -9,17 +9,25 @@ _MESSAGES = (("set_member", "An extraction input and an original layer set conta
              ("set_overlap", "Distinct original layer sets used for extraction share a member"))
 
 
+def _set_key(value, site=None):
+    key = original_layer_key(value) if site is None else connect_layer_key(value, site)
+    # Keep literal * and ? for forward references. Only a matching LAYER can bind them.
+    if key is None and isinstance(value, str) and value and "$" not in value:
+        return False, ascii_name_key(value)
+    return key
+
+
 def _operands(n):
     if isinstance(n, ast.Directive):
         for i, value in enumerate(n.arguments):
-            yield original_layer_key(value), n.argument_site(i)
+            yield _set_key(value), n.argument_site(i)
     else:
         fields = n.layers if isinstance(n, ast.Connect) else (n.layer, n.net)
         items = [(v, n.layer_site(i)) for i, v in enumerate(fields)]
         if isinstance(n, ast.Connect) and n.via_layer is not None:
             items.insert(len(items) if n._via_index is None else n._via_index, (n.via_layer, n.via_site()))
         for v, site in items:
-            yield connect_layer_key(v, site), site
+            yield _set_key(v, site), site
 
 
 def _conflict(a, b):
@@ -39,9 +47,9 @@ class OriginalLayerSets:
         self.owners, self.by_number = {}, {}
 
     def define(self, n, region):
-        key = layer_name_key(n.name)
+        key = _set_key(n.name)
         if key is not None:
-            self.defs.setdefault(key, []).append((region, tuple(map(original_layer_key, n.numbers))))
+            self.defs.setdefault(key, []).append((region, tuple(map(_set_key, n.numbers))))
 
     def _resolve(self, key, query):
         pending = [(key, True, False)]
@@ -153,7 +161,7 @@ class OriginalLayerSets:
                     owners.clear()
                 owners.add(g)
 
-    def report(self, validator):
+    def fold_definitions(self):
         # Reordered or repeated members describe the same set. A switch that
         # does not change a definition must not consume the local search budget.
         for key, defs in self.defs.items():
@@ -168,6 +176,17 @@ class OriginalLayerSets:
                 self.defs[key] = [(self.root, args)]
             else:
                 self.uniform[key] = paths
+
+    def set_status(self, name, query):
+        """Return 0/1/2 for no, some or all paths resolving to a layer set."""
+        key = _set_key(name)
+        if key is None:
+            return 0
+        states = [bool(shape[0] and shape[1]) for shape, _ in self.variants(key, query)]
+        return 2 if all(states) else int(any(states))
+
+    def report(self, validator):
+        self.fold_definitions()
         for n, region in self.uses:
             for key, site in _operands(n):
                 if key is not None:

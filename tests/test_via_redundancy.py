@@ -107,14 +107,23 @@ class ViaRedundancyTests(unittest.TestCase):
 
     def test_spec_reference_uses_reachable_prior_branches(self):
         first = "#IFDEF Flag\n"+SPEC+"#ENDIF\n"
-        for src,code in ((first+USE,"conditional_spec"),
-                         (first+"#IFDEF Flag\n"+USE+"#ENDIF",None),
-                         (first+"#IFNDEF Flag\n"+USE+"#ENDIF","unknown_spec"),
-                         (first+"#UNDEFINE Flag\n#IFDEF Flag\n"+USE+"#ENDIF","conditional_spec"),
-                         ("#IFDEF Flag\n"+SPEC+"#ELSE\n"+SPEC+"#ENDIF\n"+USE,None),
-                         ("#IFDEF Flag\n"+USE+"#ENDIF\n"+SPEC,"spec_order")):
+        if_defined = "#IFDEF Flag\n"+USE+"#ENDIF\n"
+        if_undefined = "#IFNDEF Flag\n"+USE+"#ENDIF\n"
+        cases = (
+            ("unconditional use", first+USE, "conditional_spec"),
+            ("same guard", first+if_defined, None),
+            ("opposite guard", first+if_undefined, "unknown_spec"),
+            # A later assignment determines reachability of the use, not the earlier spec.
+            ("undefine then ifdef", first+"#UNDEFINE Flag\n"+if_defined, None),
+            ("undefine then ifndef", first+"#UNDEFINE Flag\n"+if_undefined, "conditional_spec"),
+            ("define then ifdef", first+"#DEFINE Flag\n"+if_defined, "conditional_spec"),
+            ("define then ifndef", first+"#DEFINE Flag\n"+if_undefined, None),
+            ("both branches", "#IFDEF Flag\n"+SPEC+"#ELSE\n"+SPEC+"#ENDIF\n"+USE, None),
+            ("later spec", if_defined+SPEC, "spec_order"),
+        )
+        for case,src,code in cases:
             for strict in (False,True):
-                with self.subTest(code=code,strict=strict):
+                with self.subTest(case=case,strict=strict):
                     self.assertEqual([(d.code,d.severity) for d in self.issues(src,strict)],
                                      [] if not code else [("semantic.via."+code,"error" if strict or code=="spec_order" else "warning")])
 

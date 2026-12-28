@@ -102,8 +102,9 @@ class ConditionalSymbolTests(unittest.TestCase):
         define = "#IFDEF MODE red\nLAYER WIRE 17\n#ENDIF\n"
         use = "#IFDEF MODE RED\nR { COPY WIRE }\n#ENDIF"
         for barrier, expected in (("", set()), ("#DEFINE OTHER 1\n", set()),
-                                  ("#DEFINE MODE blue\n", {"semantic.reference.conditional"}),
-                                  ("#UNDEFINE MODE\n", {"semantic.reference.conditional"}),
+                                  ("#DEFINE MODE blue\n", set()),
+                                  ("#UNDEFINE MODE\n", set()),
+                                  ("#DEFINE MODE red\n", {"semantic.reference.conditional"}),
                                   ("INCLUDE config_fragment\n", {"semantic.reference.conditional"})):
             self.assertEqual(self.codes(define + barrier + use), expected)
         self.assertFalse(self.codes("#IFDEF MODE\nLAYER WIRE 17\n#ENDIF\n" + use))
@@ -114,6 +115,26 @@ class ConditionalSymbolTests(unittest.TestCase):
                                     '#IFDEF_EXP MODE "^RED"\nCOPY WIRE\n#ENDIF'), {"semantic.reference.conditional"})
         self.assertFalse(self.codes(define + use.replace("MODE RED", 'MODE "Red"')))
         self.assertFalse(self.codes(define.replace("MODE red", 'MODE "Low Power"') + use.replace("MODE RED", 'MODE "LOW POWER"')))
+
+    def test_macro_effects_preserve_only_proven_predicates(self):
+        prefix = "LAYER BASE 1\n#IFDEF MODE FAST\nGATE = COPY BASE\n#ENDIF\n"
+        suffix = "#IFDEF MODE FAST\nDEVICE R GATE BASE(P) BASE(N)\n#ENDIF"
+        pure = "DMACRO DUP SRC DST { DST = COPY SRC }\n"
+        mutation = "DMACRO DUP SRC DST {\n#IFDEF X\n#UNDEFINE MODE\n#ENDIF\n}\n"
+        call = "CMACRO DUP BASE AUX\n"
+        for definition in (pure, "#IFDEF SIDE\n" + pure + "#ELSE\n" + pure + "#ENDIF\n",
+                           "#ENCRYPT\n" + pure + "#ENDCRYPT\n"):
+            self.assertFalse(self.codes(prefix + definition + call + suffix))
+        for definition in (mutation, "#IFDEF SIDE\n" + pure + "#ELSE\n" + mutation + "#ENDIF\n",
+                           "#IFDEF SIDE\n" + pure + "#ENDIF\n",
+                           "DMACRO DUP SRC DST {\n#DECRYPT\nopaque\n#ENDCRYPT\n}\n",
+                           "DMACRO DUP SRC DST {\nINCLUDE fragment\n}\n", ""):
+            with self.subTest(definition=definition):
+                src = prefix + definition + call + suffix
+                start = src.index("GATE", src.index("DEVICE R"))
+                self.assertIn(("semantic.reference.conditional", start, start + len("GATE")),
+                              [(d.code, d.start_offset, d.end_offset) for d in self.diagnostics(src)])
+        self.assertIn("semantic.reference.conditional", self.codes(prefix + pure + "CMACRO DUP BASE\n" + suffix))
 
     def test_undefining_shell_targets_preserves_case_and_namespace(self):
         for name, target in (("$mixedFlag", "$mixedFlag"), ('$"flag with space"', "$flag with space"), ('"file flag"', "file flag")):
@@ -264,8 +285,8 @@ class ConditionalSymbolTests(unittest.TestCase):
         self.assertEqual(self.codes(define + "#IFNDEF F\nCMACRO M A\n#ENDIF"), {"semantic.macro.argument_count"})
         self.assertFalse(self.codes("#IFDEF F\n#DEFINE X 1\n#ENDIF\n#IFNDEF F\n#DEFINE X 2\n#ENDIF"))
         self.assertFalse(self.codes("#IFDEF F\n#DEFINE X 1\n#ENDIF\n#IFDEF F\n#UNDEFINE X\n#ENDIF\n#DEFINE X 2"))
-        self.assertEqual(self.codes("#IFDEF F\n#DEFINE X 1\n#ENDIF\n#IFNDEF F\n#UNDEFINE X\n#ENDIF\n#DEFINE X 2"),
-                         {"semantic.duplicate_preprocessor"})
+        self.assertFalse(self.codes("#IFDEF F\n#DEFINE X 1\n#ENDIF\n#IFNDEF F\n#UNDEFINE X\n#ENDIF\n"
+                                    "#DEFINE X 2\n#IFNDEF X 2\nCOPY Missing\n#ENDIF"))
 
     def test_runtime_if_scopes_are_joined_only_after_all_arms(self):
         conditional = ast.IfExpr(

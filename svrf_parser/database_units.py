@@ -1,21 +1,141 @@
 """Deck precision after preprocessing, independent of layout-grid RESOLUTION."""
 
+import os
+import re
 from math import isfinite, ulp
 
 from . import ast
+from .exceptions import ParseError
+from .measurement_fields import atom_end
+from .modifiers import QuotedScalar
+from .numeric_expression import BoundaryNumber, RoundedFraction, integral_literal
 from .preprocessor_guards import compatible, configuration_rows, coverage
+from .scalar_values import scoped_lookup, variable_value
+from .semantic_symbols import ValidationScope
+from .tokens import TokenType as T
 
 
-def _scale(args):
-    if len(args) not in (1, 2) or any(type(x) not in (int, float) or x <= 0 for x in args):
-        return None
-    try:
-        if len(args) == 2 and not all(float(x).is_integer() for x in args):
+class PrecisionArguments(list):
+    """Keep the public scalar arguments and their original numeric fields together."""
+
+    __slots__ = ("_fields",)
+
+    def __init__(self):
+        super().__init__()
+        self._fields = {}
+
+    def field(self, i):
+        field = self._fields.get(i)
+        return field if field is not None and field.value is self[i] else self[i]
+
+    def read_number(self, p, start, sites):
+        if start != p.pos and len(self) >= 2:
+            return False
+        i, group, sign = start, None, None
+        depth = 0
+        number = False
+        while True:
+            token = p.tokens[i]
+            if (i > p.pos and p.tokens[i-1].type == T.NEWLINE and (token.raw == "(" or i > start)
+                    and p._segmenter.starts_infix_line(i)):
+                break
+            if token.raw == "(":
+                if group is None:
+                    group = i
+                depth += 1
+            elif sign is None and token.raw in {"+", "-"}:
+                sign = token.raw
+            else:
+                number = token.type == T.NUMBER and not p._field_definition(i)
+                break
+            i = p._next_non_newline_index(i+1)
+
+        if group is None and (not number or p._compact_field_end(i) != i+1):
+            return False
+        end = i+1 if number else i
+        while depth:
+            j = p._next_non_newline_index(end)
+            if p.tokens[j].raw != ")":
+                break
+            depth -= 1
+            end = j+1
+        if depth or not number:
+            # Stop a broken group before the next directive, even after a split sign.
+            close = atom_end(p, group)
+            if close is not None and not number and self and group == start and start != p.pos:
+                return False
+            stop = close or end
+            t = p.tokens[group]
+            raise ParseError("Expected a grouped precision number", t.line, t.col, t,
+                             recovery_end=stop, recovery_limit=stop)
+
+        value = -token.value if sign == "-" else token.value
+        p.pos = end
+        field = p._finish_node(ast.NumberLiteral(value), start)
+        field._number_text = token.raw
+        self._fields[len(self)] = field
+        self.append(value)
+        sites.append(p._finish_node(ast.LayerRef(value), start))
+        return True
+
+
+def precision_name(value):
+    if isinstance(value, QuotedScalar):
+        return str(value)
+    if type(value) is not str:
+        return ""
+    if not value.startswith("$"):
+        return value if re.fullmatch(r"[A-Za-z0-9_.]+", value) else ""
+    name = value[2:-1] if value.startswith("${") and value.endswith("}") else value.removeprefix("$")
+    return name if name.isascii() and name.isidentifier() else ""
+
+
+def _precision_value(field, known, lookup, *, environment, integer):
+    """Positive value, None for a declared but unresolved variable, zero for invalid input."""
+    value = field.value if isinstance(field, ast.NumberLiteral) else field
+    name = precision_name(value)
+    if name:
+        # The rule precision is deck-wide, not a prior VARIABLE declaration.
+        if not environment and value.isascii() and value.upper() in {"$PRECISION", "$PRECISION_N", "$PRECISION_D"}:
             return None
-        result = float(args[0]) if len(args) == 1 else args[1] / args[0]
+        if known(name.upper()):
+            value = lookup(ast.LayerRef(name))
+            if value is None:
+                return None
+            if isinstance(value, BoundaryNumber):
+                if integer and isinstance(value, RoundedFraction):
+                    return 0
+                value = float(value)
+        elif environment and type(value) is str and name.isidentifier():
+            value = os.environ.get(name, "").strip()
+            if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?", value):
+                return 0
+            field = ast.NumberLiteral(float(value))
+            field._number_text = value.lstrip("+-")
+            value = field.value
+    if type(value) not in (int, float):
+        return 0
+    try:
+        value = float(value)
     except OverflowError:
+        return 0
+    if not isfinite(value) or value <= 0 or integer and (not value.is_integer() or not integral_literal(field)):
+        return 0
+    return value
+
+
+def precision_scale(args, known, lookup, *, environment):
+    if len(args) not in (1, 2):
+        return 0
+    fields = (args.field(i) for i in range(len(args))) if isinstance(args, PrecisionArguments) else args
+    values = [_precision_value(x, known, lookup, environment=environment, integer=len(args) == 2)
+              for x in fields]
+    if 0 in values:
+        return 0
+    if None in values:
         return None
-    return result if isfinite(result) and result > 0 else None
+    scale = values[0] if len(args) == 1 else values[1] / values[0]
+    return scale if isfinite(scale) else 0
 
 
 class DatabaseUnits:
@@ -23,15 +143,27 @@ class DatabaseUnits:
 
     def __init__(self, statements, guards):
         self._possible, self._certain = {}, {}
-        self._unknown = set()
+        self._unknown, self._invalid = set(), set()
         root = guards.root
+        # PRECISION applies deck-wide even when the operation precedes it.
+        # Only prior variables may supply its numerator and denominator.
+        facts, scope = {}, ValidationScope()
         for n, r, certain in configuration_rows(statements, guards):
             if isinstance(n, (ast.Include, ast.EncryptedBlock, ast.TvfScript)):
                 self._unknown.add(r)
+            elif isinstance(n, ast.VariableDef):
+                value = None
+                if certain and not n.environment and len(n.values) == 1 and not isinstance(n.values[0], ast.StringLiteral):
+                    prior = scoped_lookup(facts, scope, guards, query=r)
+                    value = variable_value(n.values[0], prior)
+                facts.setdefault((n.name.upper(), ()), []).append((r, value))
             elif isinstance(n, ast.Directive) and n.keywords == ["PRECISION"]:
-                x = _scale(n.arguments)
+                lookup = scoped_lookup(facts, scope, guards, query=r)
+                x = precision_scale(n.arguments, lambda name: (name, ()) in facts, lookup, environment=True)
                 if x is None:
                     self._unknown.add(r)
+                elif x == 0:
+                    self._invalid.add(r)
                 else:
                     self._possible.setdefault(x, set()).add(r)
                     if certain:
@@ -43,9 +175,11 @@ class DatabaseUnits:
         if any(compatible(r, query) for r in self._unknown):
             return None
         scales = [x for x, rows in self._possible.items() if any(compatible(r, query) for r in rows)]
+        # A bad setting blocks the implicit default, not a fully covered valid scale.
+        default = not any(compatible(r, query) for r in self._invalid)
         if not scales:
-            return 1000.0
-        if len(scales) == 1 and (scales[0] == 1000 or coverage(self._certain.get(scales[0], ()), query) == 2):
+            return 1000.0 if default else None
+        if len(scales) == 1 and (default and scales[0] == 1000 or coverage(self._certain.get(scales[0], ()), query) == 2):
             return scales[0]
         return None
 

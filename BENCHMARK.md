@@ -1,5 +1,2020 @@
 # Python and C corpus benchmark
 
+## Operand Contracts: 2026-12-28
+
+The manual inventory still selects 1,619 of 2,112 whole examples from
+668 of 714 topics with marked examples. Python, MSVC and GCC agreed on
+all 1,619 trees, node spans, diagnostic codes, severities and locations.
+Both native formatters produced equivalent trees on reparse. Of these
+examples, 981 validated without diagnostics; the others produced 2,051
+diagnostics in total. Many examples depend on surrounding declarations.
+
+The required clean subset increased from 860 to 861. In DFM PROPERTY
+example 11, a metric precedes a distance comparison. Both parsers now
+attach the comparison to the dimensional operation, not its modifiers.
+The test also distinguishes angle filters from distance constraints.
+
+With the companion Python suite configured, run the 24 targeted tests
+from the C checkout:
+
+```sh
+ctest --preset msvc -R "reference[.]operand-contracts"
+ctest --preset gcc -R "reference[.]operand-contracts"
+```
+
+These checks cover metric ordering, integer intervals, statement
+boundaries, quoted names, numeric ranges, and incompatible options.
+All 12 selected CTest groups passed on each compiler. Separately, the
+68 local inputs up to 64 KiB produced identical ordered diagnostics
+across all three implementations (5,404 total, 28 clean inputs) under
+strict validation without include expansion or external classification.
+This is a parity check, not an independent correctness score.
+
+## Integer Variables: 2026-12-28
+
+**Regression suites.** Run these from the C checkout with the Python
+reference configured:
+
+```sh
+ctest --preset msvc -R "reference[.](variable-precision|output-integers)"
+ctest --preset gcc -R "reference[.](variable-precision|output-integers)"
+```
+
+Python and both native builds passed 37 tests across 26 modules.
+The batch cases compare each implementation with expected diagnostic
+codes, severities and source ranges, not just with the other parser.
+
+| Group | Tests | Inputs | Clean | With diagnostics |
+| --- | ---: | ---: | ---: | ---: |
+| `reference.variable-precision` | 23 | 369 | 174 | 195 |
+| `reference.output-integers` | 14 | 237 | 86 | 151 |
+
+The suites cover numeric aliases, unary signs, conditional definitions,
+quoted names, real-valued fields and recovery after an invalid setting.
+They also check that a rejected result count or layer does not create a
+second, misleading conflict between output maps.
+
+**Independent decimal checks.** All three implementations matched the
+expected outcomes of the 98 direct and indirect inputs described below,
+including the 28 previously missed fractions. An expanded local check
+used 16 decimal spellings, 15 integer fields and five input forms: a
+literal, a variable, an alias, a double negation through variables and
+matching declarations on both arms of a conditional. Python's `Decimal`
+provided the expected integer classification before parsing. All 1,200
+cases matched, including the codes, severities and source ranges for 600
+invalid cases. Repeating the five input forms with eight spellings in
+20 output and control fields matched all 800 expectations (400 invalid).
+A separate check used four pairs of conditional definitions, three
+contexts (outside the condition and inside either branch), and both
+direct and aliased references across the first 15 fields. All 360 cases
+matched, including 150 with expected errors. Formatting and reparsing in
+Python preserved the codes. These checks do not establish exact evaluation
+of arithmetic expressions.
+
+**Manual examples.** Python and both native builds still agreed on trees,
+source spans, diagnostics and native format/reparse checks for all 1,619
+selected examples. Of these, 980 validated cleanly, including the 860
+required cases. The 668/714 topic inventory is unchanged.
+
+**External files.** Both native builds agreed on ordered diagnostics
+for strict parsing and standalone validation across all 205 inputs. As
+before, 187 parsed without diagnostics and 51 validated without findings.
+For all 153 files up to 2 MiB, Python and both native builds also agreed
+on all 7,199 validation diagnostics in order, including code, severity and
+source offsets. The remaining 52 files were not part of the three-way
+semantic comparison. These checks disabled include expansion and external
+classification; they are not a Calibre execution test.
+
+## Integer Controls and Split TVF: 2026-12-28
+
+**Regression suite.** Run `ctest --preset msvc -R "reference[.](integer-controls|source-boundaries)"`
+or use the `gcc` preset with the Python reference configured. Both builds
+passed both groups. The 67 integer-control tests include 1,990 batch
+checks: 570 clean and 1,420 with 2,304 expected diagnostics. These cover
+precision ratios, layout settings, text types, DRC limits, sizing, PEX and
+warning counts. They also check that malformed groups and trailing signs
+do not hide the next directive.
+
+**Split TVF experiment.** In 576 local trials, adjacent literal bodies
+were separated by Tcl whitespace, comments or command separators. The
+cases included block comments, protected regions, bracketed payloads and
+numeric fields. Each Python body matched a direct parse of the same SVRF
+joined with newlines. Both native builds matched Python on trees, offsets
+and validation diagnostics. This does not test Tcl execution.
+
+Two larger synthetic scripts checked source locations separately:
+
+- 6,000 fragments alternating block comments, empty bodies and layer
+  declarations produced the expected 1,200 declarations, with identical
+  offsets in Python, MSVC and GCC. Python reproduced the wrapper verbatim.
+- 840 fragments interleaved 120 readable protected regions with 120 opaque
+  ones. All three runs located each of the 120 deliberate undefined
+  references in the original script and reported one additional diagnostic
+  about possible definitions hidden in opaque content.
+
+**Before the integer-variable fix.** A separate decimal check compared seven spellings
+in four DRC limits and three precision ratios, directly and through a
+single `VARIABLE`. All 49 direct inputs met the expected integer check.
+In 28 of 49 indirect inputs all three runs accepted a fraction rounded to
+an integer during variable evaluation. For example, compare
+`PRECISION 1.00000000000000001 2` with `VARIABLE Quota 1.00000000000000001`
+followed by `PRECISION Quota 2`. Cross-parser agreement alone does not
+detect this loss of precision.
+
+**Reference and external inputs.** All 1,619 selected manual examples
+matched across the two native builds and Python on trees, spans, diagnostics
+and format/reparse checks. Of these, 980 validated cleanly, including all
+860 required cases. The synthetic checks do not change the 668/714 topic
+inventory.
+
+On all 205 external files, Python and both native builds agreed on strict
+parse outcomes. Strict parsing was clean for 187; 16 stopped at dynamic Tcl
+and two reported unterminated property blocks. For all 18 exceptions,
+Python's first strict error position matched the native start offset.
+Python recovery diagnostics also matched the native codes and ranges.
+Both native builds agreed on ordered diagnostic codes, severities and
+offsets for parsing and standalone validation across the corpus.
+Standalone semantic validation without includes or external classification
+was clean for 51. A separate Python integration probe passed all three
+assertions on seven of eight small files. A comment-only file parsed without
+warnings but could not satisfy the nonempty-tree or statement-ratio checks.
+
+## Integer Fields and Intervals: 2026-12-27
+
+**Regression suite.** Run `ctest --preset msvc -R reference.integer-fields`
+or the equivalent `gcc` preset in the C checkout with the Python reference
+configured. Both builds passed all 53 tests. Their batch checks compare
+1,075 inputs with expected results: 361 clean and 714 with a total of
+978 diagnostics. Cases cover numeric layer IDs, counts, grid resolution,
+signed line continuations, malformed groups and recovery at the next
+directive. The tests use synthetic data and need no external rule files.
+
+**Independent boundary checks.** These additional local experiments
+used expected values computed before parsing, not one parser as the
+reference for the other. Python, MSVC and GCC agreed on every outcome,
+including diagnostic severity and source offsets.
+
+| Experiment | Inputs | Clean | With findings |
+| --- | ---: | ---: | ---: |
+| 90 decimal spellings across 19 integer fields | 1,710 | 750 | 960 |
+| Large count intervals for VERTEX, WITH NEIGHBOR and WITH EDGE | 900 | 420 | 480 |
+
+The decimal check used exact decimal arithmetic and each field's legal
+range. The interval check used integer comparisons around `2^53`, `10^17`,
+`2^64`, `10^55` and `10^308`. For each magnitude it tested equal endpoints
+and adjacent pairs in both directions, three combinations of open and
+closed bounds, two numeric spellings and both input orders.
+
+**Manual examples.** All 1,619 selected examples matched on AST, source
+ranges, diagnostics and native formatting followed by reparsing. Of the
+980 that validated cleanly, 860 were required to do so. Synthetic tests
+do not increase the manual inventory of 668 out of 714 example-bearing
+topics.
+
+**External files.** Both native builds produced the same ordered diagnostic
+codes, severities and offsets for all 205 files. Strict parsing was clean
+for 187 files. The other 18 reported opaque Tcl (16) or unterminated
+property blocks (2). Separately, strict validation with include expansion
+and external classification disabled was clean for 51 files. This is a
+standalone semantic check, not a measure of parsing accuracy.
+
+## Macro Connectivity and PEX Fields: 2026-12-27
+
+**Extraction.** Python, MSVC and GCC previously missed connectivity
+dependencies when a macro exported a derived layer. A direct assignment
+and a macro output now agree for net-dependent extraction, device seed
+outputs and derived ATTACH sources. The check follows private assignments
+without exposing their names to other calls.
+
+For 512 generated contact-priority checks, two SCONNECT contacts used
+independently chosen COPY depths and original layers. The two definitions
+were guarded by either the same flag or independent flags. Enumerating
+the four flag combinations predicted 20 definite conflicts, 264 possible
+conflicts and 228 clean cases. All three implementations matched the
+expected codes, severities and operand ranges.
+
+**Literal fields.** A separate matrix applied 90 decimal spellings to
+six integer fields: PEX exception severity, line-wrap count, LEF/DEF
+warning limit, two netlist layer mappings and DFM SHIFT input. Exact
+decimal arithmetic and field bounds predicted 200 valid and 340 invalid
+cases. Both native builds and Python matched all 540 outcomes, including
+the error ranges. An invalid severity cannot suppress or downgrade a
+required-model-layer diagnostic.
+
+**Coverage.** Sixteen PEX modules now have additional cross-parser
+tests for field ownership, option keywords, compact paths, malformed
+input and recovery. These are synthetic tests, not additional standalone
+examples from the [manual inventory](#validation-and-topic-contracts-2026-12-27).
+
+## Macro Output Layers and DFM: 2026-12-27
+
+**Macro bindings.** A survey of 205 inputs identified 3,307 visible
+output-producing calls in 48 files. In two of those files, the Python
+symbol table recorded 57 and 63 output assignments across 10 and 28
+caller scopes, respectively. For those two files Python, MSVC and GCC
+agreed on all 2,080 and 10,259 strict diagnostics by code, severity and
+source offsets. Includes and companion-file classification were off.
+The counts include unresolved inputs; this was not a clean-validation
+test or a comparison with Calibre.
+
+In a separate full-corpus run the two C builds agreed on ordered
+diagnostics for all 205 files. Strict parsing was clean for 187;
+16 had opaque Tcl and two had an unterminated property block.
+Strict validation in isolation was clean for 51 files. Neither build
+reported a derived-layer cycle. The full-corpus run preceded the
+standalone macro-fragment and cell-name formatting corrections.
+
+**Independent expectations.** In 192 three-layer decks, each edge
+was selected by a preprocessor condition. Calls used a direct output,
+a private intermediate or a forwarding macro. Enumerating the four
+possible flag configurations for each deck predicted 84 decks with
+a reachable cycle and 108 without one. All three implementations
+matched the expected diagnostics and operand offsets.
+
+**Reference checks.** Both native builds matched Python on the trees,
+node ranges, formatting round trips and 2,052 diagnostic locations
+for all 1,619 selected examples. Of those, 980 validated cleanly,
+including all 860 required clean examples. The changes improve checks
+within the existing [manual inventory](#validation-and-topic-contracts-2026-12-27);
+they do not add new covered topics. Both builds passed 15 selected
+CTest suites. The new regression cases cover 12 DFM operations,
+including malformed fields, qualified operands and statement recovery.
+
+## Derived Layers and PERC Selections: 2026-12-27
+
+**Real inputs.** The first cycle check found apparent self-references
+in two decks. Both came from a following `OUTSIDE EDGE` operation
+parsed as part of an assignment. After correcting the statement
+boundary, both decks had 1,074 rule checks each and no cycle
+diagnostics. Python, MSVC and GCC agreed on their full trees,
+node ranges and remaining strict diagnostics (18 and 28 respectively).
+
+The two native builds agreed on the ordered diagnostic codes,
+severities and offsets for all 205 files. Strict parsing was clean
+on 187 files. Sixteen had opaque Tcl and two had an unterminated
+property block. With include expansion and external classification
+disabled, 51 files validated cleanly and no assignment cycles were
+reported. This is not a comparison against Calibre execution.
+
+**Independent expectations.** A generated set of 512 decks used
+four assignments, each with two alternatives controlled by one of
+three flags. Enumerating all eight configurations per deck identified
+which reference sites could participate in a cycle. All three
+implementations matched the expected codes and offsets, including
+the 11 decks with no possible cycle. The committed tests also check
+a 1,501-assignment loop, rule-local definitions and shared tails.
+
+For 324 additional `INSIDE EDGE` and `OUTSIDE EDGE` cases, the
+expected assignment and operation spans stayed separate. The matrix
+varied the preceding expression, line endings, comments, wrapped
+keywords, numeric, qualified and quoted layer names, a keyword-like
+layer name and a parenthesized operand. Both C trees matched Python
+in every case, with no validation diagnostics.
+
+**Regression.** Of 4,234 discovered tests, 4,228 passed in the full
+Python run and one additional keyword-operand regression passed in
+the focused rerun. The two native-only tests passed on both builds.
+The three sample-only checks passed on seven of the eight smallest
+files. The remaining file was comment-only and failed the two
+nonempty-deck expectations described below. The focused native
+checks also cover PERC selection and group membership, BOX and
+SPICE boundaries, and PEX cell selectors.
+
+The [manual inventory](#validation-and-topic-contracts-2026-12-27)
+still covers 1,619 whole examples from 668 topics. The builds agreed
+with Python on all selected trees, ranges, round trips and 2,052
+diagnostic locations. Of these examples, 980 validated cleanly
+without surrounding context, including all 860 required clean cases.
+
+## Layer References and Includes: 2026-12-27
+
+**Scope checks.** Python and both C builds (MSVC and GCC) matched
+expected strict diagnostic codes and offsets on 1,890 cases combining
+rule groups, forward declarations, conditional branches and layer
+uses. These covered `COPY`, `AND`, both connectivity statements with
+and without `BY`, and `LAYOUT WINDOW LAYER`. The 42 cases with an
+undeclared, unquoted qualified operand check compatibility with
+external names, not evidence that the layer exists.
+
+In a separate 100 cases a layer was local to a different rule or
+macro. Python missed 24 local-scope diagnostics for qualified names
+before the fix. All three runs now report the expected diagnostic
+at the use site in all 100 cases.
+
+**Includes.** Regression cases cover repeated includes after returning
+to the parent, cycles through aliases, invalid filenames and source
+ranges. Python can detect hard links when the filesystem supplies a
+stable file identity. The portable C reader uses normalized paths;
+identifying hard links requires a custom reader that returns the
+same identity for aliases.
+
+**Real inputs.** Of 205 files, 182 contained lines starting with
+the selected connectivity, rule group, check selection, resolution,
+supply, short-equivalence or extraction controls. All 5,140 distinct
+matched lines (60,608 occurrences) parsed in isolation. Of these,
+4,829 distinct lines started with `CONNECT`. Python, MSVC and GCC
+agreed on tree structure, source offsets, strict diagnostics and
+format round trips. Only 251 distinct lines (1,634 occurrences)
+validated without diagnostics outside their decks. These are physical
+lines, not necessarily complete statements or standalone inputs.
+
+The three integration checks passed on seven of the eight smallest
+files. The eighth contained only line comments and whitespace. It
+parsed without warnings but failed the nonempty-tree and minimum
+SVRF-node-ratio assertions. Strict validation in all three builds
+reported `validation.no_statements` at offset zero. No files were
+excluded by extension.
+
+**Regression.** The Python suite discovered 4,151 tests. Of these,
+4,146 passed directly. The other five require external inputs: the
+three sample checks above and two native diagnostic checks, which
+passed with both compilers. Both C builds passed the 15 focused
+CTest groups. The differential tests matched Python on 13,722
+trees, strict parse outcomes, validation code and severity counts,
+and dialect profiles. All 12,852 clean inputs passed native format
+and reparse. The 6,624 selected diagnostic ranges and five fatal
+lexical cases also matched.
+
+The [manual example inventory](#validation-and-topic-contracts-2026-12-27)
+is unchanged: 1,619 of 2,112 whole examples (76.7%) covering 668
+of 714 example-bearing topics (93.6%). Additional generated cases
+and isolated lines do not increase these counts.
+
+## Validation and Topic Contracts: 2026-12-27
+
+**Manual evidence.** The selection includes one additional standalone
+setup block from `DFM SPEC PATTERN MATCH LAYER_MAP`. It does not exercise
+the map itself. This brings the total to 1,619 of 2,112 marked blocks
+(76.7%) in 668 of 714 topics with examples (93.6%). Of the 1,520
+curated blocks, 860 must validate without diagnostics. Python, MSVC
+and GCC agreed on the 1,619 trees, node ranges, format round trips
+and 2,052 diagnostic locations. Of the entire selection, 980 blocks
+validated cleanly in isolation.
+
+For the other 46 topics with marked examples, the tests supply one
+constructed case per topic. Their 79 original blocks include 29 reports
+or outputs and 23 netlists or scripts. Those 52 must not validate as
+standalone decks. Another 18 have explicit omissions, four conflict
+with the usage syntax, three use non-SVRF comment notation and two
+use typographic quotes. None of these 79 blocks or the 46 constructed
+cases count toward the whole-example total.
+
+**Real inputs.** The first check extracted 285 lines from 143 files:
+140 DISCONNECT, 68 POLYGON, 58 DRC RESULTS DATABASE PRECISION and
+19 LVS REPORT OPTION. All seven distinct lines parsed, and 77 of
+the 285 occurrences validated cleanly without surrounding context.
+
+A second check selected all distinct TRACE PROPERTY (1,225),
+ERC PATHCHK (6), VIRTUAL CONNECT (6), UNIT (4) and PERC REPORT (4)
+lines. For LAYER MAP, 256 evenly spaced indices were taken from
+40,584 sorted distinct lines, including the first and last.
+All 1,501 selected lines, representing 11,622 occurrences, parsed
+and validated cleanly in isolation. For both checks Python, MSVC and
+GCC agreed on trees, node offsets, validation diagnostics and format
+round trips. Isolated lines do not establish full-deck correctness.
+
+On 205 complete files, MSVC and GCC reported identical ordered
+diagnostic codes, severities and offsets. Strict parsing was clean on
+187 files; 16 contained opaque Tcl and two had an unterminated property
+block. With includes and external classification disabled, 51 files
+validated without diagnostics. This is not a comparison with Calibre.
+
+**Regression.** The five Python shards discovered 4,086 tests.
+4,081 passed directly and the other five passed separately with a
+real sample or a native executable. Both compilers passed the two
+native-only cases. Each final C build passed 21 selected CTest groups.
+The separate public-input comparison collected cases without enabling
+native-only Python tests. Both builds matched Python on 13,607 trees,
+strict parse outcomes, validation code and severity counts, and dialect
+profiles. All 12,741 clean inputs passed native format/reparse, 6,604
+selected diagnostic ranges matched and five fatal lexical cases agreed
+on status and location.
+
+**Validation cost.** A synthetic root included 60 files from one
+directory. Each had 16 rule checks alternating between a symbol in
+a sibling file and an absent symbol. With classification on, 480
+references had companion evidence and 480 were external candidates.
+With it off, Python reported 960 undefined references. The counts
+were unchanged. Instrumenting Python showed 60 reads of the sibling
+before and one after, and 64 versus two walks of the program tree.
+
+| Strict validation, median elapsed time | Before | After |
+| --- | ---: | ---: |
+| Python API, classification on | 4,363.0 ms | 384.6 ms |
+| Python API, classification off | 987.9 ms | 356.2 ms |
+| MSVC CLI, one explicit companion | 176.3 ms | 36.3 ms |
+| GCC CLI, one explicit companion | 261.9 ms | 90.5 ms |
+
+Python timings use three runs after warm-up with 2,000 comment lines
+in the sibling. Native timings include process startup and use five
+runs after warm-up with 20,000 comment lines to make repeated reads
+measurable. These are development snapshots of a repeated-reference
+workload, not comparable Python versus C throughput measurements or
+predictions for arbitrary decks.
+
+## Property Programs and PEX: 2026-12-27
+
+**Property programs.** A 648-input matrix combined adjacent and nested
+conditional headers, empty programs, assignments, comments, LF and CRLF,
+and present or missing closers. Python, MSVC and GCC agreed on trees,
+node ranges and diagnostics. The 324 closed programs also passed Python
+format/reparse. Each missing closer produced one diagnostic at the
+macro boundary. An already closed empty program kept its empty body.
+
+**Command boundaries.** Both native builds matched Python in strict
+and tolerant modes on 1,662 prefix checks and 1,056 additional cases
+with parenthesized or qualified operations. Of the additional cases,
+1,016 reported only a missing argument on the candidate prefix.
+In 40 cases a word in that prefix could itself start an operation,
+so the comparison checks consistency, not an independent grammar oracle.
+
+**Manual evidence.** Eleven more complete blocks bring the selection
+to 1,618 of 2,112 (76.6%) in 668 of 714 topics with examples (93.6%).
+Ten are setup blocks, including a precedence example with four wildcard
+XCELL selectors. The other is a process corner example. All three
+implementations matched on trees, node ranges, format/reparse and
+2,052 diagnostic locations. All 859 required clean examples passed;
+979 of the full selection validated cleanly in isolation.
+
+**Real inputs.** Six command families accounted for 2,641 lines in
+25 files. All 1,239 distinct lines parsed in isolation and matched on
+trees, node ranges, format/reparse and validation diagnostics. Of
+the 2,641 occurrences, 143 validated cleanly, 2,458 lacked connection
+context for ATTACH targets, and 39 had undefined references. One
+TEXT PRINT MAXIMUM value also failed validation in the original file.
+
+MSVC and GCC agreed on ordered diagnostics across all 205 complete
+files. Strict parsing was clean for 187 files. Sixteen contain dynamic
+Tcl, and the other two are identical inputs with two visible property
+openers and only one closer. With include expansion and external
+classification disabled, 51 files validated cleanly. These comparisons
+do not establish equivalence to Calibre.
+
+**Regression.** The Python shards passed 3,969 tests; all five gated
+tests passed separately with real inputs or native executables.
+Both native builds passed all 16 selected CTest groups on the final run.
+Each matched Python on 13,722 trees, strict parse outcomes, validation
+code and severity multisets, and dialect profiles. All 12,852 clean
+inputs round-tripped; all 6,624 checked diagnostic ranges matched.
+
+## Command Prefixes and Inputs: 2026-12-27
+
+**Command boundaries.** Recovery covers 88 incomplete prefixes under
+DRC, ERC, LAYOUT and SOURCE. These are not additional legal commands.
+Both native builds matched Python on 1,662 unambiguous cases in each
+of strict and tolerant modes. In 18 other combinations the next word
+completed a legal command, so the missing-command assertion did not
+apply. All 3,668 strict probes of 262 typed commands also matched.
+
+**Manual evidence.** Five more complete setup examples bring the
+selection to 1,607 of 2,112 blocks (76.1%). The topic count remains
+668 of 714 topics with examples (93.6%). Python, MSVC and GCC agreed
+on trees, node ranges, format/reparse and 2,047 diagnostic locations.
+All 851 required clean examples passed; 971 of the full selection
+validated cleanly in isolation. These figures measure example coverage,
+not the fraction of the grammar implemented.
+
+**Real inputs.** Six command families accounted for 547 lines across
+153 files. All 54 distinct lines parsed and round-tripped in isolation,
+with matching trees and validation diagnostics across implementations.
+Of the 547 occurrences, 377 validated cleanly. The remaining 151 LAYOUT
+BASE LAYER and 19 SOURCE SYSTEM occurrences lacked layer declarations
+or a source path when extracted from their original context.
+
+Across 205 complete files, MSVC and GCC agreed on ordered strict
+diagnostics. Parsing was clean for 187 files. Sixteen reported opaque
+Tcl and two reported unterminated property blocks. With includes and
+external classification disabled, 51 files validated cleanly. These
+checks do not establish equivalence to Calibre.
+
+**Regression.** Of 3,918 Python tests, 3,913 passed in the main run
+and five passed separately with real inputs or native executables.
+Both C builds passed 16 of 17 selected CTest groups on the first run.
+The 13,720-input comparison matched on trees, strict parse outcomes,
+validation codes and severities, and dialect profiles. All 12,850
+clean inputs round-tripped and all 6,624 checked diagnostic ranges
+matched. After a fix for line-wrapped qualified names, the failing
+command-prefix group and five control groups passed on both builds.
+
+## SPICE and Configuration Checks: 2026-12-27
+
+**Command boundaries.** The reference describes 22 LVS SPICE topics.
+The dictionary recognizes 23 heads, including the plural EXCLUDE CELLS
+form. The closed-choice suite checks 16 heads and 36 legal combinations.
+Negative tests cover 29 incomplete prefixes and 23 spellings missing
+SPICE. None of these recovery spellings count as commands. A separate
+276-case matrix checks each final word as an assignment or rule name
+with plain, qualified and line-wrapped spellings. Both native builds
+matched Python on the matrix and on the 3,668 typed-command probes.
+
+**Real inputs.** Of 205 files, 21 contained 60 lines beginning with
+LVS SPICE. The 12 distinct lines covered five commands. Each distinct
+line passed strict validation, AST comparison and format/reparse in
+isolation. On the 21 complete files, both native builds agreed with
+Python on diagnostic codes, severities and offsets in strict and
+tolerant modes. No diagnostic began on one of the 60 lines. Four of
+the 21 files validated cleanly as standalone inputs in both modes.
+
+Across all 205 files, MSVC and GCC agreed on ordered strict diagnostics.
+Parsing was clean for 187 files; 16 reported opaque Tcl and two
+reported unterminated property blocks. Validation without includes
+or external classification was clean for 51. These checks do not
+execute Tcl or establish equivalence to Calibre.
+
+**Manual evidence.** The selection remains 1,602 of 2,112 complete
+example blocks (75.9%) in 668 of 714 topics with examples (93.6%).
+All three implementations agreed on ASTs, node ranges, format/reparse
+and 2,030 diagnostic locations. All 849 required clean examples passed;
+969 of the full selection validated cleanly in isolation. Reviewing
+51 unselected blocks from 27 LVS and PERC topics found no additional
+complete standalone SVRF examples. This is example coverage, not a
+percentage of grammar or semantic rules implemented.
+
+**Regression.** The Python run passed 3,831 tests. The other five
+passed separately with native executables or a real input. Both C
+builds passed 19 selected CTest groups, including the 13,720-input
+comparison. After the final wrapped-name fix, both builds passed all
+six rerun groups, including the updated matrix and manual selection.
+
+## Precision and Statement Boundaries: 2026-12-27
+
+**Reference evidence.** The selection remains **1,602 of 2,112 whole
+examples (75.9%) in 668 of 714 topics with examples (93.6%)**.
+The second LVS COMPARE CASE STRICT listing deliberately combines
+strict case-sensitive comparison with two incompatible input settings.
+It remains in the parsing and round-trip suite. A dedicated negative
+test requires the exact diagnostic and source range in both modes.
+This leaves 849 required clean examples, all passing. Of the whole
+selection, 969 validated cleanly in isolation. Python, MSVC and GCC
+agreed on all 1,602 ASTs, node ranges, native format/reparse results
+and 2,030 diagnostic locations.
+
+**Targeted checks.** Both native implementations matched Python on
+3,668 boundary cases (262 typed command heads and 14 endings). Window
+coordinates are tested with synthetic rectangles, polygons, signed
+variables and adjacent statements; no complete coordinate listing
+was available for those forms. The TVF tests exercise split function
+bodies, reader calls, source positions and the cutoff before dynamic
+Tcl. The tests do not execute Tcl or perform geometry extraction.
+
+**Real inputs.** Of 205 files, 149 contained a line beginning with
+a precision declaration: 149 PRECISION, 145 LAYOUT PRECISION and
+58 DRC RESULTS DATABASE PRECISION lines. Each of the 13 distinct
+lines passed strict parsing, validation and format/reparse checks
+on all three implementations in isolation. Eight full files, selected
+by taking the smallest file for each distinct line and deduplicating,
+covered all 13 forms. Both C builds matched Python in strict and
+tolerant validation on those files, including severity and offsets.
+No diagnostic started on any of their 16 precision declarations.
+
+MSVC and GCC agreed on the ordered strict diagnostics for all
+205 files. Neither build reported a diagnostic starting on any of
+the 352 precision declaration lines. Strict parsing was clean for 187 files. Sixteen reported
+opaque Tcl and two reported unterminated property blocks. With
+includes and external classification disabled, 51 files validated
+without diagnostics. Agreement between implementations does not
+prove equivalence to Calibre.
+
+**Regression.** The Python suite covered 3,752 tests, including
+five environment-dependent tests rerun separately. Both C builds
+passed the 15 selected CTest groups across the initial and follow-up
+runs. The native assertions caught an ordering regression: variable
+precollection now computes values silently and reports errors at
+the original validation point. The extended comparison matched
+13,720 trees, strict parse outcomes, diagnostic codes and severities,
+and dialect profiles. All 12,850 clean inputs survived formatting
+and reparsing. All 6,624 checked diagnostic ranges agreed.
+
+## Netlist Outputs and Single Settings: 2026-12-27
+
+Nine PEX NETLIST and four PEX REPORT subcommands now have their
+own directive heads and typed arguments. The selection grew by 18
+complete setup examples, not 18 new topics. Sixteen netlist examples
+previously checked as positional fields now have dedicated checks.
+
+**Manual coverage.** The suite selects **1,602/2,112 whole examples
+(75.9%) from 668/714 topics with examples (93.6%)**. Of the 510
+unselected blocks, 79 belong to 46 topics without a selected block.
+There are 1,503 curated blocks from 590 topics, 107 closed-choice
+blocks from 90 topics and 20 positional blocks from 19 topics.
+Nine closed-choice and 19 positional blocks overlap the curated set.
+Counts measure test evidence, not grammar completeness.
+
+All 850 required standalone examples passed strict validation.
+Across the entire selection, 970 validated cleanly in isolation.
+Python, MSVC and GCC agreed on all 1,602 trees, node offsets,
+format/reparse checks and 2,029 diagnostics, including their ranges.
+The other examples may depend on declarations outside the block.
+
+**Boundary and duplicate checks.** Strict diagnostics matched for
+260 typed directive heads with 14 endings and a following assignment
+(3,640 cases). An additional 630 cases covered 61 settings restricted
+to one declaration per active configuration. These included identical
+and conflicting values, exclusive branches, complete branch coverage
+and possible duplicates. Both native builds matched Python on codes,
+severity and offsets in both tolerant and strict validation. Strict
+validation now promotes possible duplicates to errors in C, as it
+does in Python.
+
+**Real inputs.** A scan of 205 files found 54 PEX NETLIST and 38
+PEX REPORT line starts in 19 files. None used the 13 new subcommands,
+so this checks the parent commands and their statement boundaries,
+not real-world use of the new forms. All three implementations agreed
+on strict and tolerant diagnostic codes, severities and offsets for
+these 19 files. No diagnostics started on the 92 matched lines.
+
+The two native builds agreed on strict parse and validation diagnostics
+for all 205 files. Strict parsing was clean for 187 files; 16 reported
+opaque Tcl and two reported unterminated property blocks. With include
+expansion and external classification disabled, 51 files passed strict
+validation without diagnostics. This is a compiler comparison, not a
+comparison with Calibre.
+
+**Regression.** The Python suite covered 3,620 tests, including five
+environment-dependent cases rerun separately. Both C builds passed
+the 12 selected CTest groups after rerunning the affected checks.
+Each matched Python on 13,720 trees, strict parse outcomes, validation
+codes and severities, and dialect profiles. Native formatting and
+reparsing preserved all 12,850 clean inputs. All 6,624 checked
+diagnostic ranges matched.
+
+## Extraction and Rule Controls: 2026-12-27
+
+Twelve more directive heads have typed operands. The inventory
+selects **1,584/2,112 whole examples (75.0%) in 668/714 topics with
+examples (93.6%)**. Of 528 unselected blocks, 79 belong to the
+46 topics with no selected example. These counts measure test
+evidence, not the percentage of syntax implemented.
+
+There are 1,469 curated examples from 579 topics, 107 closed choices
+from 90 topics and 36 positional examples from 28 topics. Nine
+closed choices and 19 positional checks overlap the curated set.
+Thirteen positional examples moved to dedicated tests, three of
+which were already curated. The two new whole examples are device
+declarations supporting PEX REDUCE PARALLEL MOS, not two additional
+commands.
+
+**Manual and synthetic checks.** All 827 required standalone examples
+validated cleanly. Of the full selection, 963 were clean in isolation.
+Python, MSVC and GCC agreed on all 1,584 trees, node offsets,
+format/reparse checks and 1,993 diagnostic locations. The tests
+check missing layer references at the individual operands rather
+than accepting undeclared names. Strict diagnostic comparisons
+matched for 247 typed directive heads with 14 different endings
+and a following assignment (3,458 cases). Grouped arithmetic now
+continues past the closing parenthesis in C, including magnification
+and coupling report fields.
+
+**Real inputs.** A scan of 205 files found 72 ERC PATHCHK and two
+PERC NETLIST line starts in 21 files. The seven distinct lines
+parsed and validated cleanly in isolation on all three implementations.
+Testing full files exposed a boundary error missed by isolated lines:
+LAYOUT at the end of PERC NETLIST was joined to the following TEXT
+DEPTH command. The corrected parsers agree on the diagnostic codes,
+severities and offsets for the 21 files in strict and tolerant validation.
+No diagnostics start on the 74 matched lines.
+
+MSVC and GCC agreed on the ordered strict diagnostics for all 205
+files, with 187 clean parses, 16 opaque Tcl inputs and two unterminated
+property blocks. With includes and external classification disabled,
+51 files passed strict validation without diagnostics. The full corpus
+comparison was between the two native builds, not a full Python run.
+
+**Regression.** The Python suite covered 3,518 tests, including five
+environment-dependent cases rerun separately. MSVC and GCC each passed
+all ten selected CTest groups. Both matched Python on 13,720 trees,
+strict parse outcomes, diagnostic codes and severities, and dialect
+profiles. All 12,850 clean inputs survived native formatting and
+reparsing. The 6,624 checked diagnostic ranges matched after excluding
+surrounding newlines from the spans of opaque operation clauses.
+
+## Input and Grid Settings: 2026-12-27
+
+Twenty directive heads now use typed fields instead of generic
+positional arguments. These cover grid settings, input flags and
+exclusions, unit scales, DRC measurement magnification, DRC NAR RDB
+and ERC TVF. The longer FLAG NONSIMPLE PATH remains a closed choice.
+The inventory still selects **1,582/2,112 whole examples (74.9%) in
+668/714 example-bearing topics (93.6%)**. Seventeen formerly
+positional examples and one closed-choice example gained dedicated
+fixtures. A further positional example already had a fixture.
+The 1,457 curated examples from 575 topics overlap nine of the 107
+closed choices and 22 of the 49 positional examples.
+
+**Manual and synthetic checks.** All 818 required standalone examples
+validated cleanly. In total 965 examples were clean in isolation.
+The four layer exclusion examples now report eight missing layer
+references at their individual operands. Supplying the declarations
+clears these diagnostics. The ERC TVF listing still warns about an
+opaque script. Python, MSVC and GCC agreed on trees, node offsets,
+format/reparse and 1,956 diagnostic locations across all 1,582 examples.
+Strict validation also matched on 235 typed directive heads with 14
+endings and a following assignment (3,290 cases).
+
+**Real inputs.** A scan of 205 files found 537 matching line starts in
+150 files, including the longer FLAG NONSIMPLE PATH form. Python and
+both C builds agreed on trees, positions, diagnostics and format/reparse
+for all 19 distinct lines in isolation. Sixteen were clean without
+surrounding declarations. In tolerant validation of the 150 complete
+files, MSVC reported no diagnostics starting on those lines. The total
+diagnostic count before and after the change was the same.
+
+MSVC and GCC also agreed on the ordered strict diagnostic lists for
+all 205 files. Of these, 187 had no parse diagnostics, 16 contained
+opaque Tcl and two had unterminated property blocks. With includes and
+external classification disabled, 51 passed strict validation without
+diagnostics. This full-file comparison was between the two native
+builds, not a full Python corpus run. Parallel tests are not timings.
+
+## LVS Controls and Device Layers: 2026-12-27
+
+The inventory selects **1,582/2,112 whole examples (74.9%) in 668/714
+example-bearing topics (93.6%)**. There are 530 unselected examples,
+including 79 across the 46 topics with no selected whole example.
+The inventory combines 1,439 curated examples from 562 topics, 107
+closed-choice checks from 90 topics and 67 positional checks from
+47 topics. Eight closed and 23 positional checks overlap the curated
+suite. Seven positional checks moved to typed fixtures, two of which
+were already curated.
+
+The two newly selected blocks are device declarations from
+`LVS SHOW SEED PROMOTIONS` and `LVS NETLIST COMMENT CODED PROPERTIES`.
+The tests check the device and its surrounding statements, not an
+execution of the two switches. Both blocks lack layer declarations.
+Their expected diagnostics are checked on the original input, then
+validation is repeated with the missing declarations supplied.
+
+**Manual and synthetic checks.** All 803 required standalone examples
+validated cleanly. Of the full selection, 969 were clean in isolation.
+Python, MSVC and GCC agreed on 1,582 trees, node offsets, validation
+results including 1,948 diagnostic locations, and format/reparse
+checks. A separate differential test combined 215 typed directive
+heads with 14 endings and a subsequent assignment. All 3,010 strict
+diagnostic comparisons matched. Focused tests independently verify
+operand sites, conditional references and malformed-input recovery.
+
+**Real inputs.** A line-start scan found 159 occurrences in 19 files:
+118 soft checks, 38 supply name declarations and three multiplier
+declarations. On these 19 complete files both native builds matched
+Python's diagnostic codes, severities and offsets in strict and
+tolerant validation. No diagnostics started on the matched lines.
+Strict validation stops at opaque Tcl in 16 of these files, so the
+tolerant pass is important. These checks do not cover the other six
+LVS forms on real files.
+
+Across all 205 files both native builds agreed on ordered diagnostics
+in strict parsing and validation. Parsing was clean on 187 files;
+16 reported opaque Tcl and two reported unterminated property blocks.
+With includes and external classification disabled, 51 passed strict
+validation without diagnostics. Neither count changed. The 205-file
+comparison did not run Python on the entire corpus.
+
+**Regression.** The five Python test groups covered 3,391 tests,
+including five environment-dependent cases that passed separately.
+Both C builds passed all 11 selected CTest groups after the affected
+test fixtures were updated and rerun. All 13,720 inputs matched on
+trees, strict parse outcomes, validation code and severity counts,
+and dialect profiles. All 12,850 clean inputs passed native format
+and reparse checks. The builds matched Python on 6,618 selected
+diagnostic ranges and all five fatal lexical error locations and
+statuses. Parallel runs were not used to estimate throughput.
+
+## Layout Shapes and Supplies: 2026-12-27
+
+The inventory selects **1,580/2,112 whole examples (74.8%) in 666/714
+example-bearing topics (93.3%)**. Of the 532 unselected blocks, 83
+belong to the 48 topics with no selected example. The 1,432 curated
+blocks from 557 topics overlap eight of 107 closed-choice checks and
+25 of 74 positional checks. The net gain is eight whole examples, not
+the 24 added to the curated suite. The other 16 already had positional
+checks. The previously curated layout polygon no longer needs a
+positional check.
+
+All 799 required standalone examples validated without diagnostics.
+Two former standalone cases now check missing context instead: an
+undeclared original layer in a layout polygon and a source supply
+without a source path and primary cell. Both tests verify clean
+validation when supplied with that context. Across the entire
+selection, 970 examples were clean in isolation. Both C builds
+matched Python on all 1,580 syntax trees, node offsets, diagnostic
+codes, severities, locations and formatting round trips, including
+1,789 diagnostic locations.
+
+**Geometry.** A separate matrix checks each of the 24 permutations
+of a square's vertices for both polygon commands. Eight orders follow
+the perimeter; the other 16 must report an intersection. Further
+checks cover concavity, explicit closure, collinearity, rectangle
+order, variable coordinates, layer origin and text placement. These
+are static checks, not an evaluation of the layout database. Unknown
+values and inconclusive geometric predicates are not proof of a
+malformed polygon.
+
+**Focused real inputs.** A line-start scan found 68 variable-based
+polygon statements and 16 fin-layer statements in 84 files. On those
+statement ranges the older native build produced 68 generic limited
+support notices. Both updated builds produced no diagnostics there
+when validating the containing files. All 84 isolated statements
+matched Python on trees, offsets, diagnostics and formatting. They
+depend on declarations elsewhere in the files. This is not a full
+Python corpus run. The scan found no standalone coordinate-bearing
+`TEXT` statements; longer text commands are not evidence for that form.
+
+**Statement boundaries.** Each of 205 typed directive heads was
+combined with 14 endings and a following assignment. Python, MSVC
+and GCC agreed on strict diagnostic codes, severities and offsets
+for all 2,870 inputs. This is a differential check, not an independent
+syntax oracle. Separate tests check the recovered assignments and
+rule blocks after incomplete DFM controls, as well as compact names
+and detached qualifiers following `DRC RECON`.
+
+**Full native corpus.** Strict parsing gave the same ordered diagnostic
+codes, severities and offsets in both C builds for all 205 files.
+Of these, 187 were clean, 16 reported opaque Tcl and two reported
+unterminated property blocks. With include expansion and external
+classification off, the builds again agreed on all 205 files in
+strict validation. The number of files with no diagnostics rose
+from 49 to 51. Conditional and unresolved references accounted for
+most of the diagnostics. These counts do not measure accuracy
+against a resolved design.
+
+**Cross-parser regression.** Python discovery ran 3,321 tests in
+five groups without failures. The five environment-dependent skips
+passed separately with native executables or real input configured.
+Both MSVC and GCC passed all 11 selected CTest groups. Each build
+matched Python on 13,719 trees, strict parse outcomes, diagnostic
+code and severity counts, and dialect profiles. All 12,856 clean
+inputs survived native formatting and reparsing. All 6,611 selected
+diagnostic ranges matched, as did the status and location of all
+five fatal lexical errors. No throughput comparison was made under
+concurrent load.
+
+## PEX Process Corners: 2026-12-27
+
+The inventory selects **1,572/2,112 whole examples (74.4%) in 666/714
+example-bearing topics (93.3%)**. Eight PEX topics now have typed
+field checks for 25 examples: 16 previously checked only by position
+and nine newly selected. The 1,408 curated blocks from 545 topics
+overlap eight of 107 closed-choice blocks and 26 of 91 positional
+blocks. Of the 540 unselected blocks, 83 belong to the 48 topics
+without a selected whole example. These counts measure test evidence,
+not the fraction of SVRF syntax implemented.
+
+All 788 required standalone examples validated without diagnostics.
+Of the entire selection, 973 were clean in isolation and the rest
+produced 1,764 diagnostic locations. Both C builds matched Python on
+all 1,572 trees, node offsets, diagnostic codes, severities, locations
+and formatting round trips. An independent truth table checked 125
+combinations of foundry declarations, custom names and XACT references
+over the four assignments of two preprocessing flags. All three runs
+agreed with the expected conflicts, missing references and warnings.
+
+**Real inputs.** Both C builds returned identical ordered diagnostic
+codes, severities and offsets on all 205 files in strict parsing and
+strict validation. Parsing was clean on 187 files; 16 reported opaque
+Tcl and two reported unterminated property blocks. With include
+following and external classification disabled, 49 files were clean
+under strict validation. A line-start scan for the eight PEX heads
+matched 16 files, all on the longer `PEX IDEAL XCELL` command. Python
+matched both C builds on strict validation of those 16 files. This
+checks dispatch compatibility, not real-world coverage of the new
+operands. The remaining files were not compared with Python in this run.
+
+**Cross-parser regression.** Python discovery ran 3,246 tests in five
+groups without failures. The five environment-dependent skips passed
+separately. Each compiler passed nine selected CTest groups. All
+13,719 inputs matched on ASTs, strict parse disposition,
+diagnostic codes and severities, and dialect profiles. All 12,861 clean
+inputs survived native formatting and reparsing; the range comparison
+checked 6,606 diagnostics with no differing inputs. No throughput
+comparison was made under concurrent load.
+
+## Capacitance Order and Numeric Fields: 2026-12-27
+
+The inventory selects **1,563/2,112 whole examples (74.0%) in 666/714
+example-bearing topics (93.3%)**. Two conductor order examples are
+checked against their source fields. One replaces a former positional
+check; the other now parses as three statements instead of one long
+connection. Allowing decimal and scientific notation in the numeric
+field check added 12 matches, seven already curated. The net increase
+is six whole examples. Of the 549 unselected blocks, 83 are in the
+48 topics without a selected whole example.
+
+The 1,383 curated examples from 537 topics overlap eight of the 107
+closed-choice checks and 26 of the 107 positional checks. All 769
+required standalone examples validated cleanly. Over the full selection,
+971 were clean in isolation and there were 1,738 diagnostic locations.
+MSVC and GCC matched Python on all 1,563 ASTs, node offsets, diagnostic
+codes, severities, locations and formatting round trips.
+
+**Order checks.** An independent matrix checked four shielding forms
+against all 24 permutations of four layers. A second matrix evaluated
+125 combinations of guards on two conductor orders and an intervening
+disconnect over the four possible assignments of two flags. All three
+implementations matched both matrices, including diagnostic locations.
+
+**Real inputs.** Strict parsing agreed on all 205 files in both C builds:
+187 were clean, 16 reported opaque Tcl and two reported unterminated
+property blocks. With include following and external classification
+disabled, 49 were clean under strict validation. The two compilers
+agreed on every ordered diagnostic code, severity and offset. Python
+matched both builds on 40 inputs selected by layout or source input
+commands and size, including secondary layout settings. This was not
+a full Python corpus run. A line-start scan found no instances of the
+three capacitance commands in this corpus.
+
+**Regression checks.** Python discovery ran 3,201 tests without failure;
+the five environment-dependent skips passed separately. The additional
+guard matrix was then run separately with both builds. Each compiler
+passed nine selected CTest groups. Parity matched on 13,719 inputs for
+ASTs, strict disposition, diagnostic codes and severities, and dialect
+profiles. All 12,861 clean inputs survived native formatting and
+reparsing. The range comparison checked 6,606 diagnostics with no
+differing inputs. No throughput comparison was made under load.
+
+## Known Preprocessor Controls: 2026-12-27
+
+**Manual evidence.** The inventory is unchanged at **1,557/2,112 marked
+examples (73.7%) in 666/714 topics with examples (93.3%)**. Python,
+MSVC and GCC matched on the selected ASTs, node offsets, diagnostic
+codes, severities, locations and formatting round trips. In isolation,
+967 examples were clean and the others produced 1,728 diagnostic
+locations. This measures coverage of examples, not language completeness.
+
+**Control semantics.** An independent truth table checked 1,875 inputs:
+two successive two-arm conditionals with five possible actions per arm
+(no change, undefine, define without a value or assign one of two
+literals), followed by a presence test or one of two value comparisons.
+Each input started with an explicit undefinition. The expected set of
+reachable references was computed over the four possible combinations
+of the two external flags. Python and both C builds matched the expected
+diagnostics and offsets. Nine additional nested macro cases distinguished
+writes to the tested control from unrelated writes and read-only calls.
+
+The Python symbol table now stores ordered writes instead of subtracting
+each new assignment from every earlier branch. A regression with 100
+pairs of nested conditions, an initial definition and a conditional
+undefinition checks 102 stored writes and all three availability outcomes.
+
+**Real inputs.** In isolated strict parsing, both C builds agreed on
+all 205 inputs. Of these, 187 were clean, 16 reported opaque Tcl and
+two reported unterminated property blocks. With validation enabled and
+include following and external classification disabled, the builds
+again matched on ordered diagnostic codes, severities and offsets.
+The number of clean inputs increased from 47 to 49.
+
+Against the prior MSVC build, 72 files changed. The net decrease of
+27,810 diagnostics includes 2,605 removed redefinition errors. All 479
+added diagnostics replaced conditional diagnostics at the same source
+ranges: 478 undefined references and one missing destination. Diagnostic
+counts are not an accuracy score. Python independently matched the 32,277
+diagnostics on the most affected file, including multiplicities. This
+was not a full Python validation run over the corpus.
+
+**Regression checks.** Python discovery ran 3,185 tests without failure.
+The five environment-dependent skips passed separately. Both compilers
+passed 105 targeted tests and five CTest groups after the final change.
+Earlier in the round, each passed 14 selected groups after a CLI test
+expectation was corrected. No throughput comparison was made under load.
+
+## Shared Layout Outputs: 2026-12-27
+
+The inventory selects **1,557/2,112 examples (73.7%) in 666/714 topics
+(93.3%)**. The two additional examples exercise bare operations without
+adding a surrounding rule or assignment. Tests check the expected
+diagnostics on the original inputs as well as valid contextual forms.
+Neither is counted as a standalone clean example.
+
+The 1,381 curated blocks from 536 topics overlap eight of the 107
+closed-choice blocks and 19 of the 96 positional blocks. Of 555
+unselected blocks, 83 belong to the 48 topics with no selected example.
+Both MSVC and GCC matched Python on all 1,557 selected ASTs, node
+offsets, diagnostic codes, severities, locations and format round trips.
+All 769 required standalone examples validated cleanly. Across the
+selection, 967 were clean in isolation and the rest produced 1,728
+diagnostic locations.
+
+**Conditional output checks.** A truth table enumerated 729 combinations
+of two independent flags guarding a file selection, an override and a
+writer. Python and both C builds matched the expected absence, warning
+or error and source span for every combination. Other tests cover
+conditional headers and mapping rows, shared file options, subcell
+ownership, repeated mappings and cancellation of ordinary RDB defaults.
+
+**Real inputs.** In isolated strict validation of 205 files, the two C
+builds agreed on every ordered diagnostic code, severity and offset.
+Compared with the prior MSVC build, 203 files were unchanged. All 3,305
+removed conditional references were at binary RDB input layer mappings.
+The other two removed diagnostics were at default file destinations.
+No diagnostics were added. Python independently matched both changed
+files on diagnostic codes, severities, locations and multiplicities.
+This was not a full Python corpus run. Strict parsing remained clean on
+187 files (16 with opaque Tcl, two with unterminated property blocks);
+47 passed strict validation without includes or external classification.
+
+**Regression checks.** Python discovery ran 3,155 tests without failure.
+The five environment-dependent skips passed separately. A subsequent
+test for matching and opposite layer guards on mapping rows passed with
+both builds. Each compiler passed 11 selected CTest groups and the
+expanded DFM geometry group, 12 of 84 registered groups in total. Parity
+matched on 12,979 inputs for ASTs, strict parse status, diagnostic codes
+and severities, and dialect profiles. All 12,124 clean inputs survived
+native formatting and reparsing. The range comparison checked 6,602
+diagnostics with no differing inputs. The truth table ran separately
+from this parity count. No throughput comparison was made under load.
+
+## Conditional Macros and Net Selection: 2026-12-27
+
+The inventory selects **1,555/2,112 marked examples (73.6%) in 666/714
+topics (93.3%)**. The increase is ten distinct examples, not ten new
+topics. Forty more examples now have dedicated parse and round-trip
+checks. Many of these already had positional checks.
+
+| Selection | Blocks | Topics |
+| --- | ---: | ---: |
+| Curated strict parse and formatter round trip | 1,379 | 536 |
+| Closed keyword choices | 107 | 90 |
+| Simple positional statements | 96 | 68 |
+
+Eight closed-choice and 19 positional blocks also appear in the curated
+suite. Counting each block once leaves 557 unselected: 474 in partially
+covered topics and 83 in the 48 topics without any selected examples.
+Selection measures test coverage, not the percentage of SVRF implemented.
+
+**Manual comparisons.** Both MSVC and GCC matched Python on all 1,555
+examples for ASTs, node offsets, diagnostic codes, severities, locations
+and formatter round trips. All 769 curated standalone examples validated
+without diagnostics. Across the full selection, 967 examples were clean
+in isolation and the rest produced 1,717 diagnostic locations. Examples
+can depend on missing context or intentionally demonstrate errors.
+
+**Conditional references.** A controlled comparison of two C builds
+differing only in macro effect tracking used 205 files with include
+expansion and external classification disabled. Preserving predicates
+across calls to known, non-mutating macros reduced
+`semantic.reference.conditional` from 620,296 to 610,097. The 10,199
+removed findings came from two files. No diagnostics were added, no
+other categories changed and 203 files were unchanged. Unknown calls,
+ambiguous argument counts and opaque macro bodies remain conservative.
+
+**Regression checks.** Both compilers passed the parity comparison on
+12,866 inputs for ASTs, strict parse status, diagnostic codes and
+severities, and dialect profiles. All 12,011 clean inputs survived
+native formatting and reparsing. The range comparison checked 6,602
+diagnostics with no differing inputs. Of 21 selected CTest groups,
+20 passed initially on each compiler. The comparison settings group
+exposed a signed tolerance parsed as a layer operator. After the fix,
+all six targeted groups including comparison settings passed on each
+compiler. These were subsets of 84 registered groups, not full runs.
+
+Python discovery ran 3,135 tests with no failures. The five skipped
+environment-dependent tests passed separately: three integration checks
+on one real input and two native checks on each compiler. The latter
+were part of 33 targeted tests that passed on each final build.
+
+**Real inputs.** The final MSVC and GCC builds produced identical ordered
+diagnostic codes, severities and offsets for all 205 files in strict
+parsing and again in isolated validation. Strict parsing was clean on
+187 files; 16 contained opaque Tcl and two had unterminated property
+blocks. Validation without includes or external classification was
+clean on 47 files. These are C corpus checks, not a full Python corpus
+run or an estimate of design correctness. No throughput comparison was
+made under concurrent load.
+
+## Check Settings and Fill Stacks: 2026-12-27
+
+The inventory selects **1,545/2,112 marked examples (73.2%) in 666/714
+topics (93.3%)**. The net gain is 50 whole examples, not 50 new topics.
+The 24 newly typed directive heads account for 118 curated examples,
+including 73 previously tested only as positional statements. Five more
+complete examples exercise fill specifications.
+
+| Selection | Blocks | Topics |
+| --- | ---: | ---: |
+| Curated strict parse and formatter round trip | 1,339 | 513 |
+| Closed keyword choices | 107 | 90 |
+| Simple positional statements | 127 | 92 |
+
+Eight closed-choice and 20 positional examples are also curated and
+are counted only once. The two C builds (MSVC and GCC) matched Python
+on all 1,545 examples for ASTs, node offsets, diagnostic codes, severities,
+locations and formatter round trips. All 739 curated standalone cases
+validated without diagnostics. Across the entire selection, 967 examples
+were clean in isolation and the rest produced 1,696 diagnostic locations.
+Examples that omit declarations or demonstrate conflicts are not required
+to validate cleanly.
+
+Of the 567 unselected marked examples, 484 belong to partially covered
+topics and 83 to the remaining 48 topics. A review of those 48 topics
+found 23 without an example of the documented head, 16 with omissions or
+placeholders and nine with malformed, annotated or embedded input. The
+separate tests for DRC tolerance factors include an omission-adjusted NAR
+example. Neither it nor the sample-derived GUIDE variant contributes to
+the direct evidence count.
+
+**Regression checks.** Python discovery ran 2,996 tests with no failures.
+Five skipped environment-dependent tests passed separately (three sample
+checks and two native checks). Both compilers passed 15 selected CTest
+groups, followed by seven targeted groups per compiler after the tolerance
+changes. These were subsets, not full runs of all 78 registered groups.
+The final parity suite matched Python on 12,856 inputs for ASTs, strict
+parse status, diagnostic codes and severities, and dialect profiles.
+All 12,004 clean inputs survived native formatting and reparsing. The
+range comparison checked 6,599 diagnostics with no differing inputs.
+
+**Real inputs.** The two C builds produced identical diagnostic sequences
+on 205 files in strict mode and again with semantic validation and external
+file lookup disabled. Strict parsing was clean on 187 files; 16 contained
+opaque Tcl and two had unterminated property blocks. Semantic validation
+was clean on 47 files in isolation. These counts are not a design
+correctness assessment. Separately, Python and both C builds agreed on
+126 extracted DRC check-text statements and 110 fill GUIDE headers
+(39 distinct inputs in total). These are targeted checks, not a full
+Python corpus run. No throughput comparison was made under parallel load.
+
+## Edge Operations and Extraction: 2026-12-27
+
+The inventory selects **1,495/2,112 marked blocks (70.8%) in 666/714
+topics (93.3%)**. That is 58 more distinct blocks and two more topics
+than the previous measurement. The selected topics comprise 140/143
+operations and 526/571 specifications with examples. These figures
+measure test evidence, not the fraction of the language implemented.
+
+| Selection | Blocks | Topics |
+| --- | ---: | ---: |
+| Curated strict parse and formatter round trip | 1,216 | 489 |
+| Closed keyword choices | 107 | 90 |
+| Simple positional statements | 200 | 116 |
+
+Eight closed-choice and 20 positional blocks are also curated. Each
+counts only once. Of the 617 unselected blocks, 83 are in the 48
+topics without a selected example and 534 are in partially covered
+topics. Another 115 topics have no marked example. Unmarked XCELL
+listings, output reports and adapted examples do not increase the count.
+
+**Manual comparison.** All 1,495 selected inputs matched between Python
+and both C builds (MSVC and GCC) for strict ASTs, node offsets,
+diagnostic codes, severities and ranges, and native formatter round
+trips. All 654 curated standalone cases validated without diagnostics.
+Across all groups 955 inputs had no diagnostics in isolation; the
+others yielded 1,595 diagnostic locations. Some examples depend on
+missing declarations or illustrate conflicts.
+
+Tests now distinguish conflicting gate-extraction settings, calibrated
+layer mappings, and repeated coupling-reduction settings from clean
+examples. New field checks include fieldsolver paths, XCELL precedence,
+DRC results selection, parasitic variation tables and fill variants.
+For edge predicates, a malformed `NOT TOUCH EDGE` example now fails at
+the extra numeric operand instead of becoming two statements. It is
+still excluded from the positive inventory.
+
+**Real inputs.** Strict parsing in both native builds produced the same
+diagnostics for all 205 inputs: 187 clean, 16 with dynamic Tcl outside
+the static parser, and two with an unterminated property block. The
+last two inputs have identical bytes. Supplying a missing closing
+bracket in memory cleared the strict error in both parsers. No sample
+was changed and no Tcl was executed. With include expansion and external
+classification disabled, 47 inputs also passed semantic validation
+without diagnostics. Both native builds agreed on codes, severities and
+offsets for all 205 inputs in that mode.
+
+A separate extraction check compared 117 occurrences of `DFM PARTITION`
+and 16 of `PEX XCELL PRECEDENCE` (three distinct partition statements
+and one distinct precedence statement). Python and both native builds
+agreed on their ASTs, source offsets, diagnostics and round trips.
+These were isolated statements, not a full Python corpus run.
+Concurrent tests make elapsed times unsuitable for speed comparisons.
+
+**Regression checks.** Python discovered 2,845 tests. The five
+environment-dependent skips passed separately: two native checks and
+three integration checks on one selected real input. Each compiler
+passed 15 targeted CTest groups, including the 12,856-input comparison.
+This was not a complete run of the 72 registered groups.
+
+A subsequent 104-case command-boundary probe uncovered a legacy fallback
+that reclaimed a qualified `OPTION` name as an unused-device filter keyword.
+The fix preserves following assignments and rule blocks and rejects stray
+names without raising an internal exception. The probe then produced 76
+matching round trips and 28 strict rejections on both builds. The focused
+tests and whole-example comparison were rerun after this change.
+
+## Contours, Gates and Extraction Controls: 2026-12-27
+
+The test inventory selects **1,437/2,112 whole examples (68.0%) in
+664/714 topics (93.0%)**. This adds 43 distinct blocks and 24 topics
+to the preceding inventory. The 664 topics comprise 140/143 operations
+and 524/571 specifications with marked examples. This is test evidence,
+not a percentage of the grammar implemented.
+
+| Selection | Blocks | Topics |
+| --- | ---: | ---: |
+| Curated strict parse and formatter round trip | 1,132 | 476 |
+| Closed keyword choices | 107 | 90 |
+| Simple positional statements | 226 | 127 |
+
+Eight closed-choice and 20 positional blocks are also curated. The
+inventory counts each block once. All 1,132 curated blocks passed
+strict parsing and round trips in Python. The 591 selected for
+standalone validation passed without diagnostics. The other curated
+blocks can depend on surrounding declarations or contain a deliberate
+diagnostic. Of the 675 unselected blocks, 85 belong to the 50 topics
+without a selected example and 590 to partially covered topics. A
+further 115 topics have no marked example at all.
+
+The three operation topics without whole-block evidence are
+`DFM CREATE LAYER POLYGONS` (embedded in a host script),
+`NET AREA RATIO ACCUMULATE` (an ellipsis in the listing), and
+`NOT TOUCH EDGE` (the final numeric token becomes a separate statement).
+Accepting an input without a syntax exception is not sufficient evidence
+that the intended operands were recovered.
+
+**Whole-inventory comparison.** The new `reference.worked.inventory`
+CTest group matched all 1,437 trees, node offsets, diagnostic codes,
+severities and ranges, and formatter round trips on MSVC and GCC.
+917 blocks had no diagnostics in isolation; the rest produced 1,529
+diagnostics. This observed total includes all three selection groups,
+not just the curated examples required to validate. The comparison
+exposed 11 blocks with mismatched source spans and three blocks with
+spurious duplicate-layer diagnostics. The fixes exclude trailing
+newlines, locate the full constrained binary expression, and allow a
+derived layer to share the name of a fill specification.
+
+**Reference checks.** Three complete contour specifications use 12
+`DFM CONTOUR` operations. Resolving the specification and output
+as a pair removed 24 false layer-reference diagnostics. The seven
+remaining unresolved inputs are independent of those output labels.
+The gate tolerance checks distinguish a parenthesized device subtype
+from a scalar variable. The postprocess command is preserved as text,
+never executed; the incomplete companion netlist in that example is
+still diagnosed.
+
+The 52 focused listings across 30 topics matched on both C builds,
+including 54 diagnostic locations. Of these, 37 validate without
+surrounding declarations. These are a subset of the inventory above.
+
+**Extracted statements.** A scan of 205 files found 181 fill optimizer
+statements and 38 legacy report switches. The 185 distinct excerpts
+matched across Python, MSVC and GCC for trees, source ranges, formatter
+round trips and diagnostic locations. Verbatim TVF sections were read
+as data. These are checks on extracted statements, not 219 separate
+files or a throughput measurement.
+
+**Full files.** MSVC and GCC produced identical ordered diagnostic
+codes, severities and offsets on all 205 files in both modes. Strict
+parsing was clean on 187 files. The other 18 reported opaque Tcl (16)
+or unterminated property blocks (2). Strict validation with includes
+and external classification disabled was clean on 47 files. This is
+a comparison of the two native builds, not a three-way file benchmark.
+
+**Regression results.** Python discovered 2,713 tests. The standalone
+run passed 2,708. The three input-dependent tests passed separately on
+one real deck and the two native-only cases passed with each compiler.
+After the final expression-span change, 180 targeted Python tests
+passed. Each C build initially passed 64 of 67 CTest groups. All three
+failures involved short isolation with `BY` grouping. After the fixes,
+both builds passed the ten-group rerun including those three and the
+new inventory test. This gives 68 groups with passing results per
+compiler across runs, including 34 manual-dependent groups.
+
+The separate differential suite matched all 12,856 ASTs, strict parse
+outcomes, validation code and severity multisets, and dialect profiles
+on each compiler. All 12,008 clean inputs survived native formatting
+and re-parsing. Five fatal lexical locations and 6,595 selected
+diagnostic locations matched.
+
+## Device Comparison, Patterns and Extraction: 2026-12-26
+
+This earlier inventory selected **1,394/2,112 whole examples (66.0%) in
+640/714 topics (89.6%)**. That is a net gain of 40 blocks and 16 topics
+over the previous 1,354 blocks and 624 topics. This measures direct test
+evidence, not complete syntax or semantic coverage.
+
+| Selection | Blocks | Topics |
+| --- | ---: | ---: |
+| Curated strict parse and formatter round trip | 1,080 | 447 |
+| Closed keyword choices | 107 | 90 |
+| Simple positional statements | 235 | 131 |
+
+Eight closed and 20 positional blocks are also curated. The totals count
+each block once. Of the curated blocks, 554 must pass strict validation
+without adding context. Of the 718 remaining blocks, 121 belong to the
+74 topics without a selected example (3 operations, 71 specifications).
+The other 597 are in partially covered topics.
+
+**Directive checks.** The latest checks cover 74 listings across 35
+topics, including layout controls, LVS connection selectors, PERC
+constraints and PEX density, resistance and inductance settings. Both
+C builds matched Python on all 74 trees, source spans, formatter round
+trips and 61 diagnostic ranges. Of the 74 listings, 34 validate as
+written. These checks add 73 curated listings and recheck one existing
+layout listing. As more directives acquired structured operands, 36
+blocks left the simple positional suite; three were already curated.
+
+The preceding selection contained 51 listings for 35
+topics with structured operands and 29 listings for 24 topics with
+closed keyword choices in context. Three topics already had other
+selected blocks. Of the 80 additions, 61 validate as written. The
+other 19 are tested for strict parsing and round trips, not zero
+diagnostics. Both C builds matched Python on all 80 trees, source
+spans, formatter round trips and 54 diagnostic locations. These counts
+exclude corrected and extracted fragments.
+The exception severity tests also check the levels numbered with periods
+in the reference, excluding values reserved for internal use.
+
+**DFM and layout checks.** The previous 45 whole blocks across 17 topics
+matched in Python and both C builds for ASTs, source spans, formatting
+round trips and diagnostic locations. This includes complete operations
+that need surrounding context: for example, the three RDB DEF operations
+are parsed as written but are not standalone validation successes. The
+host script containing CREATE LAYER POLYGONS is not counted; only its
+embedded operation is tested separately. No direct examples of the 13
+new DFM operations, DFM SPEC EXTEND or LAYOUT NET LIST were found in the
+inspected sample text. The file-level comparison is a regression check,
+not positive evidence for those commands.
+
+**Independent checks.** New cases check command boundaries, operand roles,
+field order and source spans, including conditional PERC loads, device
+filtering, pin mapping, pattern analysis and extraction output options.
+The malformed pattern map in the second SMOOTH listing is a rejection
+test. Its corrected version is tested separately and does not increase
+the whole-block count. The sixth BA MAPFILE listing parses, but its
+companion NETLIST request lacks a naming choice and must be diagnosed.
+
+**Real inputs.** A line-start scan of 205 files found 36 quoted directives
+in three files: 33 `SVRF ERROR`, two `SVRF MESSAGE` and one `SVRF VERSION`.
+All 35 distinct statements matched across Python, MSVC and GCC for
+syntax trees, quoted argument positions, round trips and validation.
+The scan checks literal statements, not their runtime execution.
+
+The 205 files also contained 16 uncommented `PEX NETLIST SIMPLE`
+statements and two `PERC REPORT OPTION` statements. The two distinct
+source strings matched across Python, MSVC and GCC for ASTs, source
+positions, formatter round trips and strict validation. The netlist
+statements were extracted from verbatim sections, not executed as Tcl.
+
+Across the same files, 936 statements exercised four device
+commands: 785 filters, 36 unused-filter options, 106 device types and
+nine device mappings. The 212 distinct statements matched across Python,
+MSVC and GCC, including field positions and formatter round trips. The
+same checks passed for 92 DFM OR occurrences (two distinct statements).
+These are extracted statements, not evidence of Tcl execution. The
+sample set contained no DFM PATTERN MEASURE statements.
+
+**Native corpus comparison.** The MSVC and GCC builds produced identical
+ordered diagnostic codes, severities and byte offsets on all 205 files
+in both modes. With `--strict --diagnostics`, 187 files parsed without
+diagnostics, 16 reported opaque Tcl and two reported unterminated
+property blocks. With `--validate --no-includes --no-classify-external`
+added, 47 files had no diagnostics. Most reports concerned conditional
+or unresolved names. An isolated file need not declare every symbol in
+the surrounding project; this is not a syntax pass rate.
+
+**Regression results.** Python discovered 2,527 tests. The standalone
+run passed 2,525; both native-only tests passed separately with MSVC
+and GCC. Each compiler passed 58 of 61 CTest groups on the initial run.
+After fixing LVS `BY` selectors and PEX inductance statement boundaries,
+all eight affected groups passed on both rebuilt executables, including
+the three initial failures. The 61 groups include 30 manual-dependent
+groups. The four new selector and PEX parameter groups ran 139 synthetic
+and 19 manual tests per compiler.
+
+In the full comparison with native input collection enabled,
+each build matched Python on all 12,850 ASTs, strict parse
+outcomes, validation code/severity multisets and dialect profiles.
+The comparison also matched five fatal lexical locations and 6,593
+diagnostic ranges. All 12,004 clean inputs survived native format and
+reparse. The manual inventory above is separate from this parity set.
+
+The timing tables below are historical runs. No throughput comparison
+is inferred from concurrent regression tests.
+
+## Device Layers and Annotation: 2026-12-26
+
+The manual inventory selects **955/2,112 whole blocks (45.2%) in 464/714
+example-bearing topics (65.0%)**. The 591 curated blocks in 237 topics
+include 256 checked for clean strict validation without adding context.
+The closed-choice suite selects 107 blocks and the positional suite
+selects 274, with five and twelve overlaps against the curated suite.
+Of 1,157 unselected blocks, 719 are in 250 other topics (41 operations
+and 209 specifications) and 438 are in partially covered topics. This
+measures example selection, not grammar completeness.
+
+**Manual evidence.** Eight newly selected blocks cover `DEVICE LAYER`,
+`LVS ANNOTATE DEVICES` and `LVS PUSH DEVICES`. They include the companion
+device declarations. The suite also checks four unmarked listings and
+a template listing after converting two prose comments to SVRF comment
+syntax. Neither these five checks nor Query Server Tcl count as whole
+marked examples. The original-layer name tests for `LVS LARGE DEVICE LAYER`
+come from its usage syntax, not marked examples.
+
+**Real statements.** Of 205 files scanned, 17 contained 866 named
+`DEVICE LAYER` assignments and 866 `LVS ANNOTATE DEVICES` directives.
+All 866 annotation programs start on a continuation line. An independent
+scan matched bracket pairs instead of stopping at the first line. The
+195 distinct complete inputs agreed across Python, MSVC and GCC on
+syntax trees, offsets and format/reparse. The programs contain 1,714
+declared properties and 1,714 assignments. The scan checks source
+structure, not property values or physical contact.
+
+An initial parser enforcing only the documented push switches rejected
+one more file. The deployed form `LVS PUSH DEVICES SEPARATE PROPERTIES
+YES AGF` is now accepted as a specific extension, with tests rejecting
+an arbitrary suffix and `NO AGF`. It does not count as manual evidence.
+
+**Full files.** With includes and external classification disabled, Python
+and both C builds agreed on diagnostic codes, severities, offsets and
+multiplicities for all 17 files: 10,296 findings in strict validation
+and 13,500 in recovery. Only one produced a strict tree; the other 16
+contained opaque Tcl. Recovery produced 17 trees and matched all 866
+assignment operations and 866 directives to the independent scan,
+including their source text and locations. No device-layer diagnostic
+was reported.
+
+Across all 205 files, MSVC and GCC agreed on ordered diagnostics.
+Strict parsing succeeded on 187 files (91.2%); 16 contained opaque Tcl
+and two had unterminated property blocks. Strict validation produced
+813,075 findings: 47 files were clean, three had only non-errors and
+155 had errors. This run did not follow includes, so unresolved names
+do not necessarily indicate an invalid deck.
+
+**Regression checks.** The initial full run passed 1,685 Python tests
+and all 28 CTest groups on each compiler. Both builds matched Python
+on 12,807 trees, strict parse outcomes, diagnostic code and severity
+multisets, and dialect profiles. All 6,571 selected diagnostic ranges
+matched. Native format/reparse passed for 11,999 clean inputs.
+
+Follow-up checks distinguish the declaration `DEVICE "LAYER" G P` from
+the operation `DEVICE LAYER M`. Both printers preserve the distinguishing
+quotes. Tests compare the Python clause normalizer with the main parser
+for declarations, standalone operations, assignments and multiline
+programs. On the 195 distinct real inputs (1,732 occurrences), adding
+a following statement preserved the expected boundary, source text and
+tree in both paths. After the fix, all 1,687 Python tests passed with
+the manual and MSVC build. Both builds passed the 62 focused tests
+and the four CTest groups for the native API, CLI and device layers.
+
+## LVS Device Reduction: 2026-12-26
+
+The manual inventory selects **947/2,112 whole blocks (44.8%) in 461/714
+example-bearing topics (64.6%)**. The curated suite selects 583 blocks in
+234 topics, including 255 checked for clean strict validation. Five of
+107 closed-choice and twelve of 274 positional blocks also appear in
+the curated set. There are 1,165 unselected blocks and 253 unselected
+topics (42 operations and 211 specifications). Those topics contain
+730 of the unselected blocks. The other 435 are in topics with at
+least one selected example. Unselected blocks include fragments and
+report output, not just untested SVRF commands.
+
+**Manual evidence.** The new tests cover 13 whole examples in ten
+`LVS REDUCE` topics. One `LVS REDUCE SERIES MOS` example already had a
+positional check. The separate `SEMI SERIES MOS` switch remains covered
+by the closed-choice suite. The property computation chapter adds five
+complete programs and one fragment tested with a supplied device selector.
+These six checks do not contribute to dictionary coverage.
+
+**Real statements.** A scan of 205 files found 1,090 reduction directives
+in 19 files, including 903 programs. The 146 distinct source strings
+passed strict parsing, validation, tree and span comparison, formatting
+and reparsing with Python, MSVC and GCC. The programs contained 2,390
+property tests and 3,313 assignments. All 870 programs with numeric
+tolerance controls used zero, which is accepted for compatibility.
+These checks do not run the computations or simulate device reduction.
+
+**Full files.** For the 19 files with reductions, Python and both native
+builds agreed on the codes, severities, locations and multiplicities of
+10,395 strict and 12,804 recovery-mode validation findings with includes
+and external classification disabled. Only three produced strict trees;
+the other 16 contained opaque Tcl. In recovery mode all 1,090 statement
+locations and texts from the scan matched the Python trees. No reduction
+diagnostic was reported.
+
+Across all 205 files the C builds agreed on ordered diagnostics. Strict
+parsing succeeded for 187 files, with 16 opaque Tcl and two unterminated
+property block diagnostics elsewhere. Strict validation produced 813,075
+findings under the same settings: 47 files had no findings, three had
+only non-errors and 155 had errors. Parse success does not imply semantic
+validity.
+
+**Regression checks.** All 1,673 Python tests passed with the manual,
+as did all 26 CTest groups on each compiler.
+Each build agreed with Python on 12,807 public trees, strict
+parse outcomes, validation code and severity multisets, and dialect
+profiles. All 6,569 selected diagnostic ranges matched. Native
+format/reparse passed for all 12,001 clean inputs.
+
+## Text and port controls: 2026-12-26
+
+The manual inventory selects **935/2,112 whole blocks (44.3%) in 452/714
+example-bearing topics (63.3%)**. Of 570 curated examples in 224 topics,
+242 are checked for clean strict validation as printed. The 107 closed
+choices and 274 positional examples overlap the curated suite by five
+and eleven blocks respectively. This leaves 1,177 unselected blocks
+and 262 unselected topics (42 operations and 220 specifications).
+
+**Manual evidence.** The text group checks 16 marked blocks across nine
+topics, including the existing `TEXT DEPTH` example. Five partial decks
+are also validated with the original layers and connectivity they require.
+The `DRC MAP TEXT LAYER` examples include two companion `LAYER MAP`
+statements. Three further examples with ellipses are checked only as
+fragments. Neither these fragments nor netlist and report output count
+as whole examples. Separately, the filename suite checks that the
+`LAYOUT TEXT FILE` example reports its undeclared text layer at the
+name itself, then validates cleanly when the declaration is supplied.
+The parser does not perform physical port extraction.
+
+**Real statement batches.** A scan of 205 files found 2,497 `TEXT LAYER`,
+404 `PORT LAYER TEXT`, 20 `TEXT DEPTH`, 17 `PORT DEPTH` and 3,191 `ATTACH`
+statements in 24 files. Of the attachments, 2,458 followed a text layer
+on the same line. After separating those statements, normalizing the
+command heads and grouping duplicates, 1,904 distinct inputs remained.
+Python and both native builds agreed on public trees, node offsets,
+format/reparse and diagnostic multisets in isolated batches. Those
+batches lack the surrounding layer and connectivity declarations.
+
+The batches exposed a native validation failure when looking up layer
+names before any symbols were defined. A read-only probe could install
+a symbol table in temporary storage that was then released. A regression
+test now checks that 200 unresolved names produce 200 diagnostics.
+
+**Full files.** Both C builds agreed on the ordered codes, severities
+and ranges for all 205 files. Strict parsing still produced 187 clean
+results, 16 opaque Tcl diagnostics and two unterminated property blocks.
+Strict validation without includes or external classification still
+produced 813,075 findings. There were 47 files with no diagnostics,
+three with only non-errors and 155 with at least one error.
+
+On the 24 files containing the selected statements, Python and both
+native builds agreed on 13,548 strict validation findings and 15,957
+in recovery mode, comparing codes, severities, ranges and multiplicities.
+Only eight files yielded a strict tree. The other 16 contained opaque
+Tcl. In recovery mode all 6,129 statement locations and spellings from
+the scan matched the Python trees, including all 3,585 layer fields
+(2,823 numbers and 762 names) and both operands of each attachment.
+This tests the surrounding SVRF, not execution of the Tcl.
+
+**Regression checks.** All 1,663 Python tests passed with the local
+reference, and all 24 CTest groups passed on each compiler.
+Each build agreed with Python on 12,803 public trees, strict parse
+outcomes, validation code and severity multisets, and dialect profiles.
+All 6,568 selected diagnostic ranges matched. Native format/reparse
+passed on all 11,998 clean inputs. The four empty layer-list directives
+in the required-argument tests are now rejected at parse time rather
+than by later validation.
+
+## DFM Space and Fill: 2026-12-26
+
+The manual inventory selects **921/2,112 marked blocks (43.6%) in 445/714
+example-bearing topics (62.3%)**. Of 555 curated blocks in 216 topics,
+231 are checked for clean strict validation without extra declarations.
+The closed-choice and positional suites select 107 and 274 blocks, with
+15 overlaps against the curated set. There are 1,191 unselected blocks
+and 269 unselected topics (42 operations and 227 specifications).
+
+**Manual evidence.** The two marked `DFM SPACE` blocks check a variable
+bound and edge-directed output. A separate unmarked filter rule checks
+the measurement axis and region options; the following transcript is
+not parsed as SVRF. Of ten marked `DFM FILL` blocks, six contain fill
+operations and four are companion database writers. Two blocks validate
+as printed. The tests also combine the writer examples with their
+producers and supply missing declarations for the partial examples.
+
+**Real operation batches.** A line-start scan with optional assignment
+and continuation lines identified 7,951 spacing operations in 67 files
+and 3,588 ordinary fill operations in 48 files. The 192 occurrences of
+`DFM FILL WRAP` and `DFM FILL REGION` are separate operations and are
+not counted. After grouping duplicate text, Python and both native builds
+agreed on all 993 spacing and 1,462 fill inputs: public trees, node
+offsets, format/reparse results and diagnostic multisets. These isolated
+batches lack the surrounding declarations, so unbound names are expected.
+
+Before the change, all 1,941 bracketed spacing inputs lost their output
+selection even though the old trees round-tripped. A separate source
+scan now verifies the bracket spans, measurement methods, 1,306 `COUNT`
+clauses, 642 `BY LAYER` selectors, 440 `MEASURE ALL` flags and 93
+`CONNECTED` filters, weighted by occurrence. The fill checks compare
+output name spans and option starts with the original tokens. These
+checks do not compute geometry or simulate the fill engine.
+
+**Full files.** On 205 unmodified files, strict parsing in both C builds
+produced 187 clean results, 16 opaque Tcl diagnostics and two unterminated
+property blocks. Strict validation without includes or external
+classification produced 813,075 findings: 47 files had none, three
+had only non-errors and 155 had at least one error. MSVC and GCC agreed
+on the ordered codes, severities and ranges for both runs.
+
+The total fell by 6,936 from 820,011. Undefined references fell by the
+same amount, from 186,448 to 179,512. An independent token count found
+2,466 output names, 808 mask names and 3,662 option keywords in ordinary
+fill operations. These counts agree in aggregate, not by individual
+diagnostic. Neither new operation validator reported an error on the
+corpus.
+
+On three complete files, the Python tree contained all 4,358 operations
+identified by the line-start scan and 25 outside that selection. Python
+and both C builds agreed on all 70,488 validation findings, comparing
+codes, severities, ranges and multiplicities without requiring order.
+
+**Regression checks.** All 1,652 Python tests passed, as did all 22
+CTest groups on each compiler. Each native build matched Python on
+12,803 public trees, strict parse outcomes, validation code and severity
+multisets, and dialect profiles. All 12,002 clean inputs passed native
+format/reparse, and 6,564 selected diagnostic ranges matched.
+
+## Rectangle enclosure: 2026-12-26
+
+The manual inventory selects **909/2,112 marked blocks (43.0%) in 443/714
+example-bearing topics (62.0%)**. Of 543 curated blocks in 214 topics,
+229 are checked for clean strict validation as printed. The closed-choice
+and positional suites select 107 and 274 blocks, with 15 overlaps against
+the curated set. There are 1,203 unselected blocks and 271 unselected
+topics (44 operations and 227 specifications).
+
+**Reference checks.** The two marked blocks under `RECTANGLE ENCLOSURE`
+are a complete rule and a separate edge-directed `ENC` comparison.
+The tests check the four side ranges against the original text, compare
+the separate operation with the one in the rule and supply missing layer
+definitions for strict validation. Four additional listings check ordered
+sequences of 4, 2, 4 and 8 rules. One listing uses typographic spaces,
+normalized by the test. These listings do not add to the marked count.
+The synthetic suite covers all 256 ways to place the default metric,
+`SQUARE`, `OPPOSITE` and `OPPOSITE EXTENDED` on four sides.
+
+**Real inputs.** A line-start scan, allowing a leading assignment and
+continuation rows, found 21,551 candidate operations in 51 of 205 files.
+Removing trailing line comments and grouping identical operation text
+left 1,423 distinct inputs. The previous Python formatter changed the
+tree for four occurrences containing grouped arithmetic. With each
+spacing and metric stored together, all 1,423 inputs round-tripped.
+Python, MSVC and GCC agreed on the trees, node offsets and diagnostic
+multisets in isolated rule batches. Undefined names in these batches
+are expected because the surrounding declarations are absent.
+
+A separate scan of the rule rows checked their field boundaries and
+metric ownership. Weighted by occurrence count, there were 22,007 rules,
+88,028 sides and 16,432 extension distances. Of the operations, 402 had
+multiple rules and 164 placed `OUTSIDE ALSO` after a rule. The latter
+order is accepted for compatibility. These are counts of text occurrences,
+not independent designs, executed rules or computed geometric results.
+
+**Full files.** Strict parsing of 205 unmodified files in both C builds
+still produced 187 clean results, 16 opaque Tcl diagnostics and two
+unterminated property blocks. Strict validation without includes or
+external classification produced 820,011 findings, up 28 from 819,983.
+MSVC and GCC agreed on the ordered codes, severities and ranges. There
+were still 47 files without diagnostics, three with only non-errors and
+155 with at least one error.
+
+The 28 additional findings were `semantic.variable.before_definition`
+on ten distinct variables in eleven operations in one file. Each use
+preceded the first matching declaration in the original text. This
+violates the declaration order specified in the Variable reference.
+Python and both C builds agreed on all 3,095 findings in that file,
+including the range of each newly checked reference.
+
+**Regression checks.** All 1,641 Python tests passed with the local
+manual, the MSVC parser and one integration input. Both native builds
+passed 20/20 CTest groups. All 12,803 public trees, strict outcomes,
+dialect profiles and validation code/severity multisets matched.
+All 12,002 clean native inputs round-tripped and 6,564 diagnostic ranges
+matched. Without the manual, all eight manual-dependent groups were
+skipped. A native API check also verifies that a bad extension distance
+is reported at the expression in its included source.
+
+## Device property programs: 2026-12-26
+
+The manual inventory selects **907/2,112 marked blocks (42.9%) in 442/714
+example-bearing topics (61.9%)**. Of the 541 curated blocks in 213 topics,
+229 are also checked for clean strict validation without extra definitions.
+The closed-choice and positional groups still select 107 and 274 blocks
+respectively, with 15 overlaps against the curated group. Another 1,205
+blocks and 272 example-bearing topics are not selected.
+
+**Reference checks.** The six complete `DEVICE` examples (1 through 5
+and 8) cover both element forms, text model layers, property calculations
+and an annotation program. Their original ranges, program counts and
+assignment targets are checked independently of the other implementation.
+The other three blocks contain an unmatched brace, an ellipsis or output
+netlist text. The separate device property computation chapter supplies
+a numeric example and a numbered program. The tests verify the listing's
+line numbers before removing them.
+
+The tests also parse both `HIDDEN PROPERTY` examples as printed and
+supply the missing layer definitions for validation. The first then
+validates cleanly. The second assigns two temporaries with names different
+from the declared properties. Its annotation program refers to those
+temporaries four times. All four references must report
+`semantic.reference.local_scope_only` at the original tokens. None of
+the four chapter samples adds to the marked dictionary count.
+
+**Real inputs.** A line-start scan found 18,515 candidate declarations
+in 19 of 205 files. All 18,420 candidates in the statically readable
+prefixes matched Python device nodes by source offset. The other 95
+occur after a Tcl package command in the 16 partially readable scripts.
+The parser does not evaluate Tcl or assume those lines execute.
+
+Of the 18,420 declarations, 6,966 had property specifications (1,985
+distinct declaration texts). They contained 7,141 programs, including
+176 annotation programs, and one numeric specification with two values.
+A separate bracket walk checked program boundaries against the original
+source. The declarations were then parsed in batches, checking that their
+trees matched the full-file context. Python and both C builds agreed on
+all 6,966 trees and node offsets and round-tripped the statements through
+their formatters. These checks do not measure the values of computed
+properties or count repeated input text as independent language examples.
+
+**Tolerant validation.** Across the 16 partially readable scripts, Python
+and both native builds agreed on all 2,425 findings by code, severity,
+start and end offset, including multiplicity. Output order differed.
+With includes and external classification off, these findings included
+880 unknown annotation layers and 672 undefined macro references. None
+was located inside a device property or annotation program.
+
+On one script, correcting scope and property keys in the typed parser
+reduced the finding count from 1,033 to 155. Of the 878 removed findings,
+264 referred to declared properties, 429 repeated checks of annotation
+inputs already checked at their declaration, and 185 treated bare DFM
+property keys as layer references (132 in device programs, 53 elsewhere).
+The validator still reported 53 conditional references in standalone
+property programs. These counts compare two development revisions,
+not the last release.
+
+**Unclosed blocks.** The two input files reporting an unterminated property
+program are byte-identical. In each, the visible source has two property
+openers but only one closer. The second opaque block ends immediately
+before the enclosing macro ends. There is no visible closing bracket,
+so strict parsing still reports `parser.property.unterminated`; recovery
+does not consume the macro's closing brace.
+
+**Full corpus.** Both native builds parsed 187 of 205 files cleanly in
+strict mode. The other 18 reported the 16 opaque Tcl sections and the
+two unterminated blocks described above. Strict validation with include
+expansion and external classification disabled produced 819,983 findings:
+47 files had none, three had only non-errors and 155 had at least one
+error. MSVC and GCC agreed on the diagnostics for every file in both runs.
+These counts are not a measure of correctness against an external tool.
+
+**Regression checks.** All 1,634 Python tests passed with the manual and
+the MSVC build available. MSVC and GCC each passed 19/19 CTest groups.
+Both matched Python on 12,803 public trees, strict parse outcomes,
+dialect profiles and validation code/severity multisets. All 12,002 clean
+inputs passed native format/reparse. All 6,564 diagnostic range checks
+matched. Without the manual, the seven manual-only groups were skipped.
+
+## Layout input edits: 2026-12-26
+
+The manual tests select **901/2,112 marked blocks (42.7%) in 441/714
+example-bearing topics (61.8%)**. This leaves 1,211 blocks and 273 topics
+unselected. The 535 curated blocks in 212 topics include 229 clean strict
+validation cases. Another 107 closed-choice and 274 positional selections
+overlap the curated suite by four and eleven blocks respectively. These
+are counts of direct example coverage, not a parser accuracy score.
+
+The six layout-edit topics contribute 25 curated blocks: 14 for
+`LAYOUT RENAME TEXT`, five for `LAYOUT IGNORE TEXT`, three for
+`LAYOUT RENAME CELL`, and one each for `LAYOUT IGNORE LAYER`,
+`LAYOUT RENAME ALL` and `LAYOUT RENAME TEXT ORDER`. The first cell
+rename was previously a positional selection, so the net gain is 24
+blocks and five topics. The 14 text rename blocks contain 23 substitutions.
+The separate order example is checked as written and with its commented
+switch enabled in memory, but counts only once.
+
+**Parser checks.** Python and both C builds agreed on 70 adjacent
+statement pairs separated by a space or newline. Synthetic tests cover
+72 conditional combinations across four settings and two validation modes,
+as well as a 1,100-step alias chain ending in a set of original layers.
+These tests check syntax, locations and static constraints, not the
+execution of substitution expressions on a database.
+
+**Real inputs.** A line-start scan of 205 files found no direct use of
+the six edit heads. It found 17 single-line `LAYOUT CELL LIST`
+declarations in 17 files. Each declaration was tested in memory between
+synthetic rename and ignore commands referencing the list with different
+capitalization. Python, MSVC and GCC agreed on all 17 trees and ranges,
+and strict validation returned no diagnostics. The injected commands are
+not counted as real uses or manual examples.
+
+Across the 205 unmodified files, strict parsing in both native builds
+returned 187 clean files, 16 opaque Tcl diagnostics and two unterminated
+property blocks. Separate strict validation without include expansion or
+external classification returned 819,983 diagnostics: 47 files had none,
+three had only non-errors and 155 had at least one error. MSVC and GCC
+agreed on every ordered diagnostic code, severity and range in both runs.
+
+**Regression checks.** Both builds passed 19/19 CTest groups. Python
+and C agreed on all 12,802 public ASTs, strict parse outcomes and
+validation code/severity multisets. All 12,001 clean inputs passed native
+format/reparse. The bare `LAYOUT RENAME CELL` negative case is now a
+parse error rather than a validation-only failure. Of 1,619 Python tests,
+the only initial failure was the old positional inventory count. After
+updating it, all 20 reference-example and layout-edit tests passed with
+each native build. Without the manual, all seven manual-only CTest groups
+were reported as skipped.
+
+## Litho files and convolution: 2026-12-26
+
+The external reference inventory selects **877/2,112 marked blocks
+(41.5%) in 436/714 example-bearing topics (61.1%)**. This leaves 1,235
+blocks and 278 topics unselected. The suite includes 510 curated blocks
+in 206 topics (204 also checked for clean strict validation), 107 closed
+keyword blocks and 275 positional blocks. Fifteen selections overlap.
+These counts measure test selection, not grammar completeness.
+
+Of the 13 marked blocks under `DENSITY CONVOLVE`, 12 now have parser
+checks. The remaining block is timing output. Six blocks contain 17
+convolution operations; the newly selected six cover setup, layers,
+the parameter declaration and result mapping. Two setup headers are
+identical in the reference and counted at both original indices. The
+separate `LITHO FILE` prose example is tested but is not a marked block.
+
+The last four blocks together validate without diagnostics. Adding the
+documented layout-placement header also validates. Adding the ASCII
+results-database header instead produces `semantic.check_map.format_conflict`
+at the OASIS mapping: without a new filename, the Check Map restrictions
+require the global format. Both parsers assert this diagnostic rather
+than treating the assembled example as a clean validation case.
+
+**Real inputs.** An independent text scan found 207 declarations in 49
+of 205 files. Grouped by source file, all 207 retained their original
+names and bracketed text. Python and both native Release builds agreed
+on the trees and offsets, round-tripped the declarations and returned
+no strict validation diagnostics on the isolated declarations. None of
+the source files was modified.
+
+The two complete files with declarations and at most 6,000,000 bytes
+totaled 9,661,276 bytes. Their 13 declaration names and bodies matched
+source slices and offsets in the full Python trees. Python, MSVC and
+GCC agreed on all 5,157 ordered diagnostic codes, severities and ranges
+with strict validation, includes off and external classification off.
+Agreement does not mean the inputs were diagnostic-free.
+
+Strict parsing across all 205 files was unchanged in MSVC and GCC:
+187 clean files, 16 opaque Tcl cases and two unterminated property
+blocks. Separate strict validation with includes and external
+classification disabled produced 819,983 diagnostics: 47 files had
+none, three had only non-errors and 155 had at least one error.
+Both builds agreed on every ordered diagnostic code, severity and range.
+
+**Regression tests.** Python passed 1,609 tests without skips, with
+the external reference, native executable and one real integration
+input configured. MSVC and GCC Release builds each passed 19/19 CTest
+groups. The public parity checks matched all 12,802 trees, strict
+parse outcomes and validation code/severity multisets. All 12,002
+clean inputs round-tripped. This includes an error-recovery fix for
+the directive classification of an incomplete LITHO FILE header.
+Without the reference, both builds correctly skipped the seven
+manual-dependent groups.
+
+**Conditional checks.** An in-memory truth-table audit used two independent
+switches. Each switch could be required on, required off or unconstrained
+at each of two sites. The 81 pairs were checked for duplicate names and
+forward references to a mixed-kernel definition, in ordinary and strict
+mode (324 cases). Python and both native builds matched the expected
+severity and source range, including disjoint and partially overlapping
+conditions.
+
+**Unselected blocks.** A separate read-only screen of the other 1,235
+marked blocks compared Python and MSVC in strict parse mode, without
+including these inputs in coverage. Both accepted 755 blocks (750
+matching trees and five differences), both rejected 472, and eight
+differed on acceptance. The 13 differences were reports or other
+output (seven), netlist fragments (three), connectivity scripts (two)
+and a worked calculation (one). A separate Python round-trip mismatch
+was warning text. Neither agreement nor acceptance by itself proves that
+a block is a valid standalone rule file.
+
+## Density and convolution: 2026-12-13
+
+The suite selects **871/2,112 whole blocks (41.2%) in 436/714 topics
+with examples (61.1%)**. That leaves 1,241 blocks unselected and 278
+topics without a selected block (45 operations, 233 specifications).
+These are test selections, not percentages of SVRF syntax implemented.
+
+| Evidence | Blocks | Topics |
+| --- | ---: | ---: |
+| Curated whole decks | 504 | 206 |
+| Closed keyword choices | 107 | 90 |
+| Simple positional statements | 275 | 153 |
+| Distinct union | 871 | 436 |
+
+Fifteen blocks overlap. Of the curated blocks, 199 must also pass strict
+validation without diagnostics as written. The new topic is
+`DENSITY CONVOLVE`: six complete blocks contain 17 such operations.
+Tests check the input, window dimension and named parameter block
+against the original source and check that the formula is not an input
+layer. Only one of these six blocks is a standalone positive validation
+case. The others refer to external layers or use a feature flagged as
+limited. The inline `FILE` tests use synthetic data. They check bracket
+boundaries and preservation, not the entire kernel language.
+
+For the eight previously selected `DENSITY` blocks, the formula checks
+now compare three calculations and nine `AREA` calls with their original
+source fields and offsets. A separate matrix covers 42 cases in each
+diagnostic mode, including all eight ordinary density math functions at
+four arities. Two complete option templates in the Macros chapter also
+round-trip in both parsers. They are not marked dictionary examples.
+
+**Real inputs.** Of 205 files, 130 contained the word `DENSITY`. None
+matched a whitespace-separated `DENSITY CONVOLVE` pair in a case-insensitive
+text scan. On all 38 density candidates of at most 1,000,000 bytes
+(6,239,160 bytes total), Python and the MSVC and GCC builds matched on
+276 density operations, their fields and offsets, and all 72 ordered
+strict diagnostic codes, severities and ranges. This includes 284 grids,
+278 other geometry options, 436 reports, 58 calculations and 108 `AREA`
+calls. None of the 72 findings was a density diagnostic.
+
+No original operation in that subset had an attached option macro.
+In two files, replacing a literal `WINDOW` with a newly defined option
+macro in memory preserved the number of density operations and ordered
+diagnostic codes and severities. Each modified input produced the same
+density fields, offsets and diagnostic ranges in all three implementations.
+No sample files were changed.
+
+**All 205 files, native builds.** MSVC and GCC agreed on the status,
+diagnostic codes, severities and offsets of the strict parse-only run:
+187 clean files, 16 with `parser.tvf.opaque_tcl` and two with
+`parser.property.unterminated`. This matches the earlier breakdown;
+neither parser evaluates arbitrary Tcl. The separate strict validation
+run disabled includes and external classification. It found 819,983
+ordered diagnostics across the corpus, all matching between builds;
+155 files had at least one error. The validator reported the 18 fatal
+parse findings as `validation.parse_error`; it reported no lexer error.
+
+Against C `d888ff2`, 49 files changed. Comparing diagnostic code,
+severity and offsets with multiplicity, 1,490 references were added
+and none removed. Of these, 1,444 were conditional and 46 undefined.
+An independent source-prefix check located 942 after `INSIDE OF LAYER`
+and 506 inside `AREA(`, including all 46 undefined references. Another
+30 had a nearby density keyword; the other 12 were not classified.
+These counts locate references, not distinct missing definitions or
+confirmed defects. The comparison did not resolve external symbols or
+prove which conditional configurations are active.
+
+For the 38-file subset, strict validation took 25.891 CPU seconds in
+Python and 0.547 / 0.578 seconds in MSVC / GCC. The two native builds took
+63.656 / 70.156 CPU seconds for all 205 files. These are single runs
+during concurrent testing. Python timed only in-memory validation,
+whereas the native processes included file I/O and diagnostic JSON
+serialization. Do not use the timings as an isolated speed ratio.
+
+**Regression tests.** Python passed 1,600 tests without skips with the
+reference, native executable and a representative integration input
+configured. Both Release builds passed 19/19 CTest groups. Without the
+reference, each build reported the seven worked-control groups as skipped.
+
+**Cost of validation.** Median process CPU milliseconds per generated
+deck before / after these changes:
+
+| 96 checks per deck | Python | MSVC Release | GCC Release |
+| --- | ---: | ---: | ---: |
+| COPY | 23.438 / 23.438 | 0.488 / 0.326 | 0.814 / 0.814 |
+| Explicit density grid, boundary and gradient | 54.688 / 65.104 | 1.139 / 1.465 | 1.302 / 1.790 |
+| Same options supplied by a macro | 39.062 / 44.271 | 0.814 / 0.977 | 1.139 / 1.465 |
+| Density calculation after grid options | 44.271 / 62.500 | 0.977 / 1.302 | 1.628 / 1.790 |
+| Convolution with a named parameter block | 57.292 / 62.500 | 1.139 / 1.302 | 1.628 / 1.628 |
+
+Baselines were Python `a6e7f41` and C `d888ff2`. Revision order alternated
+over five measured batches after warm-up. Python performed six in-memory
+strict validations per batch. Each native process read and validated the
+deck 96 times. All timed decks had zero diagnostics on both revisions,
+but the earlier parsers did not retain or validate the same fields.
+The added checks cost CPU on the density workloads; concurrent tests
+and the coarse process timer limit comparisons of small differences.
+
+## Macro call continuations: 2026-12-11
+
+A matrix checks 54 ways to split a known `CMACRO` call across whitespace
+and comments, with either a valid actual or a provable division by zero.
+The tests also check the retained assignment, rule, device option or
+preprocessor arm after a call. The four positive numeric-argument examples
+from the Macros chapter are reflowed without changing their tokens; both
+parsers must preserve their trees and diagnostic outcomes. These are not
+additional marked dictionary examples.
+
+A raw scan of 205 real files found macro keywords in 70 but no candidates
+for the specific line splits being tested. On the three files of at most
+350,000 bytes that contain the keywords, the two Release builds and Python
+agreed on all 123 strict diagnostic ranges with include and external
+discovery disabled. Two of the 72 parsed calls met the reflow criteria:
+a single-line `CMACRO` with a unique preceding definition, a complete
+argument list and unprotected source text. Moving their last actual to the
+next line in memory preserved each implementation's canonical output or
+normalized AST and the diagnostic codes and severities. All three agreed
+on the reflowed diagnostic ranges. The original files were not modified.
+
+Median process CPU milliseconds per generated deck:
+
+| Input and comparison | Python | MSVC Release | GCC Release |
+| --- | ---: | ---: | ---: |
+| 96 layers and single-copy checks, before / after | 59.375 / 54.688 | 1.074 / 1.074 | 1.562 / 1.562 |
+| 96 single-line `FMACRO` calls, before / after | 45.312 / 42.188 | 0.977 / 0.977 | 1.562 / 1.562 |
+| Same calls, single-line / multiline on the new parsers | 39.062 / 37.500 | 0.781 / 0.977 | 1.172 / 1.270 |
+
+Baselines were Python `a6e7f41` and C `d888ff2`. Five measured batches
+alternated the order after warm-up. Each Python batch performed ten
+in-memory strict validations; each native process read and validated the
+deck 160 times. All timed inputs were valid. The test suites ran
+concurrently, and the same single-line input varied between phases; these
+measurements do not establish a general speed change.
+
 ## Numeric macro arguments: 2026-12-10
 
 Five examples from the Macros chapter distinguish numbers, bare names,

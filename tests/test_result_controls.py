@@ -110,6 +110,12 @@ class ResultControls(CrossParserChecks):
         self.check(BASE + "LAYOUT MULTIGON LAYER Track\n" + S + "PATH_NEGATIVE 3")
         self.check(S + "no_such_exception 1", EX + "unknown_name", "no_such_exception")
         self.check(S + "MAGNIFICATION AUTO 2")
+        self.check(S + "LAYER_OVER_BUMP 7")
+        self.check(S + "LAYER_OVER_BUMP 8", EX + "level", "8")
+        self.check(S + "PATH_WIDTH_ZERO 4")
+        self.check(S + "PATH_WIDTH_ZERO 3", EX + "level", "3")
+        self.check(S + "LAYER_BUMP_DUPLICATE 2", EX + "level", "2")
+        self.check(S + "LAYER_BUMP_DUPLICATE 3", EX + "level", "3")
         self.check(S + "PATH_CIRCULAR 9", EX + "level", "9")
         self.check(S + "PATH_CIRCULAR -1", EX + "level", "-1")
         self.check(S + "PATH_CIRCULAR 0.5", EX + "level", "0.5")
@@ -256,7 +262,9 @@ class ReferenceResultControls(CrossParserChecks):
             m = re.match(r"Exception Name:\s*(.*?)\s+Layout Systems?\s*:", text, re.I)
             if m is None:
                 continue
-            levels = set(map(int, re.findall(r"(?<![\w.])(\d+)\s*:", text)))
+            # Some entries number severities with periods instead of colons.
+            labels = re.findall(r"(?<![\w.])(\d+)\s*[:.]\s*(?=(\w*))", text.split("Backward:")[0])
+            levels = {int(value) for value, start in labels if start != "Reserved"}
             allow = re.search(r"\bRDB support(?:ed)? for (?:all )?severit(?:y|ies)\s+([^.]*)", text, re.I)
             reporting = set(map(int, re.findall(r"\d+", allow[1]))) if allow else set()
             if allow and "except" in allow[1].lower():

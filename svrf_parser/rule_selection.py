@@ -2,6 +2,7 @@
 
 from . import ast, rule_groups
 from .command_dictionary import CHECK_SELECTIONS, match_tokens
+from .exceptions import ParseError
 from .semantic_original_layers import require_original
 from .tokens import TokenType as T
 
@@ -13,7 +14,11 @@ def flag(seg, head, i):
         return None
     def word(j, expected):
         t = seg._token_at(j)
-        return t.type == T.IDENT and t.raw.upper() == expected and rule_groups.field_end(seg.tokens, j, seg.length) == j + 1
+        if (t.type != T.IDENT or t.raw.upper() != expected or
+                rule_groups.field_end(seg.tokens, j, seg.length) != j + 1):
+            return False
+        # The second word of an option can instead name the next rule or layer.
+        return not (seg.starts_assignment_at(j) or seg.starts_rule_check_at(j, "top"))
     if head == "DFM SELECT CHECK":
         return ("NODAL", i+1) if word(i, "NODAL") else None
     j = seg.next_non_newline_index(i+1)
@@ -47,9 +52,10 @@ def parse(p, words, end):
             pos = rule_groups.field_end(p.tokens, i, limit)
             for tok in p.tokens[i:pos]:
                 if tok.type == T.STRING and not rule_groups.closed_string(tok.raw):
-                    p._field_error("Unterminated quoted selection name", i)
+                    raise ParseError("Unterminated quoted selection name", tok.line, tok.col, tok,
+                                     recovery_end=pos, recovery_limit=limit)
             value = "".join(tok.value if tok.type == T.STRING else tok.raw for tok in p.tokens[i:pos])
-            if is_layer(words, len(args)) and t.type != T.STRING:
+            if is_layer(words, len(args)) and not (t.type == T.STRING and pos == i+1):
                 if t.type == T.NUMBER and pos == i+1:
                     f = ast.NumberLiteral(t.value)
                 elif t.raw in ("+", "-") and pos == i+2 and p.tokens[i+1].type == T.NUMBER:

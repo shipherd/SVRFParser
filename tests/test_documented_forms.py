@@ -159,7 +159,7 @@ class DocumentedForms(unittest.TestCase):
 
     def test_device_options(self):
         src = ('LAYER SEED 1\nLAYER WIRE 2\nLAYER LABELS 3\n'
-               'DEVICE FET SEED WIRE(S) WIRE(D) <WIRE> (S D) ([S D] [G B]) BY SHAPE\n'
+               'DEVICE MN SEED WIRE(S) WIRE(D) <WIRE> (S D) ([S D] [G B]) BY SHAPE\n'
                ' TEXT MODEL LAYER LABELS TEXT PROPERTY LAYER LABELS WIRE\n'
                ' SIGNATURE "sigCase" SEED WIRE TEMPLATE "DeviceCase" [0.5]\nLAYER OTHER 4')
         nodes, _ = self.roundtrip(src)
@@ -170,6 +170,7 @@ class DocumentedForms(unittest.TestCase):
         self.assertEqual(device.signature, ("sigCase", ["SEED", "WIRE"]))
         self.assertEqual(device.template, "DeviceCase")
         self.assertEqual(codes(src), [])
+        self.assertEqual(codes(src.replace("DEVICE MN", "DEVICE FET")), ["semantic.device.parameter_type"])
         self.assertIn("semantic.device.unknown_text_layer", codes(src.replace("MODEL LAYER LABELS", "MODEL LAYER MISSING_TEXT")))
         nodes, _ = self.roundtrip('DEVICE "my FET" SEED "wire pin"\n BY NET\n TEXT MODEL LAYER LABELS')
         self.assertEqual([(n.device_name, n.pins, n.connection_mode, n.text_model_layer) for n in nodes],
@@ -187,7 +188,7 @@ class DocumentedForms(unittest.TestCase):
 
     def test_control_and_macros(self):
         self.assertEqual(codes('#DEFINE MODE A\n#UNDEFINE MODE\n#DEFINE MODE B'), [])
-        self.assertIn('semantic.duplicate_preprocessor', codes('#DEFINE MODE A\n#DEFINE MODE B'))
+        self.assertEqual(codes('#DEFINE MODE A\n#DEFINE MODE B\n#IFDEF MODE A\nCOPY Missing\n#ENDIF'), [])
         prefix = '#USING KEYWORD FMACRO\nDMACRO PAIR P Q { P OR Q }\nLAYER M 1\nLAYER N 2\n'
         for call in ('FMACRO PAIR (M N)', 'CMACRO PAIR M N'):
             nodes, _ = self.roundtrip(prefix + 'OUT = ' + call)
@@ -203,7 +204,7 @@ class DocumentedForms(unittest.TestCase):
         self.assertEqual(nodes[-1].expression.operands[0].name, "PAIR")
         self.assertEqual(codes(src), [])
         self.assertEqual(codes('#DEFINE F 1\n#IFDEF SW\n#UNDEFINE F\n#ELSE\n#UNDEFINE F\n#ENDIF\n#DEFINE F 2'), [])
-        self.assertIn('semantic.duplicate_preprocessor', codes('#DEFINE F 1\n#IFDEF SW\n#UNDEFINE F\n#ENDIF\n#DEFINE F 2'))
+        self.assertEqual(codes('#DEFINE F 1\n#IFDEF SW\n#UNDEFINE F\n#ENDIF\n#DEFINE F 2'), [])
 
     def test_dfm(self):
         via = 'DFM SPEC VIA UNIT_VIA VIASHAPE 1 ENC1 0.2 ENC2 0.2'

@@ -7,20 +7,6 @@ OPTIONS = frozenset({"ABSOLUTE", "STRING", "NO", "CELL", "SCALE", "UNITS"})
 _POSITIONAL = ("SOURCE", "LAYOUT", "TOLERANCE1", "TOLERANCE2")
 
 
-def _closing_bracket(seg, opening):
-    # Needed only when a statement-looking line occurs inside a computation.
-    if seg._trace_brackets is None:
-        stack, pairs = [], {}
-        for i, token in enumerate(seg.tokens):
-            if token.type == T.SYMBOL:
-                if token.raw == "[":
-                    stack.append(i)
-                elif token.raw == "]" and stack:
-                    pairs[stack.pop()] = i
-        seg._trace_brackets = pairs
-    return seg._trace_brackets.get(opening)
-
-
 def extent(seg, i):
     first = True
     bracket = paren = 0
@@ -35,8 +21,8 @@ def extent(seg, i):
             return j
         next_trace = (t.type == T.IDENT and t.value == "TRACE" and
                       seg._token_at(j+1).type == T.IDENT and seg._token_at(j+1).value == "PROPERTY")
-        if j != i and next_trace:
-            close = _closing_bracket(seg, opening) if bracket else None
+        if next_trace:
+            close = seg.closing_bracket(opening) if bracket else None
             if close is None:
                 return j
             i, bracket, first, completed = close + 1, 0, False, True
@@ -106,6 +92,12 @@ def parse(p, end):
         p.pos = peek() + 1
         return n
 
+    def clause_value(numeric=False):
+        i = peek()
+        if i < end and p.tokens[i].type == T.IDENT and p.tokens[i].value in OPTIONS:
+            p._field_error("Expected TRACE PROPERTY value", i)
+        return atom(numeric)
+
     def word(s):
         i = peek()
         if i >= end or p.tokens[i].type != T.IDENT or p.tokens[i].value != s:
@@ -118,6 +110,8 @@ def parse(p, end):
     if i < end:
         element = atom()
         device = p.tokens[i].raw
+        if device.upper() == "NO" and symbol("("):
+            p._field_error("TRACE PROPERTY NO takes no arguments", peek())
         sub_index = p._next_non_newline_index(peek()+1) if symbol("(") else None
         sub = parameter()
         if sub is not None:
@@ -152,9 +146,9 @@ def parse(p, end):
                     word("CELL")
                 word("LIST")
                 kind = "NO CELL LIST" if kind == "NO" else "CELL LIST"
-                value = atom()
+                value = clause_value()
             elif kind in {"SCALE", "UNITS"}:
-                value = atom(kind == "SCALE")
+                value = clause_value(kind == "SCALE")
         else:
             kind = _POSITIONAL[count] if count < len(_POSITIONAL) else "EXTRA"
             value = atom(count >= 2)
@@ -170,6 +164,9 @@ def validate(v, n):
 
     if not n.device:
         error("missing_device", "TRACE PROPERTY requires a device", n)
+        return
+    if n.selector and isinstance(n.selector.component_type, ast.NumberLiteral):
+        error("name", "Expected a TRACE PROPERTY name", n.selector.component_type)
     if n.device.upper() == "NO":
         if n.args:
             error("disabled_args", "TRACE PROPERTY NO takes no arguments", n.args[0])

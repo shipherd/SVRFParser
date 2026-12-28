@@ -26,7 +26,14 @@ class OutOfRangeReal(float):
 
 def number_value(raw):
     if "." not in raw and "e" not in raw.lower():
-        return int(raw)
+        # Python may cap decimal-to-int conversion, including leading zeros.
+        try:
+            return int(raw)
+        except ValueError:
+            digits = raw.lstrip("0") or "0"
+            if len(digits) <= 309:
+                return int(digits)
+            return OutOfRangeReal(raw)
     value = float(raw)
     if not isfinite(value) or value == 0 and raw.lower().partition("e")[0].strip("0."):
         return OutOfRangeReal(raw)
@@ -41,12 +48,14 @@ class TokenType(Enum):
     PREPROCESSOR = auto()
     ENCRYPTED = auto()
     TVF_BODY = auto()
+    LITHO_BODY = auto()
     FORMAT_TEXT = auto()
     TVF_SCRIPT = auto()
     RULE_COMMENT = auto()
     INVALID = auto()
     NEWLINE = auto()
     EOF = auto()
+    SHELL_TEXT = auto()
 
 
 def rebase_tokens(tokens, line, col, offset):
@@ -119,6 +128,9 @@ def verbatim_tokens(tokens, start, end, source=""):
     """Keep source spelling; without source, retain token adjacency but not discarded trivia."""
     if source:
         a, b = tokens[start].offset, tokens[end-1].end_offset
+        literals = getattr(tokens, "literals", None)
+        if literals is not None:
+            return literals.text[literals.logical(a):literals.logical(b)]
         if source.startswith("#!"):
             pieces = []
             for i in range(start,end):

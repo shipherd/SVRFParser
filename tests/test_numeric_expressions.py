@@ -1,9 +1,11 @@
 """Value, grammar and scope oracles for ordinary numeric expressions."""
 
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -11,6 +13,8 @@ from svrf_parser import parse, parse_with_diagnostics, validate_svrf
 from svrf_parser.numeric_expression import constant_number
 from svrf_parser.printer import SvrfPrinter
 from tests.measurement_cases import cases as measurement_cases
+from tests.parser_checks import CrossParserChecks, check_matrix
+from tests.reference_tree import offsets
 
 
 VALUES = {
@@ -81,7 +85,102 @@ def cases():
     yield "\n".join(chain+[ANGLE+"V150"]), [(ANGLE_ERR, "V150")]
 
 
+class SignedNumberContinuations(CrossParserChecks):
+    def test_standalone_binary_continuations(self):
+        prefix = "VARIABLE Cost 10\n"
+        for rhs in ("2", "-2", "Cost", "(2 + 3)", "(2) * 3", "(2) +\n(3)"):
+            with self.subTest(rhs=rhs):
+                tree, _ = self.trees(prefix + "Cost +\n" + rhs)
+                self.assertEqual(len(tree.statements), 2)
+        self.trees("R {\nCost +\n(2)\n}")
+        for following, kind in (("Next = COPY 7", "LayerAssignment"),
+                                ("PRECISION 7", "Directive"),
+                                ("Next { COPY 7 }", "RuleCheckBlock")):
+            src = prefix + "Cost +\n" + following
+            tree, errors = parse_with_diagnostics(src)
+            self.assertEqual([d.code for d in errors], ["parser.parse_error"])
+            self.assertEqual([q.source_text for q in tree.statements[1:]], ["Cost +", following])
+            if os.getenv("SVRF_NATIVE_EXE"):
+                rows = json.loads(self.native(src, "--ast", "--spans"))["statements"]
+                self.assertEqual([q["type"] for q in rows[1:]], ["ErrorNode", kind])
+                self.assertEqual(offsets(rows[-1]), (len(src) - len(following), len(src)))
+
+    def test_format_preserves_exact_fraction_but_not_a_stale_token(self):
+        for prefix, tail, number, code in (
+            ("PEX NETLIST LINEWRAP ", "", "80.0000000000000001", "directive.invalid_value"),
+            ("PEX EXCEPTION SEVERITY LVS_REQUIRED_MODEL_LAYER ", "", "1.00000000000000001", "directive.invalid_value"),
+            ("X = DFM SHIFT ", " BY 0 0", "7.00000000000000001", "dfm_shift.layer_kind"),
+            ("PEX NETLIST GROUNDLAYER ", " NetA", "6999999999999999999e-18", "pex.layer_number"),
+        ):
+            src = prefix + number + tail
+            tree, _ = self.trees(src)
+            rendered = SvrfPrinter().emit(tree)
+            self.assertIn(number, rendered)
+            self.check(rendered, "semantic." + code, number)
+            if os.getenv("SVRF_NATIVE_EXE"):
+                self.assertIn(number, self.native(src, "--strict", "--format").decode())
+        tree = parse("VARIABLE CountX -1.00000000000000001", strict=True)
+        self.assertIn("-1.00000000000000001", SvrfPrinter().emit(tree))
+        tree.statements[0].values[0].value = 2.5
+        self.assertEqual(SvrfPrinter().emit(tree), "VARIABLE COUNTX 2.5")
+
+    def test_wrapped_sign_keeps_the_number_not_the_next_assignment(self):
+        for prefix in ("VARIABLE Amount ", "N = COPY ", "PEX NETLIST LINEWRAP "):
+            for sign in ("+", "-"):
+                with self.subTest(prefix=prefix, sign=sign):
+                    self.trees(prefix + sign + " // note\r\n81")
+                    bad, following = prefix + sign, "Next = COPY 7"
+                    src = bad + "\n" + following
+                    tree, errors = parse_with_diagnostics(src)
+                    self.assertEqual(len(errors), 1)
+                    self.assertEqual([q.source_text for q in tree.statements], [bad, following])
+                    if os.getenv("SVRF_NATIVE_EXE"):
+                        rows = json.loads(self.native(src, "--ast", "--spans"))["statements"]
+                        self.assertEqual([q["type"] for q in rows], ["ErrorNode", "LayerAssignment"])
+                        self.assertEqual(offsets(rows[1]), (len(bad) + 1, len(src)))
+
+
 class NumericExpressions(unittest.TestCase):
+    def test_decimal_spelling_across_tvf_segments(self):
+        cases = []
+        for directive, tail, code in (("GROUNDLAYER", " NetA", "pex.layer_number"),
+                                      ("LINEWRAP", "", "directive.invalid_value")):
+            head = "#!tvf\ntvf::VERBATIM {PEX NETLIST " + directive + " "
+            for number, valid in (("87.0", True), ("87.00000000000000001", False)):
+                field = "+}\n# not a number: 8.5\ntvf::VERBATIM {" + number
+                text = head + field + tail + "}"
+                issue = ("semantic." + code, "error", len(head), len(head + field))
+                cases.append((text, [] if valid else [issue]))
+        check_matrix(self, cases, strict=True)
+
+    def test_integer_fields_use_decimal_spelling(self):
+        fields = (
+            ("PEX EXCEPTION SEVERITY LVS_REQUIRED_MODEL_LAYER ", "", 0, 2, "directive.invalid_value"),
+            ("PEX NETLIST LINEWRAP ", "", 80, None, "directive.invalid_value"),
+            ("DFM LEFDEF WARNING LIMIT ", "", 1, None, "directive.invalid_value"),
+            ("PEX NETLIST GROUNDLAYER ", " LabelA", 0, 1048575, "pex.layer_number"),
+            ("PEX NETLIST VIA DEVICE ", " LabelA", 0, 1048575, "pex.layer_number"),
+            ("OutLayer = DFM SHIFT ", " BY 0 0", 0, 1048575, "dfm_shift.layer_kind"),
+        )
+        # Include fractions on both sides of integers that binary64 rounds
+        # to exactly the same value as the integer itself.
+        values = ["1e-400", "0e-800", "0.0e+999", "1e310"]
+        for n in (0, 1, 2, 3, 7, 79, 80, 81, 1048574, 1048575, 1048576):
+            values.extend((str(n), f"{n}.00", f"{n}0e-1", f"{n}e+0",
+                           f"{n}.0000000000000000000001", f"{n * 10**21 + 1}e-21"))
+            if n:
+                values.extend((f"{n - 1}.999999999999999999999999", f"{n * 10**20 - 1}e-20"))
+        cases = []
+        largest = Decimal.from_float(sys.float_info.max)
+        for prefix, tail, minimum, maximum, suffix in fields:
+            for raw in values:
+                value = Decimal(raw)
+                valid = (minimum <= value <= largest and (maximum is None or value <= maximum)
+                         and value == value.to_integral_value())
+                issue = ("semantic." + suffix, "error", len(prefix), len(prefix) + len(raw))
+                cases.append((prefix + raw + tail, [] if valid else [issue]))
+        check_matrix(self, cases, strict=True)
+
     def test_evaluated_values_and_format(self):
         for expr, result in VALUES.items():
             with self.subTest(expr=expr):

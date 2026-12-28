@@ -84,16 +84,6 @@ def ordered_flags(v, fields, positions, message):
         last = position
 
 
-def validate_precision(v, node, scope):
-    args = node.arguments
-    if len(args) not in (1, 2):
-        v.error("semantic.directive.argument_shape", "DRC RESULTS DATABASE PRECISION expects one numeric value or two integer values", node)
-    elif not all(v._matches_numeric_argument(a, scope, positive=True, integer=len(args) == 2) for a in args):
-        message = ("DRC RESULTS DATABASE PRECISION expects a positive numeric value or numeric variable" if len(args) == 1
-                   else "DRC RESULTS DATABASE PRECISION expects two positive integers or numeric variables")
-        v.error("semantic.directive.invalid_value", message, node)
-
-
 def validate(v, node):
     args = node.arguments
     named = tuple(node.keywords) == LIBNAME

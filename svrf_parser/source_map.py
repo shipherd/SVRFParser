@@ -116,7 +116,8 @@ class SourceMap:
             start = self._line_starts[index] + max(0, diagnostic.col - 1)
             end = max(start, end)
         span = self._span(start, end)
-        if not span["snippet"]:
+        # A lexical error highlights one character but still needs the containing line for context.
+        if not span["snippet"] or diagnostic.code == "validation.lexer_error":
             segment, offset = self._locate(start)
             if offset < len(segment.source.text):
                 span["snippet"] = segment.source.line_text(span["line"])
@@ -154,6 +155,8 @@ class SourceMap:
                     for site in node._field_sites:
                         remap(site)
                 elif isinstance(node, ast.Device):
+                    for site in node._layer_sites.values():
+                        remap(site)
                     for arg, site in zip(node.cmacro_args, node._cmacro_sites):
                         if arg is not site:  # Expression arguments are visited by walk().
                             remap(site)
@@ -161,8 +164,9 @@ class SourceMap:
                     for site in node._argument_sites:
                         remap(site)
                 elif isinstance(node, ast.DRCOp):
-                    for site in node._modifier_sites:
-                        remap(site)
+                    for value, site in zip(node.modifiers, node._modifier_sites):
+                        if value is not site:
+                            remap(site)
         end_line, end_col = root_source.position(len(root_source.text))
         program.set_span(1, 1, end_line, end_col, 0, len(root_source.text), root_source.text)
         program.filename = root_source.filename

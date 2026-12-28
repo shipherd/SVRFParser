@@ -3,18 +3,6 @@
     {
       "category": "generic_semantics",
       "emit_warning": true,
-      "feature_name": "polygon_directive",
-      "message": "POLYGON directives are checked for coordinate pairs, not evaluated against layout geometry",
-      "name": "polygon_directive",
-      "tags": [
-        "generic_semantics",
-        "manual_review"
-      ],
-      "warning_code": "validation.support.limited_feature"
-    },
-    {
-      "category": "generic_semantics",
-      "emit_warning": true,
       "feature_name": "rdb_directive",
       "message": "Top-level RDB directives are recognized, but only generic parsing and limited semantic handling are implemented",
       "name": "rdb_directive",

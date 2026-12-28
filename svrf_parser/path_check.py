@@ -1,6 +1,7 @@
 """PATHCHK flag expressions, report destinations and cell-qualified break nets."""
 
 from . import ast
+from .command_dictionary import match_tokens
 from .measurement_fields import argument, head, phrase
 from .tokens import TokenType as T
 
@@ -99,7 +100,7 @@ def parse(p, loc):
                 operands.append(layer)
     while True:
         key, i = _key(p, _OPTIONS)
-        if not key:
+        if not key or key == "EXCLUDE" and match_tokens(p.tokens, i):
             break
         p.pos = i + 1
         args = []

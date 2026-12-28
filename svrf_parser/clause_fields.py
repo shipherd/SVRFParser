@@ -8,7 +8,7 @@ from .tokens import TokenType as TT
 
 
 class ClauseFieldParserMixin:
-    def _field_error(self, message, at=None):
+    def _field_error(self, message, at=None, *, through_boundary=False):
         i = self._next_non_newline_index()
         token = self.tokens[i if at is None else at]
         while i < self.length:
@@ -18,7 +18,8 @@ class ClauseFieldParserMixin:
                         self._starts_line_statement_at(i) or self._segmenter.starts_operation_at(i))):
                 break
             i += 1
-        raise ParseError(message, token.line, token.col, token, recovery_end=self.pos, recovery_limit=i)
+        raise ParseError(message, token.line, token.col, token,
+                         recovery_end=i if through_boundary else self.pos, recovery_limit=i)
 
     def _field_definition(self, i):
         return self._segmenter.starts_assignment_at(i) or self._segmenter.starts_rule_check_at(i, "top")

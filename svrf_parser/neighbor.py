@@ -5,6 +5,7 @@ from .measurement_fields import (argument, atom_end, bound, check_measurement_bo
                                  recover_field_row, scalar_end)
 from .offgrid import layer_lookup
 from .operation_sites import candidate
+from .numeric_expression import valid_layer_literal
 from .scalar_values import scoped_lookup
 from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType as T
@@ -268,7 +269,7 @@ def validate(v, node, scope):
     for role, layer in fact_fields(node):
         if role != "layer":
             continue
-        if isinstance(layer, ast.NumberLiteral) and not (0 <= layer.value <= 1048575 and int(layer.value) == layer.value):
+        if isinstance(layer, ast.NumberLiteral) and not valid_layer_literal(layer):
             v.error("semantic.neighbor.layer_number", "Original layer number must be an integer from 0 to 1048575", layer)
         elif kind(layer) in {"edge", "error"}:
             v.error("semantic.neighbor.layer_kind", node.op+" requires polygon layers", layer)

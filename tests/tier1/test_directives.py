@@ -82,7 +82,9 @@ class TestPolygon(unittest.TestCase):
         node = parse_one("POLYGON xLB yLB xRT yRT ChipWindow")
         assert_node_type(node, Directive)
         assert node.keywords == ['POLYGON']
-        assert node.arguments == ['XLB', 'YLB', 'XRT', 'YRT', 'CHIPWINDOW']
+        assert all(isinstance(arg, LayerRef) for arg in node.arguments)
+        assert [arg.name for arg in node.arguments] == ['XLB', 'YLB', 'XRT', 'YRT', 'CHIPWINDOW']
+        assert [arg.source_text for arg in node.arguments] == ['xLB', 'yLB', 'xRT', 'yRT', 'ChipWindow']
 
     def test_polygon_no_warnings(self):
         warnings = collect_warnings("POLYGON x1 y1 x2 y2 region")

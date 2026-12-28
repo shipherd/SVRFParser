@@ -8,6 +8,14 @@ from svrf_parser.printer import SvrfPrinter
 
 
 class BooleanGeometryTests(unittest.TestCase):
+    def test_boolean_list_spans_include_every_reduced_operand(self):
+        for op in ("OR", "XOR"):
+            expr = f"(A AND B) {op} C D E"
+            value = parse("Result = " + expr, strict=True).statements[0].expression
+            self.assertEqual(value.source_text, expr)
+            self.assertEqual(value.left.source_text, f"(A AND B) {op} C D")
+            self.assertEqual(value.left.left.source_text, f"(A AND B) {op} C")
+
     def test_mode_position_never_changes_layer_order(self):
         rows, expected = [], []
         for mode in ("CONNECTED", "NOT CONNECTED", "LVSCAREFUL"):

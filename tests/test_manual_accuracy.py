@@ -97,7 +97,7 @@ class OperationBoundaryTests(unittest.TestCase):
 
     def test_standalone_operations_after_assignments_remain_separate(self):
         for operation in (
-            "RECTANGLE ENCLOSURE M1 M2 ABUT<90 SINGULAR OUTSIDE ALSO GOOD 0.1 0.2 OPPOSITE",
+            "RECTANGLE ENCLOSURE M1 M2 ABUT<90 SINGULAR OUTSIDE ALSO GOOD 0.1 0.2 OPPOSITE 0.1 0.2 OPPOSITE",
             "WITH NEIGHBOR M1 >= 1 SPACE < 0.1 CENTERS",
             "FLATTEN (M1 AND M2)",
         ):

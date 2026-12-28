@@ -218,6 +218,19 @@ class RdbDefParserMixin(ClauseFieldParserMixin):
                 args.append(self._finish_node(ast.DfmClause([word], fields), i))
         return self._finish_node(ast.DfmClause(keys, args), start)
 
+    def _def_recovery_statement(self, i):
+        word = self.tokens[i].value
+        # A wrapped NET:... object or an infix-only LEF name (e.g. Cut)
+        # belongs to the broken operation, not a new statement.
+        if word == "NET":
+            following = self.tokens[self._next_non_newline_index(i+1)]
+            if following.type == TT.SYMBOL and following.value == ":":
+                return False
+        config = self._segmenter.config
+        if word in config.expression_operator_words and word not in config.expression_prefix_words:
+            return False
+        return self._field_starts_statement(i)
+
     def _parse_rdb_def(self, start):
         try:
             return self._def_body(start)
@@ -232,7 +245,7 @@ class RdbDefParserMixin(ClauseFieldParserMixin):
                         continue
                     if (t.type in {TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT} or t.type == TT.SYMBOL and t.value == "}"
                             or self._field_definition(i) or t.type == TT.IDENT and t.value not in _RESERVED and
-                            (i == first or self.tokens[i-1].type == TT.NEWLINE) and self._field_starts_statement(i)):
+                            (i == first or self.tokens[i-1].type == TT.NEWLINE) and self._def_recovery_statement(i)):
                         break
                     i += 1
                 exc.recovery_end = exc.recovery_limit = i
@@ -249,7 +262,11 @@ class RdbDefParserMixin(ClauseFieldParserMixin):
             i = self._next_non_newline_index()
             key = self._def_word(DEF_OPTIONS)
             if key is None:
-                if i == self.pos and not self._def_boundary(i):
+                t = self.tokens[i]
+                # A suboption on its own line still needs its parent clause,
+                # but the same word may name the first layer of an infix operation.
+                orphan = t.type == TT.IDENT and t.value in _RESERVED and not self._segmenter.starts_infix_line(i)
+                if (i == self.pos or orphan) and not self._def_boundary(i):
                     self._field_error("Unexpected field in DFM RDB DEF", i)
                 break
             clauses.append(self._def_clause(i, key))

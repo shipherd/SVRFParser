@@ -44,7 +44,7 @@ class RectangleTests(unittest.TestCase):
                 self.assertIsInstance(n, typ)
                 self.assertEqual(n.op, op)
         s = ('R {\nRECTANGLE A > 0 BY > 3 ORTHOGONAL ONLY FIXED CENTERLINE\n'
-             'Q NOT INSIDE A\nFIXED::Label = COPY B\nRECTANGLE ENCLOSURE A B ABUT<90 SINGULAR\n}')
+             'Q NOT INSIDE A\nFIXED::Label = COPY B\nRECTANGLE ENCLOSURE A B ABUT<90 SINGULAR GOOD 1 2 3 4\n}')
         rect, infix, assign, enclosure = self.tree(s).statements[0].body
         self.assertEqual((rect.modifiers[-1].arguments, infix.op, assign.name, enclosure.op),
                          ([], "NOT INSIDE", "FIXED::LABEL", "RECTANGLE ENCLOSURE"))
