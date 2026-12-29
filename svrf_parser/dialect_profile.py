@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import ast
+from .tvf_procedures import literal_procedures
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +302,9 @@ def iter_program_profile_matches(program):
             words = ("PEX", "THICKNESS") if isinstance(node, ast.PexThickness) else _directive_match_words(node)
             entry = DIALECT_PROFILE_REGISTRY.match_directive(words)
             if entry is not None:
+                if (entry.name == "tvf_directive" and tuple(node.keywords) == ("TVF", "FUNCTION")
+                        and len(node.arguments) >= 2 and literal_procedures(node.arguments[-1])):
+                    entry = replace(entry, support_level="full")
                 yield entry, node
 
         if isinstance(node, ast.DRCOp):

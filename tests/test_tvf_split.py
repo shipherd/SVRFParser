@@ -2,6 +2,7 @@
 
 from svrf_parser import parse, parse_with_diagnostics
 from svrf_parser.exceptions import LexerError
+from svrf_parser.lexer import Lexer
 from tests.parser_checks import CrossParserChecks
 
 
@@ -98,6 +99,34 @@ class TvfSplitTests(CrossParserChecks):
         self.assertEqual(second.arguments, ["B1", "[/* \u03bc\n*/]"])
         self.assertEqual((layer.line, layer.col), (2, text.index("LAYER S") - text.index("\n")))
 
+    def test_unterminated_function_points_at_physical_opening(self):
+        head = 'TVF FUNCTION EDGE "Q\u03bc" '
+        for text in (head + "[/*", head + "[/**/", head + "[/*\r\nLAYER Hidden 8",
+                     script(head, "[", "/*\u03bc", "*/", sep="; # \u03bc\r\n::")):
+            opening = text.index("[")
+            for strict in (False, True):
+                with self.subTest(text=text, strict=strict):
+                    self.check_diagnostics(text, [("validation.lexer_error", "error", opening, opening)], strict)
+
+    def test_empty_function_requires_comment_delimiters(self):
+        head = "TVF FUNCTION EmptyQ "
+        tree, _ = self.trees(head + "[/**/]")
+        self.assertEqual(tree.statements[0].arguments, ["EmptyQ", "[/**/]"])
+        self.check(head + "[]", "validation.parse_error", "[")
+
+    def test_unterminated_function_prevents_partial_plaintext_recovery(self):
+        for suffix in ("[/*", "[/*\nLAYER Hidden 8", "[/**/"):
+            payload = "LAYER PrefixQ 1\nTVF FUNCTION BlockQ " + suffix
+            with self.subTest(suffix=suffix):
+                with self.assertRaises(LexerError) as caught:
+                    Lexer(payload, recover_invalid=True)
+                self.assertEqual(caught.exception.width, 0)
+                text = "#ENCRYPT\n" + payload + "\n#ENDCRYPT\nLAYER Kept 3"
+                tree, _ = self.trees(text)
+                protected, layer = tree.statements
+                self.assertEqual((protected.parse_status, protected.body, layer.name), ("opaque", [], "KEPT"))
+                self.check(text)
+
     def test_completed_prefix_stops_at_dynamic_tail(self):
         prefix = script("TVF FUNCTION ERROR TestQ [/*", "*/]", "LAYER S 5")
         text = prefix + "\nset x 1\ntvf::VERBATIM {LAYER T 6}"
@@ -123,6 +152,7 @@ class TvfSplitTests(CrossParserChecks):
 
     def test_error_after_split_is_physical(self):
         text = script("TVF FUNCTION A1 [/*", "\u03bc */] |", sep="; ")
+        self.check(text, "validation.lexer_error", "|")
         with self.assertRaises(LexerError) as caught:
             parse(text, strict=True)
         self.assertEqual((caught.exception.line, caught.exception.col),

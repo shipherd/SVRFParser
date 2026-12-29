@@ -9,6 +9,7 @@ from .pex_slots import _prefix_operation
 from .preprocessor_guards import configuration_rows, coverage, guarded_fields
 from .rule_groups import closed_string
 from .tokens import TokenType as T
+from .tvf_procedures import Procedures
 
 
 HEADS = {("ERC", "TVF")}
@@ -85,14 +86,16 @@ def validate(v, node, scope):
 def finish(v, statements):
     guards = v.symbol_table.guards
     functions, possible, uses = {}, {}, []
+    libraries = {}
     cci, possible_cci = set(), set()
     for node, region, certain in configuration_rows(statements, guards):
         if not isinstance(node, ast.Directive):
             continue
         words, args = tuple(node.keywords), node.arguments
         if words == ("TVF", "FUNCTION") and len(args) >= 2:
-            # An optional return kind precedes the name; the last argument is opaque.
+            # An optional return kind precedes the name.
             key = ascii_name_key(args[-2])
+            libraries.setdefault(key, Procedures()).declare(args[-1], region, certain)
             (functions if certain else possible).setdefault(key, set()).add(region)
         elif words == pin_reports.SVDB and args and args[0].value:
             for flag, arm in guarded_fields(args[1:], guards, region):
@@ -109,6 +112,9 @@ def finish(v, statements):
             definite = certain and not level and not coverage(possible.get(key, ()), region)
             (v.error if definite else v.warning)(
                 "semantic.erc.tvf_function", "ERC TVF requires a matching TVF FUNCTION", site)
+        else:
+            proc = node.arguments[2]
+            libraries[key].check(v, proc, _text(proc), region, certain)
         level = coverage(cci, region)
         if level < 2:
             definite = certain and not level and not coverage(possible_cci, region)

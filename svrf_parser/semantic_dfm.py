@@ -1,8 +1,50 @@
-"""Static checks on the primitive in an ordered DFM SPEC FILL SHAPE."""
+"""Static checks on ordered DFM specifications."""
 
 from . import ast
 
 _PRIMITIVES = {"RECTFILL": 4, "POLYFILL": 6, "ARRAYFILL": 4, "STRETCHFILL": 7, "STRIPE": 1}
+
+
+def validate_optimize_spec(validator, node):
+    required = ("GUARDED", "OPTIMIZABLE", "OPTIMIZER")
+    balance = bool(node.arguments and isinstance(node.arguments[0], ast.LayerRef)
+                   and node.arguments[0].name == "BALANCE")
+
+    def advance(body, stage):
+        for clause in body:
+            if isinstance(clause, ast.IfDef):
+                left = advance(clause.then_body, stage)
+                right = advance(clause.else_body, stage)
+                if left != right or left is None:
+                    return None
+                stage = left
+                continue
+            if not isinstance(clause, ast.DfmClause) or not clause.keywords:
+                continue
+            key = clause.keywords[0]
+            if key not in required:
+                continue
+            if stage != required.index(key):
+                return None
+            stage += 1
+            args = clause.arguments
+            if key == "OPTIMIZER":
+                # Preserve the legacy single-name AST, but validate both roles.
+                if len(args) < 2:
+                    validator.error("semantic.dfm_optimize.optimizer", "Expected local and global optimizer names", clause)
+                    continue
+                bad = next((a for a in args[:2] if not isinstance(a, ast.StringLiteral) or not a.value), None)
+                if bad is not None:
+                    validator.error("semantic.dfm_optimize.optimizer", "Expected a quoted optimizer name", bad)
+                elif len(args) > 2 and isinstance(args[2], ast.StringLiteral):
+                    validator.error("semantic.dfm_optimize.optimizer", "Unexpected third optimizer name", args[2])
+            elif not args or (balance and key == "OPTIMIZABLE" and len(args) != 2):
+                validator.error("semantic.dfm_optimize.layers", "Invalid number of optimizer layers", clause)
+        return stage
+
+    if advance(node.body, 0) != len(required):
+        validator.error("semantic.dfm_optimize.clause_order",
+                        "Expected GUARDED, OPTIMIZABLE and OPTIMIZER in order on each branch", node)
 
 
 def validate_fill_shape(validator, node):

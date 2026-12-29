@@ -66,6 +66,9 @@ class SvrfPrinter:
         if isinstance(node, ast.LayerRef) and node.name == "MASK":
             return "(" + self.emit(node) + ")"
         if isinstance(node, ast.BinaryOp):
+            # A bare '=' at statement level would reparse as a layer definition.
+            if node.op == "=":
+                return "[" + self.emit(node) + "]"
             return self._emit_BinaryOp(node, statement=True)
         if isinstance(node, ast.ConstrainedExpr):
             return self._emit_ConstrainedExpr(node, statement=True)
@@ -201,7 +204,7 @@ class SvrfPrinter:
         parts = ["DFM SPEC " + node.kind]
         if node.variant:
             parts.append(node.variant)
-        quote = (node.kind, node.variant) == ("VIA", "REDUNDANCY COUNT") or (
+        quote = node.kind == "OPTIMIZE" or (node.kind, node.variant) == ("VIA", "REDUNDANCY COUNT") or (
             not node.variant and node.name in DFM_SPEC_VARIANTS)
         if node.kind == "FILL" and (node.variant == "GUIDE" or not node.variant and node.name == "GUIDE"):
             quote = True
@@ -539,9 +542,11 @@ class SvrfPrinter:
     # ---- Misc Statements ----
 
     def _emit_Group(self, node):
+        from .rule_groups import field_spelling
+
         def spell(value, site):
             if site is not node and site.source_text:
-                return site.source_text
+                return field_spelling(site.source_text)
             if not isinstance(value, QuotedScalar) and re.fullmatch(r"[A-Z0-9_.:*?$+-]+", value):
                 return value
             return self._quote(value)
@@ -767,6 +772,12 @@ class SvrfPrinter:
         return " ".join([node.kind, *map(self._operand, node.arguments)])
 
     def _emit_FuncCall(self, node):
+        if node.name == "WINDOWS" and node.args:
+            if isinstance(node.args[0], ast.GeometryOption) and node.args[0].kind == "WINDOW_ROW":
+                rows = ("<" + " ".join(map(self.emit, row.arguments)) + ">" for row in node.args)
+                return "WINDOWS(" + " ".join(rows) + ")"
+            if len(node.args) == 2 and isinstance(node.args[1], ast.GeometryOption) and node.args[1].kind == "DEFAULT":
+                return f"WINDOWS({self.emit(node.args[0])} DEFAULT::{self.emit(node.args[1].arguments[0])})"
         args = ', '.join(self.emit(a) for a in node.args)
         return f"{node.name}({args})"
 

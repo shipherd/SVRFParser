@@ -1,6 +1,7 @@
 """Dispatch pattern controls after their full operation head has been consumed."""
 
 from . import ast, measurement_fields as fields
+from .numeric_expression import integral_literal
 from .pattern_match import PATTERN_OPTIONS
 from .tokens import TokenType as T
 
@@ -28,6 +29,8 @@ def _distance(p):
 def _tolerance(p):
     items = []
     allowed = {"WINDOWS"}
+    count = None
+    limit = 9
     while not p._take_field_token(T.SYMBOL, "]"):
         i = p._next_non_newline_index()
         if not fields.head(p, i, allowed):
@@ -36,15 +39,34 @@ def _tolerance(p):
         p.pos = i + 1
         _require(p, "(")
         start = p._next_non_newline_index()
-        value = _distance(p)
-        if key == "WINDOWS":
+        if key == "WINDOWS" and p.tokens[start].raw == "<":
+            # Each row describes three positions, not three comparisons.
+            args = []
+            for _ in range(3):
+                row = p._next_non_newline_index()
+                _require(p, "<")
+                distances = [_distance(p) for _ in range(3)]
+                _require(p, ">")
+                args.append(p._finish_node(ast.GeometryOption("WINDOW_ROW", distances), row))
+            allowed.clear()
+        elif key == "WINDOWS":
+            count_at = start
+            count = _distance(p)
             _require(p, "::")
-            value = p._finish_node(ast.BinaryOp("::", value, _distance(p)), start)
+            args = [p._finish_node(ast.BinaryOp("::", count, _distance(p)), start)]
+            default = p._next_non_newline_index()
+            if p._take_field_token(T.IDENT, "DEFAULT"):
+                _require(p, "::")
+                args.append(p._finish_node(ast.GeometryOption("DEFAULT", [_distance(p)]), default))
             allowed = {"CENTER", "CORNERS"}
         else:
+            args = [_distance(p)]
+            limit -= 1 if key == "CENTER" else 4
             allowed.remove(key)
         _require(p, ")")
-        items.append(p._finish_node(ast.FuncCall(key, [value]), i))
+        items.append(p._finish_node(ast.FuncCall(key, args), i))
+    if count is not None and (not integral_literal(count) or not 1 <= count.value <= limit):
+        p._field_error("Invalid puzzle window count", count_at)
     return items
 
 

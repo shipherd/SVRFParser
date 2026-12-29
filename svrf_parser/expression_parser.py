@@ -59,6 +59,12 @@ class ExpressionParserMixin:
         stop_tokens = stop_tokens or set()
         if not stop_on_newline:
             self._skip_newlines()
+        # A new assignment ends an ungrouped layer expression even if the
+        # preceding operator still needs an operand. Recover at the name.
+        elif (rbp and not stop_tokens and self._expression_context == "layer"
+              and start and self.tokens[start-1].raw in _ARITHMETIC_BP
+              and self._cur().type == TT.IDENT and self._segmenter.starts_assignment_at(start)):
+            self._field_error("Unexpected token '' in expression")
         left = self._nud(stop_tokens, stop_on_newline)
         if rbp == 0 and self._expression_context == "layer" and isinstance(left, ast.UnaryOp) and left.op == "FLATTEN":
             no_extra_field(self, "FLATTEN")
@@ -382,9 +388,59 @@ class ExpressionParserMixin:
             expr = self._parse_expression(0, stop_tokens={"]"}, stop_on_newline=False)
             self._expect(TT.SYMBOL, "]")
             return expr
-        except ParseError:
+        except ParseError as exc:
             self.pos = save
+            self._check_bracket_fallback(save - 1, exc.token)
             return ast.StringLiteral(value=self._consume_bracket_fallback_text(), **loc)
+
+    def _incomplete_bracket(self, start, delimiter=None):
+        # A mismatched parenthesis can extend the statement window past the
+        # next operation. Keep the constraint on this row, not the next row.
+        i = start
+        while self.tokens[i].type not in {TT.EOF, TT.PREPROCESSOR, TT.RULE_COMMENT}:
+            if self.tokens[i].raw in {"{", "}"}:
+                break
+            if self.tokens[i].type == TT.NEWLINE:
+                if delimiter is not None:
+                    break
+                i = self._next_non_newline_index(i)
+                if self._field_starts_statement(i):
+                    break
+                continue
+            if (delimiter is not None or i > start) and self._field_definition(i):
+                break
+            i += 1
+        token = delimiter or self.tokens[i]
+        message = "Incomplete bracket expression" if delimiter is not None else "Expected ]"
+        raise ParseError(message, token.line, token.col, token, recovery_end=i, recovery_limit=i)
+
+    def _check_bracket_fallback(self, opening, failed):
+        close = self._segmenter.closing_bracket(opening)
+        if close is None:
+            self._incomplete_bracket(opening + 1)
+
+        # Only reject an expression that reached a premature delimiter.
+        # Other failures can be opaque fields or preprocessor-controlled text.
+        if failed is None or failed.raw not in {"]", ")"}:
+            return
+        parens = 0
+        previous = self.tokens[opening]
+        for i in range(opening + 1, close + 1):
+            token = self.tokens[i]
+            if token.type == TT.PREPROCESSOR or token.raw in {"{", "}"}:
+                return
+            if token is failed:
+                missing = (previous.raw in _ARITHMETIC_BP or previous.raw in _COMPARISON_SYMBOLS
+                           or previous.raw in {"=", "?", ":", ",", "!", "~"})
+                if missing or (token.raw == "]" and parens) or (token.raw == ")" and not parens):
+                    self._incomplete_bracket(close + 1, token)
+                return
+            if token.type != TT.NEWLINE:
+                previous = token
+            if token.raw == "(":
+                parens += 1
+            elif token.raw == ")" and parens:
+                parens -= 1
 
     def _parse_signed_nud(self, sign, loc, stop_tokens, stop_on_newline):
         self._advance()

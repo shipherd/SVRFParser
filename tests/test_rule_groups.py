@@ -5,6 +5,7 @@ from itertools import product
 from svrf_parser import ast, parse, parse_with_diagnostics, validate_svrf
 from svrf_parser.exceptions import ParseError
 from svrf_parser.printer import SvrfPrinter
+from tests.parser_checks import CrossParserChecks
 
 
 def findings(source, strict=True):
@@ -39,15 +40,14 @@ class RuleGroupTests(unittest.TestCase):
         self.assertIs(first.member_site(0), first)
         self.assertIn('"Changed Case"',SvrfPrinter().emit(first))
 
-    def test_malformed_field_does_not_consume_next_statement(self):
-        for broken in ('GROUP', 'GROUP X "unfinished', 'GROUP X "escaped\\"'):
-            source = broken+'\nGROUP Keep "good"\nNext { COPY W }'
-            with self.assertRaises(ParseError):
-                parse(source,strict=True)
-            tree, ds = parse_with_diagnostics(source)
-            error, keep, rule = tree.statements
-            self.assertEqual((type(error),error.skipped_text,keep.members,rule.name,len(ds)),
-                             (ast.ErrorNode,broken,["good"],"NEXT",1))
+    def test_missing_name_does_not_consume_next_statement(self):
+        source = 'GROUP\nGROUP Keep "good"\nNext { COPY W }'
+        with self.assertRaises(ParseError):
+            parse(source,strict=True)
+        tree, ds = parse_with_diagnostics(source)
+        error, keep, rule = tree.statements
+        self.assertEqual((type(error),error.skipped_text,keep.members,rule.name,len(ds)),
+                         (ast.ErrorNode,"GROUP",["good"],"NEXT",1))
 
     def test_reference_modes_and_literal_spelling(self):
         source = r'''GROUP "Rules" "/^mIx[0-9]\\.x$" "?B"'''+'\nmIx1.x { COPY W }\n#USING REGEXP GROUP'
@@ -120,3 +120,65 @@ class RuleGroupTests(unittest.TestCase):
                 self.assertEqual((op.op, op.operands[0].value), ("DFM REDUNDANT VIAS COUNT", name))
                 self.assertEqual([(c.op, c.value.value) for c in op.constraints], [(">=", 1), ("<", 3)])
                 self.assertEqual((group.name, group.members, rule.name), ("ACTUAL", ["RULE?"], "TAIL"))
+
+
+class GroupStringTests(CrossParserChecks):
+    def test_group_only_pattern_requires_literal_name(self):
+        enable = "#USING REGEXP GROUP\n"
+        defs = "GROUP areaSet LeafQ\nGROUP OuterQ "
+        pattern = '"/area.*"'
+        self.check(enable + defs + pattern, "semantic.group.pattern_target", pattern)
+        self.check(enable + defs + '"/^area.*$"', "semantic.group.pattern_target", '"/^area.*$"')
+        self.check(enable + defs + "areaSet")
+        self.check(enable + defs + pattern + "\nareaRule { COPY 1 }")
+        self.check(enable + defs + '"/Area.*"')
+        self.check(defs + pattern)
+        self.check(enable + defs + pattern + "\n#IFDEF FlagQ\nareaRule { COPY 1 }\n#ENDIF")
+
+    def test_line_terminated_fields_and_following_statement(self):
+        for quote, nl in product(('"', "'"), ("\n", "\r\n", "\r")):
+            with self.subTest(quote=quote, nl=nl):
+                name = quote + "Mixed Set"
+                member = quote + "One // literal"
+                qualified = "pkg::" + quote + "Second Part"
+                src = nl.join(("GROUP " + name, member, qualified, "Third", "LAYER NextQ 1"))
+                tree, _ = self.trees(src)
+                group, layer = tree.statements
+                self.assertEqual((group.name, layer.name), ("Mixed Set", "NEXTQ"))
+                self.assertEqual(group.members, ["One // literal", "PKG::Second Part", "THIRD"])
+                self.assertEqual(group.name_site().source_text, name)
+                self.assertEqual([group.member_site(i).source_text for i in range(3)],
+                                 [member, qualified, "Third"])
+                self.check(src)
+
+    def test_eof_and_escaped_endings(self):
+        for raw, value in (('"unfinished', "unfinished"), ('"escaped\\"', 'escaped"'),
+                           ("'tail\\", "tail\\"), ("'tail\\\\", "tail\\"),
+                           ('"Pkg"::"Leaf A', "Pkg::Leaf A")):
+            with self.subTest(raw=raw):
+                src = "GROUP SetQ " + raw
+                tree, _ = self.trees(src)
+                group, = tree.statements
+                self.assertEqual(group.members, [value])
+                self.assertEqual(group.member_site(0).source_text, raw)
+                self.check(src)
+
+    def test_implicit_end_does_not_hide_invalid_operands(self):
+        self.check('GROUP "\nLeaf', "semantic.group.name", '"')
+        self.check("GROUP SetQ '\nGROUP NextQ Leaf", "semantic.group.member", "'")
+        self.check('GROUP SetQ "first\n42', "semantic.group.member", "42")
+
+    def test_line_terminated_regex_uses_the_entire_spelling(self):
+        for raw, issue in (('"/path/z', None), (r'"/end\/', None), ("'/node.*", None),
+                           ('"/node/', "regex_delimiter"), ("'/node/gi", "regex_delimiter"),
+                           ('"!/node', "regex_negation")):
+            with self.subTest(raw=raw):
+                src = "#USING REGEXP GROUP\nGROUP SetQ " + raw + "\nOtherQ\nGROUP NextQ Leaf"
+                tree, _ = self.trees(src)
+                _, group, following = tree.statements
+                self.assertEqual((group.members[1], following.name), ("OTHERQ", "NEXTQ"))
+                self.assertEqual(group.member_site(0).source_text, raw)
+                code = "semantic.group." + issue if issue else None
+                self.check(src, code, raw)
+                self.assertEqual([d[:2] for d in findings(SvrfPrinter().emit(tree))],
+                                 [(code, "error")] if issue else [])

@@ -28,7 +28,7 @@ from .dfm_database import validate as validate_database
 from .semantic_pex_thickness import record_thickness
 from .semantic_original_layers import validate_definition
 from .operation_schema import OPERATION_SCHEMA_REGISTRY
-from .semantic_dfm import validate_fill_shape
+from .semantic_dfm import validate_fill_shape, validate_optimize_spec
 from .name_syntax import decimal_layer, in_layer_range
 from .semantic_rdb import validate_rdb, validate_rdb_default, validate_rdb_mapping
 from .symbol_availability import Availability
@@ -176,7 +176,9 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.TvfScript) and node.parse_status != "literal":
-        validator.error("semantic.tvf.incomplete", "Cannot validate unevaluated TVF commands", node)
+        # A bracketed PERC user program is data for CMACRO, not a TVF rule deck.
+        if not (scope.macro_owner and node.content.startswith("[")):
+            validator.error("semantic.tvf.incomplete", "Cannot validate unevaluated TVF commands", node)
     if isinstance(node, (ast.EncryptedBlock, ast.TvfScript)):
         if node.body:
             validator._push_statement_tasks(pending, node.body, scope)
@@ -192,6 +194,8 @@ def validate_semantic_node(validator, node, scope, pending):
             via_redundancy.record(validator, node, scope, definition=True)
         else:
             validate_fill_shape(validator, node)
+            if node.kind == "OPTIMIZE" and not node.variant:
+                validate_optimize_spec(validator, node)
             if node.kind == "FILL" and node.variant in {"", "SHAPE"}:
                 dfm_fill.record(validator, node, scope)
             scope.define_placeholder(node.name)
@@ -210,11 +214,13 @@ def validate_semantic_node(validator, node, scope, pending):
                 if count not in (1, 2):
                     validator.error("semantic.directive.argument_shape", "Expected one or two dimensions",
                                     clause.arguments[2] if count > 2 else clause)
-            # Only the density expression sees the implicit optimizable layer.
+        optimize_data = (node.kind, node.variant) == ("OPTIMIZE", "DATA")
+        if optimize_data or (node.kind == "FILL" and not node.variant):
+            # Only the density expression sees the implicit fill layer.
             formula_scope = scope.child()
             formula_scope.define_layer("_FILL_")
             for arg in node.arguments:
-                if isinstance(arg, ast.Constraint) and isinstance(arg.value, ast.StringLiteral):
+                if optimize_data and isinstance(arg, ast.Constraint) and isinstance(arg.value, ast.StringLiteral):
                     continue  # A quoted bound is a polygon property, not a scalar variable.
                 validator._validate_value(arg, formula_scope if isinstance(arg, ast.BracketExpr) else scope)
         else:

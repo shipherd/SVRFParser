@@ -2,6 +2,28 @@ from tests.parser_checks import CrossParserChecks
 
 
 class FillWindowChecks(CrossParserChecks):
+    def test_property_fill_step_is_not_a_window_step(self):
+        head = "DFM SPEC FILL SpecQ "
+        area = "INSIDE OF PROPLAYER ZoneQ GLOBALXY "
+        primitive = 'RECTFILL "box" 0 0 1 1 DISPLACE "dx" "dy" STEP "sx" "sy" OFFSET "size"'
+        layer = "LAYER ZoneQ 1\n"
+        source = head + area + primitive
+        self.check(layer + source)
+        self.trees(layer + source)
+        self.check(source, "semantic.reference.undefined", "ZoneQ")
+        for body, value in ((area + primitive.replace('"sx"', "PitchQ"), "PitchQ"),
+                            ('WINDOW 10 STEP "pitch" ' + area + primitive, '"pitch"'),
+                            ('RECTFILL 0 0 1 1 STEP "pitch"', '"pitch"')):
+            with self.subTest(body=body):
+                self.check(layer + head + body, "semantic.reference.scalar_undefined", value)
+
+    def test_implicit_fill_layer_is_local_to_the_density_expression(self):
+        src = ("LAYER WireQ 9\nDFM SPEC FILL SpecQ WireQ "
+               "[ (AREA(WireQ) + AREA(_FILL_)) / AREA() ] < 0.5 TOMAX WINDOW 4 4")
+        self.check(src)
+        self.check(src.replace("_FILL_", "MissingQ"), "semantic.reference.scalar_undefined", "MissingQ")
+        self.check(src + "\nNextQ = COPY _FILL_", "semantic.reference.undefined", "_FILL_")
+
     def test_window_steps(self):
         prefix = "DFM SPEC FILL SpecQ "
         for fields in ("WINDOW 2", "WINDOW 6 8 STEP 2 BACKUP WRAP", "WINDOW 0.3 STEP 0.1",

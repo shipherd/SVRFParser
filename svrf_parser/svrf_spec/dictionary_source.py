@@ -29,6 +29,7 @@ class _Usage(HTMLParser):
         super().__init__()
         self.lines = []
         self.active = False
+        self.word_open = False
         self.roles = []
 
     def handle_starttag(self, tag, attrs):
@@ -37,6 +38,8 @@ class _Usage(HTMLParser):
             self.active = True
             self.lines.append([])
             self.roles = []
+        if tag in ("p", "br"):
+            self.word_open = False
         if self.active and tag == "span":
             role = self.roles[-1] if self.roles else "syntax"
             if any("Replaceable" in c for c in classes):
@@ -50,8 +53,18 @@ class _Usage(HTMLParser):
             self.roles.pop()
 
     def handle_data(self, data):
-        if self.active and data.strip():
-            self.lines[-1].append((self.roles[-1] if self.roles else "syntax", " ".join(data.split())))
+        if not self.active or not data:
+            return
+        line = self.lines[-1]
+        role = self.roles[-1] if self.roles else "syntax"
+        text = " ".join(data.split())
+        # Inline formatting can split a single word, e.g. PROBE<span>PORT</span>.
+        if (self.word_open and line and line[-1][0] == role
+                and (data[0].isalnum() or data[0] == "_")):
+            line[-1] = (role, line[-1][1] + text)
+        elif text:
+            line.append((role, text))
+        self.word_open = data[-1].isalnum() or data[-1] == "_"
 
 
 _WORD = re.compile(r"(?=[0-9]*[A-Z])[A-Z0-9_]+\Z", re.ASCII)

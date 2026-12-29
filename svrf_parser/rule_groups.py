@@ -2,7 +2,7 @@
 
 import re
 
-from .exceptions import ParseError
+from . import ast
 from .keywords import _EXPR_STARTERS
 from .modifiers import QuotedScalar
 from .symbol_availability import Availability
@@ -90,16 +90,35 @@ def fields(tokens, start, end):
             i += 1
             continue
         j = field_end(tokens, i, end)
-        for token in tokens[i:j]:
-            if token.type == T.STRING and not closed_string(token.raw):
-                raise ParseError("Unterminated quoted GROUP field", token.line, token.col, token,
-                                 recovery_end=j, recovery_limit=end)
+        # GROUP accepts the lexer's implicit string terminator at EOL or EOF.
         if t.type == T.STRING and j == i+1:
             value = QuotedScalar(t.value)
         else:
             value = "".join(str(x.value) if x.type in {T.STRING, T.IDENT} else x.raw for x in tokens[i:j])
         yield value, (i,j)
         i = j
+
+
+def field_spelling(raw):
+    """Make the implicit terminator explicit before joining fields on one line."""
+    if '"' not in raw and "'" not in raw:
+        return raw
+    # A compact field may include several quoted components, e.g. a qualified name.
+    quote = None
+    escaped = False
+    for ch in raw:
+        if quote is None:
+            if ch in ('"', "'"):
+                quote = ch
+        elif escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == quote:
+            quote = None
+    if quote is None:
+        return raw
+    return raw + ("\\" if escaped else "") + quote
 
 
 def regex_issue(value, spelling, quoted):
@@ -109,7 +128,9 @@ def regex_issue(value, spelling, quoted):
         return None
     if not quoted:
         return "regex_quoted"
-    body = spelling[1:-1] if spelling else value
+    body = value
+    if spelling:
+        body = spelling[1:-1] if closed_string(spelling) else spelling[1:]
     slash = body.rfind("/")
     if slash > 0 and all(c in "gimsuxy" for c in body[slash+1:]):
         pos = slash
@@ -144,7 +165,35 @@ def validate(v, node, scope):
                 v.group_regex_uses.append((issue, site, scope.branch_path))
 
 
-def finish(v):
+def _check_group_targets(v, statements):
+    # A branch, macro or unresolved include may supply matching rule names.
+    groups, rules = [], []
+    for node in statements:
+        if isinstance(node, (ast.IfDef, ast.Include, ast.MacroCall, ast.DMacro, ast.EncryptedBlock, ast.TvfScript)):
+            return
+        if isinstance(node, ast.Group):
+            raw = node.name_site().source_text or ""
+            groups.append((node, node.name if isinstance(node.name, QuotedScalar) else raw))
+        elif isinstance(node, ast.RuleCheckBlock):
+            rules.append(node.name.upper())
+    if len(groups) < 2:
+        return
+    for node, _ in groups:
+        for index, member in enumerate(node.members):
+            if not isinstance(member, QuotedScalar):
+                continue
+            prefix = re.fullmatch(r"/\^?([A-Za-z0-9_]+)\.\*\$?", member)
+            if not prefix or not any(g is not node and name.startswith(prefix[1]) for g, name in groups):
+                continue
+            # Normalized rule spellings may have lost case. Prefer a possible
+            # rule match to an erroneous group-only diagnostic.
+            if not any(prefix[1].upper() in rule for rule in rules):
+                v.error("semantic.group.pattern_target", "A pattern cannot select another group", node.member_site(index))
+
+
+def finish(v, statements):
+    if v.group_regex_paths:
+        _check_group_targets(v, statements)
     for issue, site, path in v.group_regex_uses:
         status = v.symbol_table.cover(v.group_regex_paths, path)
         if status in (Availability.DEFINITE, Availability.CONDITIONAL):

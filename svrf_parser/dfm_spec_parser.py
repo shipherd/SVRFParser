@@ -6,6 +6,7 @@ from . import ast
 from .exceptions import LexerError, ParseError
 from .lexer import Lexer
 from .preprocessor_schema import CONDITIONAL_OPENERS
+from .rule_groups import closed_string
 from .tokens import Token, TokenType, rebase_tokens
 
 TT = TokenType
@@ -427,6 +428,8 @@ class DfmSpecParserMixin:
         self.pos += len(head)
         minimum = _MIN_ARGUMENTS.get(head[0], 0) if head else 0
         arguments = self._parse_dfm_fill_arguments(mode, minimum=minimum)
+        if head == ("OPTIMIZER",) and not arguments:
+            self._field_error("Expected an optimizer name")
         if mode == "dfm_mat" and not arguments:
             self._field_error("Expected a DFM MAT clause value", start)
         node = ast.DfmClause(keywords=list(head), arguments=arguments, **self._loc(self.tokens[start]))
@@ -437,13 +440,20 @@ class DfmSpecParserMixin:
         self._expect(TT.IDENT, "DFM")
         self._expect(TT.IDENT, "SPEC")
         kind = self._expect(TT.IDENT).value
+        if kind == "OPTIMIZE":
+            self._skip_newlines()
         variant = ""
         if self._cur().type == TT.IDENT:
             following = self.tokens[self.pos + 1]
             # Observed extension: GUIDE is also a legal ordinary specification name.
             guide = kind == "FILL" and self._cur().value == "GUIDE" and following.type == TT.STRING
-            if guide or (self._cur().value in _VARIANTS and following.raw not in {":", "::"}):
+            variants = {"DATA"} if kind == "OPTIMIZE" else _VARIANTS
+            if guide or (self._cur().value in variants and following.raw not in {":", "::"}):
                 variant = self._advance().value
+        if kind == "OPTIMIZE" and not variant:
+            token = self._cur()
+            if token.type != TT.STRING or not closed_string(token.raw) or self._field_definition(self.pos):
+                self._field_error("DFM SPEC OPTIMIZE requires a quoted name")
         name = self._parse_name()
         arguments = self._parse_dfm_fill_arguments()
         body = self._parse_sequence("dfm_fill", stop_preprocessors={"#ELSE", "#ENDIF"})

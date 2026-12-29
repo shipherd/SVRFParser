@@ -38,6 +38,38 @@ def _nth_token_type_index(tokens, token_type, occurrence=1):
 
 
 class ArithmeticBoundaryTests(CrossParserChecks):
+    def test_infix_layer_operands_at_top_level(self):
+        self.check("WireQ IN PEX NETLIST BadQ", "validation.parse_error", "NETLIST")
+        for expr in ('"UnknownQ" IN 1', '1 IN "UnknownQ"', '"UnknownQ" AND 1'):
+            self.check("LAYER InputQ 7\n" + expr, "semantic.reference.undefined", '"UnknownQ"')
+        self.check('LAYER InputQ 7\n"InputQ" IN 1')
+        self.check('"TextQ"', "validation.no_svrf_constructs", '"TextQ"')
+
+    def test_qualified_input_is_not_a_command_with_arguments(self):
+        for src in ("ZoneQ::WireQ TailQ", "ZoneQ::WireQ 4\n-2"):
+            self.check(src, "validation.parse_error", "ZoneQ")
+        for src in ("WireQ\n-2", "WireQ\n--PadQ", "WireQ\n%PadQ", "ZoneQ::WireQ\n-2"):
+            with self.subTest(src=src):
+                tree, _ = self.trees(src)
+                self.assertEqual(len(tree.statements), 1)
+
+    def test_brace_instead_of_assignment_operand(self):
+        self.check("OutQ = { COPY 1 }", "validation.parse_error", "{")
+        self.check("OutQ =\n { COPY 1 }", "validation.parse_error", "OutQ")
+        self.check("OutQ =\n COPY 1")
+
+    def test_invalid_block_does_not_leak_operations_during_recovery(self):
+        for gap in (" ", "\n "):
+            for body in ("COPY 1", "NestedQ { COPY 1 }"):
+                with self.subTest(gap=gap, body=body):
+                    src = f"OutQ ={gap}{{ {body} }}\nLAYER KeepQ 9"
+                    tree, _ = parse_with_diagnostics(src)
+                    error, layer = tree.statements[-2:]
+                    self.assertTrue(error.skipped_text.endswith("{ " + body + " }"))
+                    self.assertEqual(layer.name, "KEEPQ")
+                    if os.getenv("SVRF_NATIVE_EXE"):
+                        self.assertEqual(tree.to_dict(False), json.loads(self.native(src, "--ast")))
+
     def test_missing_operand_preserves_line_ending_in_recovery(self):
         for end in ("\n", "\r\n", "\r", ""):
             with self.subTest(end=end):
@@ -64,6 +96,30 @@ class ArithmeticBoundaryTests(CrossParserChecks):
                 self.check(src)
                 tree, _ = self.trees(src)
                 self.assertEqual(len(tree.statements), 1)
+
+
+class TitleBoundaryTests(CrossParserChecks):
+    def test_line_terminated_strings_preserve_following_statement(self):
+        self.check('TITLE "Run Q"')
+        self.check("TITLE RunQ")
+        for quote in ("'", '"'):
+            for ending in ("\r\n", "\n", "\r", ""):
+                src = "TITLE " + quote + "Run Q" + (ending + "LAYER NextQ 1" if ending else "")
+                with self.subTest(quote=quote, ending=ending):
+                    self.check(src)
+                    tree, _ = self.trees(src)
+                    self.assertEqual(tree.statements[0].arguments, ["Run Q"])
+                    if ending:
+                        self.assertEqual(tree.statements[-1].name, "NEXTQ")
+
+    def test_exactly_one_title_per_configuration(self):
+        self.check('TITLE "Run Q" "OtherQ"', "validation.parse_error", '"OtherQ"')
+        self.check('TITLE "Run Q"\nTITLE NextQ', "semantic.directive.duplicate", "TITLE NextQ")
+        self.check("#IFDEF ModeQ\nTITLE A\n#ELSE\nTITLE B\n#ENDIF")
+        src = 'TITLE "Run Q" LAYER NextQ 1'
+        self.check(src)
+        tree, _ = self.trees(src)
+        self.assertEqual(tree.statements[-1].name, "NEXTQ")
 
 
 class SegmenterTests(unittest.TestCase):

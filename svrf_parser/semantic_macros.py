@@ -34,10 +34,6 @@ def check_macro_call(validator, name, node, scope, device):
     elif not device and len(counts) > 1 and count in counts:
         validator.warning("semantic.macro.conditional_argument_count",
                           f"The {count} supplied argument(s) do not fit every reachable definition of {name}", node)
-    elif (not device and node.kind == "CMACRO" and scope.macro_owner is None and not choices[0][0]
-          and len(table.macro_definitions[name.upper()]) == 1):
-        from .dfm_assert import validate_call
-        validate_call(validator, choices[0][1], node, scope)
     if scope.macro_owner is not None:
         edges = validator.macro_calls.setdefault(scope.macro_owner, [])
         edges.extend((macro, node, guard | scope.branch_path) for guard, macro in choices)

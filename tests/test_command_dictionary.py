@@ -7,10 +7,26 @@ from coverage_analysis import inventory, selection_line
 from svrf_parser import ast, parse, validate_svrf
 from svrf_parser.command_dictionary import COMMANDS, TOPICS
 from svrf_parser.printer import SvrfPrinter
-from svrf_parser.svrf_spec.dictionary_source import build_dictionary, dictionary_leaves
+from svrf_parser.svrf_spec.dictionary_source import _META, _Usage, build_dictionary, dictionary_leaves
 
 
 class CommandDictionaryTests(unittest.TestCase):
+    def test_usage_rejoins_words_split_by_inline_formatting(self):
+        reader = _Usage()
+        reader.feed('<p class="UsageLine">[PROBE<span>PORT</span>] SPACE<span>1</span>'
+                    '<br>SPACE<span>2</span></p>')
+        reader.close()
+        self.assertEqual([w for _, text in reader.lines[0] for w in _META.findall(text)],
+                         ["[", "PROBEPORT", "]", "SPACE1", "SPACE2"])
+
+    def test_usage_preserves_spaces_and_parameter_boundaries(self):
+        reader = _Usage()
+        reader.feed('<p class="UsageLine">PROBE <span>PORT</span>\nNEXT'
+                    '<span class="RequiredReplaceable">field</span></p>')
+        reader.close()
+        self.assertEqual(reader.lines[0], [("syntax", "PROBE"), ("syntax", "PORT"),
+                                           ("syntax", "NEXT"), ("required", "field")])
+
     def test_selection_summary_uses_only_eligible_items(self):
         self.assertEqual(selection_line("Topics", 1, 3), "Topics: 1/3 (33.3%); 2 not selected")
         self.assertEqual(selection_line("Blocks", 0, 0), "Blocks: 0/0 (n/a); 0 not selected")

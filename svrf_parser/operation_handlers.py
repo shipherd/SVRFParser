@@ -595,6 +595,13 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                     modifiers.append(group)
                 continue
             if token.type == TT.IDENT and token.value in modifier_starters:
+                # LAYER alone is not a filter here. Keep BY LAYER and a
+                # following layer declaration out of the operand check.
+                if (dimensional and token.value == "LAYER"
+                        and len(operands) < OPERATION_SCHEMA_REGISTRY.contract_for(op_name).min_operands):
+                    bound = self.tokens[self._next_non_newline_index(self.pos + 1)]
+                    if bound.type == TT.SYMBOL and bound.value in _COMPARISON_SYMBOLS:
+                        self._field_error("Quote LAYER when using it as a layer name")
                 # A metric may precede the primary distance. Filters such as
                 # ABUT and PROJECTING instead own their following comparison.
                 if dimensional and not constraints and token.value in {"OPPOSITE", "SQUARE"}:

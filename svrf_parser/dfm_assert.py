@@ -4,6 +4,7 @@ from . import ast, directive_scalars, measurement_fields as mf
 from .database_units import off_database_grid
 from .exceptions import ParseError
 from .keywords import _DRC_MODIFIERS
+from .macro_arguments import signed_literal
 from .name_syntax import (NAME_PART_TYPES, SpelledName, ascii_name_key, connect_layer_key,
                           layer_name_key, name_from_span, spelled_name)
 from .numeric_expression import integral_operand
@@ -229,23 +230,51 @@ def _assertions_only(macro):
                                     for s in macro.body)
 
 
-def _bound_layers(macro, call):
+def _bound_arguments(macro, call):
     bindings = dict(zip(macro.params, call.arguments))
     for stmt in macro.body:
         form, flags, args = _parts(stmt)
-        if form != "LAYERS":
+        if form == "SCOPE":
             continue
         for arg in args:
             if isinstance(arg, ast.LayerRef):
                 actual = bindings.get(arg.name)
-                if isinstance(actual, (ast.LayerRef, ast.StringLiteral)):
-                    yield flags, actual
+                if form == "LAYERS" and isinstance(actual, (ast.LayerRef, ast.StringLiteral)):
+                    yield form, flags, actual
+                elif form == "NUMBER" and (isinstance(actual, (ast.LayerRef, ast.NumberLiteral, ast.MacroNumericArgument))
+                                           or signed_literal(actual)):
+                    yield form, flags, actual
+
+
+def _validate_numbers(v, scope, flags, args):
+    guards = v.symbol_table.guards
+    lookup = scoped_lookup(v.scalar_values, scope, guards)
+    scale = v.database_units.at(guards.resolve(scope.branch_path)) if "GRID" in flags and v.database_units else None
+    for arg in args:
+        expr = arg.expression if isinstance(arg, ast.MacroNumericArgument) else arg
+        v._validate_value(expr, scope, context="scalar")
+        x = constant_number(expr, lookup=lookup, on_error=v.error, require_finite=True)
+        if x is None:
+            continue
+        if ("POSITIVE" in flags and x <= 0 or "NONNEGATIVE" in flags and x < 0
+                or "NONZERO" in flags and x == 0
+                or "INTEGER" in flags and (not x.is_integer() or not integral_operand(expr, lookup))
+                or "GRID" in flags and off_database_grid(x, scale)):
+            v.error(_CODE + "number", "Number does not meet DFM ASSERT restrictions", arg)
 
 
 def validate_call(v, macro, call, scope):
-    if _assertions_only(macro):
-        for flags, actual in _bound_layers(macro, call):
+    if not _assertions_only(macro):
+        return ()
+    checked = set()
+    for form, flags, actual in _bound_arguments(macro, call):
+        if form == "LAYERS":
             _validate_layer(v, scope, flags, actual)
+        else:
+            _validate_numbers(v, scope, flags, (actual,))
+            if isinstance(actual, ast.MacroNumericArgument):
+                checked.add(actual)
+    return checked
 
 
 def validate(v, node, scope):
@@ -254,19 +283,7 @@ def validate(v, node, scope):
         for arg in args:
             _validate_layer(v, scope, flags, arg)
     elif form == "NUMBER":
-        guards = v.symbol_table.guards
-        lookup = scoped_lookup(v.scalar_values, scope, guards)
-        scale = v.database_units.at(guards.resolve(scope.branch_path)) if "GRID" in flags and v.database_units else None
-        for arg in args:
-            v._validate_value(arg, scope, context="scalar")
-            x = constant_number(arg, lookup=lookup, on_error=v.error, require_finite=True)
-            if x is None:
-                continue
-            if ("POSITIVE" in flags and x <= 0 or "NONNEGATIVE" in flags and x < 0
-                    or "NONZERO" in flags and x == 0
-                    or "INTEGER" in flags and (not x.is_integer() or not integral_operand(arg, lookup))
-                    or "GRID" in flags and off_database_grid(x, scale)):
-                v.error(_CODE + "number", "Number does not meet DFM ASSERT restrictions", arg)
+        _validate_numbers(v, scope, flags, args)
 
 
 def _rows(statements, guards):
@@ -327,8 +344,8 @@ def finish(v, statements):
                 v.error(_CODE + "scope", "Calling scope does not meet DFM ASSERT", node)
             macro = templates.get(name)
             if macro is not None and len(node.arguments) == len(macro.params):
-                for flags, arg in _bound_layers(macro, node):
-                    if flags & {"LOCAL", "GLOBAL", "NODAL"} and (key := layer_name_key(_text(arg))):
+                for form, flags, arg in _bound_arguments(macro, node):
+                    if form == "LAYERS" and flags & {"LOCAL", "GLOBAL", "NODAL"} and (key := layer_name_key(_text(arg))):
                         uses.append((key, arg, flags, region, rule))
                 continue
         if isinstance(node, (ast.LayerDef, ast.LayerAssignment)):

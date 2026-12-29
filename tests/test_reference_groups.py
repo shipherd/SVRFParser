@@ -6,7 +6,7 @@ import re
 import subprocess
 import unittest
 
-from svrf_parser import ast, parse, parse_with_diagnostics
+from svrf_parser import ast, parse, parse_with_diagnostics, validate_svrf
 from svrf_parser.printer import SvrfPrinter
 from tests.reference_worked import DECKS, reference_pages
 
@@ -47,9 +47,18 @@ class ReferenceGroups(unittest.TestCase):
                     for item in re.findall(r'"[^"]+"',row[2]):
                         self.assertIn(item,out)
         source = blocks[2]
-        bad, = [m for m in re.finditer(r'(?im)^GROUP[^\r\n]*',source) if m[0].count('"')%2]
+        implicit, = [m for m in re.finditer(r'(?im)^GROUP[^\r\n]*',source) if m[0].count('"')%2]
+        pattern, = re.finditer(r'(?im)^GROUP \w+ ("/\w+\.\*")\s*//',source)
         tree, ds = parse_with_diagnostics(source)
-        self.assertEqual([(d.start_offset,d.end_offset) for d in ds],[(source.index('"',bad.start()),bad.end())])
-        self.assertTrue(any(isinstance(n,ast.Group) and n.start_offset>bad.end() for n in tree.statements))
+        self.assertFalse(ds)
+        self.assertTrue(any(isinstance(n,ast.Group) and n.start_offset>implicit.end() for n in tree.statements))
+        self.assertTrue(tree.structurally_equal(parse(SvrfPrinter().emit(tree), strict=True)))
+        expected = [("semantic.group.pattern_target", *pattern.span(1))]
+        diagnostics = validate_svrf(source, strict=True, follow_includes=False).diagnostics
+        self.assertEqual([(d.code,d.start_offset,d.end_offset) for d in diagnostics],expected)
         if exe:
             self.assertEqual(json.loads(native(source,"--ast")),tree.to_dict(False))
+            result = subprocess.run([exe,"--strict","--validate","--diagnostics","-"],
+                                    input=source.encode(),capture_output=True,timeout=25)
+            self.assertEqual(result.returncode,1)
+            self.assertEqual([(d["code"],d["start_offset"],d["end_offset"]) for d in json.loads(result.stdout)],expected)

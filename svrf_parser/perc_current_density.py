@@ -91,6 +91,15 @@ def _number(p):
     return p._finish_node(ast.NumberLiteral(-value if sign == "-" else value), start)
 
 
+def program(p, i):
+    close = p._segmenter.closing_bracket(i)
+    if close is None or p._next_non_newline_index(i + 1) == close:
+        _issue(p, i, "Expected a nonempty bracketed current-density program")
+    p.pos = close + 1
+    script = ast.TvfScript(content=p._verbatim_tokens(i, p.pos), parse_status="opaque")
+    return p._finish_node(script, i)
+
+
 def _limit(p, i, per_layer):
     if head(p, i, {"VALUE"}) and not next_field_infix(p, i):
         p.pos = i + 1
@@ -98,12 +107,7 @@ def _limit(p, i, per_layer):
     if not per_layer:
         _issue(p, i, "Expected VALUE for the default current-density limit")
     if p.tokens[i].raw == "[":
-        close = p._segmenter.closing_bracket(i)
-        if close is None or p._next_non_newline_index(i + 1) == close:
-            _issue(p, i, "Expected a nonempty bracketed current-density program")
-        p.pos = close + 1
-        script = ast.TvfScript(content=p._verbatim_tokens(i, p.pos), parse_status="opaque")
-        return p._finish_node(script, i)
+        return program(p, i)
     if head(p, i, {"CMACRO"}) and not next_field_infix(p, i):
         j = p._next_non_newline_index(i + 1)
         if p.tokens[j].type in NAME_PART_TYPES:

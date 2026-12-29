@@ -171,8 +171,17 @@ def _push_statement_contexts(pending, annotations, node, context):
                     pending.append(("value", field, tag))
             return
         pending.append(("value", node.arguments, LITERAL_STRING))
-        for clause in reversed(node.body):
-            pending.append(("statement", clause, context))
+        first = len(pending)
+        property_fill = False
+        for clause in node.body:
+            tag = context
+            if node.kind == "FILL" and not node.variant and isinstance(clause, ast.DfmClause):
+                if clause.keywords == ["INSIDE", "OF", "PROPLAYER"]:
+                    property_fill = True
+                elif property_fill and clause.keywords[0] in {"STEP", "DISPLACE", "OFFSET"}:
+                    tag = PROPERTY_EXPRESSION
+            pending.append(("statement", clause, tag))
+        pending[first:] = reversed(pending[first:])
         return
     if isinstance(node, ast.DfmClause):
         scalar_heads = {"STEP", "DISPLACE", "OFFSET", "SETBACK", "WINDOW", "GWINDOW", "ALLOW", "ALLOWX", "ALLOWY",
@@ -181,6 +190,8 @@ def _push_statement_contexts(pending, annotations, node, context):
         argument_context = SCALAR_EXPRESSION if head in scalar_heads else LITERAL_STRING
         for index, argument in reversed(list(enumerate(node.arguments))):
             tag = argument_context
+            if context == PROPERTY_EXPRESSION and isinstance(argument, ast.StringLiteral):
+                tag = LITERAL_STRING
             if head in {"WINDOW", "GWINDOW", "STEP"}:
                 if index > 0 and isinstance(argument, ast.LayerRef) and argument.name in {"BACKUP", "WRAP"}:
                     tag = LITERAL_STRING
@@ -192,6 +203,8 @@ def _push_statement_contexts(pending, annotations, node, context):
                     and isinstance(node.arguments[index+1], ast.Constraint)):
                 tag = LITERAL_STRING
             if tuple(node.keywords[:3]) == ("INSIDE", "OF", "LAYER"):
+                tag = LAYER_EXPRESSION
+            elif node.keywords == ["INSIDE", "OF", "PROPLAYER"] and index == 0:
                 tag = LAYER_EXPRESSION
             elif head in {"SPACE", "SPACEX", "SPACEY", "SPACEXY"} and index == len(node.arguments) - 1:
                 tag = LAYER_EXPRESSION

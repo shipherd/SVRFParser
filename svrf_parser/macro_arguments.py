@@ -15,9 +15,17 @@ def signed_literal(node):
             and not (node.operand.source_text or "").startswith("("))
 
 
-def check_arguments(validator, args, owner):
+def check_arguments(validator, node, scope):
+    owner = scope.macro_owner
+    args = node.cmacro_args if isinstance(node, ast.Device) else node.arguments
     params = owner.params if owner is not None else ()
     dependent = False
+    asserted = ()
+    if owner is None and isinstance(node, ast.MacroCall) and node.kind == "CMACRO":
+        defs = validator.symbol_table.macro_definitions.get(node.name.upper(), ())
+        if len(defs) == 1 and not defs[0][0] and len(args) == len(defs[0][1].params):
+            from .dfm_assert import validate_call
+            asserted = validate_call(validator, defs[0][1], node, scope)
 
     def reference(ref):
         nonlocal dependent
@@ -29,6 +37,8 @@ def check_arguments(validator, args, owner):
 
     for arg in args:
         if isinstance(arg, ast.MacroNumericArgument):
+            if arg in asserted:
+                continue  # The NUMBER operand was checked in the caller's scalar scope.
             constant_number(arg.expression, lookup=reference, on_error=validator.error)
         elif (isinstance(arg, ast.AstNode) and not isinstance(arg, (ast.LayerRef, ast.StringLiteral, ast.NumberLiteral))
               and not signed_literal(arg)):

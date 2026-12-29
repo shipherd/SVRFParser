@@ -7,6 +7,7 @@ from .name_syntax import NAME_PART_TYPES, ascii_name_key, name_from_span
 from .preprocessor_guards import configuration_rows, coverage
 from .rule_groups import closed_string
 from .tokens import TokenType as T
+from .tvf_procedures import Procedures
 
 
 HEADS = {("DFM", "YS", "AUTOSTART")}
@@ -96,20 +97,25 @@ def validate(v, node, scope):
 
 
 def finish(v, statements):
-    declared, possible, uses = {}, {}, []
+    declared, possible, uses, libraries = {}, {}, [], {}
     for node, region, certain in configuration_rows(statements, v.symbol_table.guards):
         if not isinstance(node, ast.Directive) or len(node.arguments) < 2:
             continue
         words = tuple(node.keywords)
         if words == ("TVF", "FUNCTION"):
-            # The optional return kind precedes the name. Never inspect the body.
+            # The optional return kind precedes the name.
             key = ascii_name_key(node.arguments[-2])
             (declared if certain else possible).setdefault(key, set()).add(region)
+            libraries.setdefault(key, Procedures()).declare(node.arguments[-1], region, certain)
         elif words in HEADS:
-            uses.append((node.arguments[0], region, certain))
-    for site, region, certain in uses:
+            uses.append((node.arguments, region, certain))
+    for args, region, certain in uses:
+        site = args[0]
         key = ascii_name_key(_text(site))
         if key and (level := coverage(declared.get(key, ()), region)) < 2:
             definite = certain and not level and not coverage(possible.get(key, ()), region)
             (v.error if definite else v.warning)(
                 "semantic.dfm.ys_autostart_function", "DFM YS AUTOSTART requires a matching TVF FUNCTION", site)
+        elif key:
+            for proc in args[1:]:
+                libraries[key].check(v, proc, _text(proc), region, certain)

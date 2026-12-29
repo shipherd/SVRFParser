@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from . import ast, drc_tolerance
 from .command_dictionary import GEOMETRY_TOLERANCES, NAMED_DIRECTIVES, PRECISION_HEADS, property_name_count
 from .database_units import precision_scale
@@ -80,10 +82,51 @@ class DirectiveValidationMixin(LvsDirectiveValidationMixin):
                 node,
             )
 
+    def _validate_resistance_body(self, node, model):
+        args = node.arguments
+        device_seed = model == "DEVICE_SEED"
+        if len(args) < (2 if device_seed else 1):
+            return  # The dictionary reports missing operands.
+        tail = args[-1]
+        if (len(args) < 2 or not isinstance(tail, ast.OperationClause) or not tail.text.startswith("[")
+                or any(isinstance(arg, ast.OperationClause) for arg in args[:-1])):
+            self.error("semantic.directive.argument_shape", "Expected one bracketed resistance model", node)
+            return
+        fields = tail.text[1:-1].replace("[", " [ ").replace("]", " ] ").split()
+        if not fields:
+            self.error("semantic.directive.argument_shape", "Empty resistance model", tail)
+            return
+        # PEX NETLIST and PEX EXTRACT TEMPERATURE show flat and nested TC1/TC2.
+        values = []
+        brackets = []
+        tokens = iter(fields)
+        for field in tokens:
+            if field in ("[", "]"):
+                brackets.append((field, len(values)))
+                continue
+            if field in ("+", "-"):
+                field += next(tokens, "")
+            try:
+                values.append(float(field))
+            except ValueError:
+                return  # Preserve opaque expression forms.
+        extended = model == "SHEET" and len(values) == 4
+        if ((not extended and len(values) not in (1, 2))
+                or brackets and (not extended or brackets != [("[", 2), ("]", 4)])):
+            self.error("semantic.directive.argument_shape", "Invalid resistance coefficient list", tail)
+        elif (any(not math.isfinite(value) for value in values) or any(value < 0 for value in values[:2])
+              or device_seed and len(values) == 2 and values[1] != 0):
+            self.error("semantic.directive.invalid_value", "Invalid resistance coefficients", tail)
 
     def _validate_directive_arguments(self, node, scope):
         keyword_tuple = tuple(node.keywords)
         args = node.arguments
+        if keyword_tuple == ("TITLE",) and len(args) == 1:
+            self.single_settings[id(node)] = "TITLE"
+            return
+        if keyword_tuple in {("RESISTANCE", "RHO"), ("RESISTANCE", "SHEET"), ("RESISTANCE", "DEVICE_SEED")}:
+            self._validate_resistance_body(node, keyword_tuple[1])
+            return
         if keyword_tuple in {("DFM", "FUNCTION"), ("RESISTANCE", "CONNECTION")}:
             if len(args) < _DIRECTIVE_MIN_ARGUMENTS[keyword_tuple]:
                 return

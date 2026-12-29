@@ -133,7 +133,7 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
             layout_net_list.finish(self)
         self.layout_edits.finish(self)
         device_layers.check_push(self)
-        rule_groups.finish(self)
+        rule_groups.finish(self, program.statements)
         via_redundancy.finish(self)
         dfm_fill.finish(self)
         finish_thickness(self, program.statements)
@@ -262,7 +262,7 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
 
     def _validate_macro_reference(self, name, node, scope, *, device=False):
         before = len(self.diagnostics)
-        dependent = check_arguments(self, node.cmacro_args if device else node.arguments, scope.macro_owner)
+        dependent = check_arguments(self, node, scope)
         if self.numeric_calls and len(self.diagnostics) == before:
             self.numeric_calls.record(node, name, scope.macro_owner, scope.branch_path, dependent)
         if scope.knows_macro(name):

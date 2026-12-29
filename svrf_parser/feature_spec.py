@@ -38,7 +38,8 @@ def validation_features(program):
             if isinstance(node, ast.EncryptedBlock) and node.parse_status == "opaque":
                 opaque.setdefault(node.filename or program.filename, node)
             notice = SUPPORT_NOTICE_REGISTRY.get(entry.name)
-            if notice is not None and notice.emit_warning and notice.name not in notices:
+            if (notice is not None and notice.emit_warning and entry.support_level != "full"
+                    and notice.name not in notices):
                 notices[notice.name] = LimitedSupportMatch(notice, node)
             yield entry, node
 
@@ -58,7 +59,7 @@ def iter_limited_support_matches(program):
     seen = set()
     for entry, node in iter_program_profile_matches(program):
         notice = SUPPORT_NOTICE_REGISTRY.get(entry.name)
-        if notice is None or not notice.emit_warning or notice.name in seen:
+        if notice is None or not notice.emit_warning or entry.support_level == "full" or notice.name in seen:
             continue
         seen.add(notice.name)
         yield LimitedSupportMatch(notice=notice, node=node)

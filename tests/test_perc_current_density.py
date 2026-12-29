@@ -91,6 +91,30 @@ class PercCurrentDensityTests(CrossParserChecks):
         self.assertIsInstance(macro, ast.MacroCall)
         self.assertEqual((macro.kind, macro.source_text), ("CMACRO", call))
 
+    def test_constraint_program_in_macro(self):
+        program = "[\n constraint Limit\n Limit = sample(3) // keep this\n]"
+        definition = "DMACRO chooseLimit { " + program + " }"
+        use = LOCAL + " CMACRO chooseLimit"
+        for source in (DECL + use + "\n" + definition, DECL + definition + "\n" + use):
+            with self.subTest(source=source):
+                self.check(source)
+                tree, _ = self.trees(source)
+                macro, = (n for n in tree.statements if isinstance(n, ast.DMacro))
+                script, = macro.body
+                self.assertIsInstance(script, ast.TvfScript)
+                self.assertEqual((script.parse_status, script.content), ("opaque", program))
+                self.assertEqual((script.start_offset, script.end_offset),
+                                 (source.index("["), source.index("]") + 1))
+                self.assertIn(program, SvrfPrinter().emit(tree))
+
+    def test_constraint_program_does_not_absorb_an_expression(self):
+        source = "DMACRO other { [ constraint = 0 ] }"
+        tree, _ = self.trees(source)
+        self.assertIsInstance(tree.statements[0].body[0], ast.BinaryOp)
+        self.check(source, "semantic.reference.undefined", "constraint")
+        with self.assertRaises(ParseError):
+            parse("DMACRO bad { [ CONSTRAINT Limit Limit = sample() }", strict=True)
+
     def test_nonnegative_limits(self):
         for prefix in (DEFAULT, DECL + LOCAL):
             for value in ("0", "+5.25", "-.125", "(-3)", "-\n 2"):

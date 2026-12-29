@@ -153,6 +153,11 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
         return NO_UNIT_DISPATCH
 
     def _parse_statement(self, mode):
+        if mode == "macro" and self._at(TT.SYMBOL, "["):
+            head = self._next_non_newline_index(self.pos + 1)
+            if (self.tokens[head].type == TT.IDENT and self.tokens[head].value == "CONSTRAINT"
+                    and self._next_non_newline_token(head + 1).type == TT.IDENT):
+                return typed_directives.perc_current_density.program(self, self.pos)
         if mode == "top" and self._cur().type == TT.IDENT and self.tokens[self.pos+1].raw == ":":
             typed_directives.drc_rdb_select.reject_prefix(self)
         if mode in {"top", "rule", "macro"} and self._selections[0]:
@@ -548,6 +553,9 @@ class StatementParserMixin(StatementShapeParserMixin, DfmSpecParserMixin, Patter
             minimum = 1 if compact else 0 if incomplete else command.min_args
             continuation = precision and len(values) == 1 and (
                 token.type in {TT.NUMBER, TT.IDENT} or token.raw in {"$", "+", "-"})
+            if (head[0] == "RESISTANCE" and token.raw == "[" and values
+                    and not isinstance(values[-1], ast.OperationClause)):
+                continuation = True
             if layout_system and len(values) == 1 and token.type == TT.STRING:
                 continuation = type(values[0]) is str and values[0] in OPENACCESS_FORMATS
             if i != self.pos and not option and not continuation and not named and len(values) >= minimum:

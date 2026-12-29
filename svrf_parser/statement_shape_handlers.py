@@ -502,9 +502,23 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
                                or ((bool(arguments) if arity is None else len(arguments) >= arity)
                                    and self._led_binding_power() > 0)):
                     break
-                arguments.append(self._parse_macro_argument())
+                arguments.append(self._parse_cmacro_argument())
 
         return ast.MacroCall(kind=kind, name=name, arguments=arguments, **self._loc(start))
+
+    def _parse_cmacro_argument(self):
+        start = self.pos
+        arg = self._parse_macro_argument()
+        # A compact name +/- literal is one actual. A gap starts a separate signed input.
+        op = self._cur()
+        if (isinstance(arg, ast.LayerRef) and op.raw in {"+", "-"}
+                and self.tokens[self.pos-1].end_offset == op.offset
+                and self.tokens[self.pos+1].type == TT.NUMBER and op.end_offset == self.tokens[self.pos+1].offset):
+            self._advance()
+            right = self._parse_macro_argument()
+            expr = self._finish_node(ast.BinaryOp(op=op.raw, left=arg, right=right), start)
+            return self._finish_node(ast.MacroNumericArgument(expr), start)
+        return arg
 
     def _parse_macro_argument(self, *, group_checked=False):
         start = self.pos
@@ -522,7 +536,7 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
             t = self._advance()
             cls = ast.NumberLiteral if t.type == TT.NUMBER else ast.StringLiteral
             return self._finish_node(cls(value=t.value), start)
-        # Whitespace separates arguments. Only parentheses group infix arithmetic.
+        # Do not consume a following signed argument as infix arithmetic.
         return self._parse_expression(50, stop_tokens={")", ","}, stop_on_newline=True, context="scalar")
 
     def _parse_statement_shape_variable(self, shape):
@@ -596,6 +610,17 @@ class StatementShapeParserMixin(StatementBlockParserMixin):
 
     def _parse_statement_shape_directive(self, shape):
         del shape
+        if self._cur().value == "TITLE":
+            start = self._advance()
+            args = []
+            if not self._at_directive_boundary():
+                if self._cur().type not in {TT.STRING, TT.IDENT, TT.NUMBER}:
+                    self._field_error("Expected a title string")
+                # String constants can end at the physical line boundary.
+                args.append(self._parse_scalar_argument())
+                if not self._at_directive_boundary() and not self._field_starts_statement(self.pos):
+                    self._field_error("Expected exactly one title string")
+            return ast.Directive(["TITLE"], args, **self._loc(start))
         normalized = self._try_normalize_active_statement_clause_cst(
             "directive",
             validator=self._can_normalize_directive_clause_cst,

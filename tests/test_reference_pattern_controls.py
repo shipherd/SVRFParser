@@ -22,6 +22,8 @@ _COUNTS = {
     "SMOOTH": (2, 0),
 }
 _TITLES = {"DFM PATTERN " + key for key in _COUNTS}
+_PUZZLE = ('LibQ = DFM PATTERN IMPORT PMDB "LibQ"\n'
+           'OutQ = DFM PUZZLE ANALYZE UNMERGED LibQ BBOX_MARKER ')
 _HEAD = re.compile(r"^[ \t]*(?:\w+[ \t]*=[ \t]*)?(DFM\s+PATTERN\s+("
                    + "|".join(_COUNTS) + r"))\b", re.I | re.M)
 _STOP = re.compile(r"^[ \t]*(?:\w+[ \t]*[={]|\}|DFM\b)", re.I | re.M)
@@ -216,6 +218,14 @@ class ReferencePatternControls(_PatternChecks):
         op = "DFM PUZZLE ANALYZE"
         (_, (first, second, fragment)), = reference_pages(self.root, titles={op})
         self.assertNotIn(op, fragment.upper())
+        self.check(_PUZZLE + fragment)
+        tree, _ = self.trees(_PUZZLE + fragment)
+        windows, = tree.statements[-1].expression.modifiers[-1].arguments[0].items
+        rows = re.findall(r"<([^<>]+)>", fragment)
+        self.assertEqual(len(rows), 3)
+        for row, text in zip(windows.args, rows, strict=True):
+            self.assertEqual(row.kind, "WINDOW_ROW")
+            self.assertEqual([field.value for field in row.arguments], list(map(float, text.split())))
         window = re.compile(r"\bWINDOWS\s*\(\s*([\d.]+)\s*::\s*([\d.]+)\s*\)", re.I)
         for index, (src, count) in enumerate(((self.pages["DFM PATTERN FILTER"][0], 2),
                                              (first, 2), (second, 3))):
@@ -253,6 +263,27 @@ class ReferencePatternControls(_PatternChecks):
 
 
 class PatternControlSyntax(_PatternChecks):
+    def test_puzzle_window_forms(self):
+        for body in ("WINDOWS(9::0.85)", "WINDOWS(8::.7 DEFAULT::.2) CENTER(1)",
+                     "WINDOWS(5::.7) CORNERS(.8)", "WINDOWS(4::.5) CORNERS(1) CENTER(1)",
+                     "WINDOWS(<1 .5 1>\n<.6 .8 .3> <0 .1 .2>)"):
+            with self.subTest(body=body):
+                source = _PUZZLE + "TOLERANCE [" + body + "]"
+                self.trees(source)
+                self.check(source)
+
+    def test_puzzle_rejects_invalid_counts_and_shapes(self):
+        for body, site in (("WINDOWS(10::.8)", "10"), ("WINDOWS(0::.8)", "0"),
+                           ("WINDOWS(3.5::.8)", "3.5"), ("WINDOWS(9::.8) CENTER(1)", "9"),
+                           ("WINDOWS(6::.8) CORNERS(1)", "6"),
+                           ("WINDOWS(5::.8) CENTER(1) CORNERS(1)", "5"),
+                           ("WINDOWS(<1 1 1><1 1 1><1 1>)", ">"),
+                           ("WINDOWS(<1 1 1><1 1 1>)", ")"),
+                           ("WINDOWS(<1 1 1><1 1 1><1 1 1>) CENTER(1)", "CENTER"),
+                           ("WINDOWS(2::.9 DEFAULT::)", ")")):
+            with self.subTest(body=body):
+                self.check(_PUZZLE + "TOLERANCE [" + body + "]", "validation.parse_error", site)
+
     def test_alternative_forms(self):
         variants = {
             "ANALYZE": ("PATTERN_ALL Wire MaskLayer (MASK 0.1)",),

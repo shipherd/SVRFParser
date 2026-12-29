@@ -167,6 +167,43 @@ class DfmAssertTests(CrossParserChecks):
                        + before + "CMACRO CheckQ Rail " + actual)
                 self.check(src, code, actual)
 
+    def test_direct_macro_number_arguments(self):
+        prefix = (INPUTS + "DMACRO VerifyQ WireQ AmountQ { DFM ASSERT LAYERS [POLYGON] WireQ\n"
+                  "DFM ASSERT NUMBER [POSITIVE] AmountQ }\nVARIABLE BaseQ 4\n")
+        for actual, code in (("BaseQ-7", CODE + "number"), ("BaseQ-4", CODE + "number"),
+                             ("BaseQ-3", None), ("BaseQ+2", None), ("-7", CODE + "number"),
+                             ("(2 - 5)", CODE + "number"), ("(BaseQ - 7)", CODE + "number"), ("BaseQ", None)):
+            with self.subTest(actual=actual):
+                src = prefix + "CMACRO VerifyQ Rail " + actual
+                tree, _ = self.trees(src)
+                wire, amount = tree.statements[-1].arguments
+                self.assertEqual((wire.source_text, amount.source_text), ("Rail", actual))
+                self.assertEqual((amount.start_offset, amount.end_offset), (len(src)-len(actual), len(src)))
+                self.check(src, code, actual)
+        self.check(prefix + "CMACRO VerifyQ Rail (2 / 0)", "semantic.numeric.domain", "2 / 0")
+        self.check(prefix + "CMACRO VerifyQ Rail BaseQ -7", "semantic.macro.argument_count",
+                   "CMACRO VerifyQ Rail BaseQ -7")
+        ordinary = prefix + "DMACRO OtherQ AmountQ { COPY Rail }\nCMACRO OtherQ BaseQ-7"
+        self.check(ordinary, "semantic.macro.numeric_variable", "BaseQ")
+
+    def test_macro_number_whitespace_and_precision(self):
+        pair = ("DMACRO PairQ A B { DFM ASSERT NUMBER [NONZERO] A B }\n"
+                "VARIABLE BaseQ 4\nCMACRO PairQ BaseQ")
+        for gap in (" ", "\n", " /* gap */ "):
+            src = pair + gap + "-4"
+            tree, _ = self.trees(src)
+            self.assertEqual([arg.source_text for arg in tree.statements[-1].arguments], ["BaseQ", "-4"])
+            self.check(src)
+        for flag, field, code in (("GRID", "BaseQ-.125", None), ("GRID", "BaseQ-.1", CODE + "number"),
+                                  ("INTEGER", "1.00000000000000001", CODE + "number"),
+                                  ("INTEGER", "RoundedQ", CODE + "number"),
+                                  ("POSITIVE", "UnknownQ-7", None)):
+            src = ("DMACRO ValueQ N { DFM ASSERT NUMBER [" + flag + "] N }\nVARIABLE BaseQ 4\n"
+                   "VARIABLE RoundedQ 1.00000000000000001\nVARIABLE UnknownQ ENVIRONMENT\n"
+                   "CMACRO ValueQ " + field + "\nPRECISION 8")
+            self.trees(src)
+            self.check(src, code, field)
+
     def test_direct_macro_does_not_guess_a_branch_or_expand_a_body(self):
         head = "DMACRO CheckQ PinQ { DFM ASSERT LAYERS [NODAL] PinQ"
         call = "CMACRO CheckQ Rail"
