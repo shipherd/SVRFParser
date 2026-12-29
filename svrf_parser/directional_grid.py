@@ -132,7 +132,7 @@ def _rows(v, fields, seen, scope):
                 continue
             if value < 0 or (not i and value == 0):
                 v.error("semantic.directional_grid.distance", "Expected a positive initial distance or a nonnegative step", x)
-            elif v.database_units and off_database_grid(value, v.database_units.at(region)):
+            elif v.database_units and off_database_grid(value, v.database_units.at(region), x):
                 v.error("semantic.directional_grid.precision", "Distance must be integral in database units", x)
 
 

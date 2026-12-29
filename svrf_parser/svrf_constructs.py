@@ -5,6 +5,9 @@ from __future__ import annotations
 from . import ast
 
 
+# Deck statement base classes. The C table expands this contract with
+# issubclass(), matching isinstance() here without depending on enum order.
+# A TvfScript is a wrapper: only its body can supply evidence of SVRF.
 SVRF_NODE_TYPES = (
     ast.LayerDef,
     ast.LayerMap,

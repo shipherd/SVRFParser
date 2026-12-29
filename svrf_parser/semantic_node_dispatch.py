@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from . import ast, layout_cell_lists, layout_exceptions, layout_preservation, layout_windows, net_ratio, result_magnification, rule_groups
 from . import layer_map, layout_inputs, pin_reports, report_warnings, result_limits, result_reporting, results_database, rule_selection
 from . import device_layers, layout_edits, lvs_devices, lvs_reduce, typed_directives, text_controls, virtual_connect
@@ -178,7 +180,7 @@ def validate_semantic_node(validator, node, scope, pending):
     if isinstance(node, ast.TvfScript) and node.parse_status != "literal":
         # A bracketed PERC user program is data for CMACRO, not a TVF rule deck.
         if not (scope.macro_owner and node.content.startswith("[")):
-            validator.error("semantic.tvf.incomplete", "Cannot validate unevaluated TVF commands", node)
+            validator.error("semantic.tvf.incomplete", "Cannot validate unevaluated TVF commands", node._tail_site or node)
     if isinstance(node, (ast.EncryptedBlock, ast.TvfScript)):
         if node.body:
             validator._push_statement_tasks(pending, node.body, scope)
@@ -478,12 +480,17 @@ def validate_semantic_node(validator, node, scope, pending):
         return
 
     if isinstance(node, ast.VariableDef):
-        polygon_merge_state.remember(validator,node,scope)
-        remember_variable(validator, node, scope)
+        # A rule owns its layers, but VARIABLE belongs to the enclosing deck or DMACRO.
+        owner = scope
+        while owner.in_rule and owner.parent is not None:
+            owner = owner.parent
+        binding = owner if owner.branch_path == scope.branch_path else replace(owner, branch_path=scope.branch_path)
+        polygon_merge_state.remember(validator, node, binding)
+        remember_variable(validator, node, binding)
         for value in node.values:
             if not isinstance(value, ast.StringLiteral):
                 validator._validate_value(value, scope)
-        scope.define_variable(node.name)
+        owner.define_variable(node.name, scope.branch_path)
         return
 
     if isinstance(node, ast.Group):
@@ -939,13 +946,16 @@ def validate_semantic_node(validator, node, scope, pending):
                 [node.constraints, node.modifiers]
             ):
                 op_scope.define_placeholder(name)
-        validator._validate_value(node.operands, op_scope)
-        validator._validate_value(node.constraints, op_scope)
+        # Stack order preserves operands, then constraints, then modifiers.
+        values = []
         modifier_context = "scalar" if contract and contract.positive_scalar_groups else "generic"
-        for modifier in node.modifier_nodes:
+        for modifier in reversed(node.modifier_nodes):
             formula = isinstance(modifier.value, ast.BracketExpr) and (node.op in {"DENSITY", "DENSITY CONVOLVE"} or node.op in net_ratio.OPS)
             role = "measurement_value" if formula else modifier_context
-            validator._validate_value(modifier, op_scope, context=role)
+            values.append((modifier, role))
+        values.append((node.constraints, "generic"))
+        values.append((node.operands, "generic"))
+        pending.append(("values", (values, op_scope)))
         return
 
     if isinstance(node, ast.StringLiteral):

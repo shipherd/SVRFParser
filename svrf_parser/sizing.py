@@ -4,11 +4,12 @@ from copy import copy
 
 from . import ast, polygon_merge_state
 from .database_units import off_database_grid
-from .exceptions import ParseError
+from .exceptions import NestingLimitError, ParseError
 from .measurement_fields import argument, atom_end, head, keep_infix_line, phrase, scalar_end
 from .name_syntax import NAME_PART_TYPES
 from .numeric_expression import integral_operand
 from .offgrid import layer_lookup
+from .parser_steps import run_steps
 from .scalar_values import constant_number, scoped_lookup
 from .tokens import TokenType as T
 
@@ -64,7 +65,23 @@ def _bevel_count(p, i):
         raise
 
 
+def _layer_steps(p, op, label):
+    # Groups and unambiguous inline names can lead another nested operation.
+    # Leave wrapped names, field boundaries and recovery to the shared reader.
+    i = p._next_non_newline_index()
+    t = p.tokens[i]
+    if t.raw == "(" or (i == p.pos and t.type == T.IDENT and t.value not in _FIELDS
+                        and not p._field_definition(i)):
+        p.pos = i
+        return (yield p._expression_steps(50, context="layer"))
+    return argument(p, _FIELDS, op, label, layer=True)
+
+
 def parse_size(p, loc, left=None):
+    return run_steps(size_steps(p, loc, left))
+
+
+def size_steps(p, loc, left=None):
     layer, distance = left, None
     mods, seen, previous = [], set(), None
     while True:
@@ -72,7 +89,7 @@ def parse_size(p, loc, left=None):
         if not head(p, i, _FIELDS):
             if layer is not None:
                 break
-            layer = argument(p, _FIELDS, "SIZE", "an input layer", layer=True)
+            layer = yield from _layer_steps(p, "SIZE", "an input layer")
             previous = None
             continue
         key = p.tokens[i].value
@@ -99,7 +116,7 @@ def parse_size(p, loc, left=None):
         if key in {"INSIDE", "OUTSIDE"}:
             phrase(p, ("OF",), key)
             kind = key+" OF"
-            region = argument(p, _FIELDS, kind, "a restriction layer", layer=True)
+            region = yield from _layer_steps(p, kind, "a restriction layer")
             step = None
             if p._take_field_token(T.IDENT, "STEP"):
                 step = argument(p, _FIELDS, "SIZE STEP", "a step value", numeric=True)
@@ -153,6 +170,8 @@ def postfix_across_newline(p, left, i):
     probe.warnings, probe._macro_signatures = [], p._macro_signatures.copy()
     try:
         parse_size(probe, {}, left)
+    except NestingLimitError:
+        raise
     except ParseError:
         return False
     j = probe._next_non_newline_index()
@@ -200,7 +219,7 @@ def validate_size(v, node, scope):
             n = constant_number(m.step, lookup=lookup, on_error=v.error) if m.step is not None else None
             if n is not None and n<=0:
                 v.error("semantic.size.step", "SIZE STEP must be positive", m.step)
-            elif n is not None and off_database_grid(n, scale):
+            elif n is not None and off_database_grid(n, scale, m.step):
                 v.error("semantic.size.precision", "Distance must be integral in database units", m.step)
         elif isinstance(m, str) and m in {"OVERUNDER","UNDEROVER"}:
             mode = m
@@ -225,7 +244,7 @@ def validate_size(v, node, scope):
     n = constant_number(distance, lookup=lookup, on_error=v.error) if distance is not None else None
     if (mode or bevel) and n is not None and n<=0:
         v.error("semantic.size.distance", "This SIZE option requires a positive BY distance", distance)
-    elif n is not None and off_database_grid(n, scale):
+    elif n is not None and off_database_grid(n, scale, distance):
         v.error("semantic.size.precision", "Distance must be integral in database units", distance)
     if bevel and (angle or mode in {"OVERUNDER","UNDEROVER","OVERLAP ONLY"}):
         v.error("semantic.size.bevel_conflict", "SIZE BEVEL conflicts with the selected mode or MAXANGLE", bevel)

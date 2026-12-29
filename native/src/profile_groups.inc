@@ -1,0 +1,4 @@
+/* Generated from specification data; see tests/check_tables.py. */
+static const char *const dialects[] = {"CORE", "DFM", "DRC", "ERC", "LVS", "PEX", "TVF"};
+static const char *const families[] = {"attach", "builtin_language", "connectivity", "device_extraction", "dfm_operation", "directive_root", "encrypted_content", "gate_recognition", "group_definition", "include_control", "layer_definition", "layer_expression", "layer_mapping", "local_svrf", "macro_call", "macro_definition", "path_check", "pex_reporting", "preprocessor_control", "property_block", "region_definition", "results_database", "ret_operation", "rule_check", "spice_netlist_policy", "text_filter", "trace_property", "variable_definition"};
+static const char *const tags[] = {"embedded_language", "generic_semantics", "hidden_plaintext_definitions", "manual_exception", "ordered_options", "parse_generic"};

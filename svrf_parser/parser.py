@@ -9,13 +9,16 @@ from types import GeneratorType
 from . import ast, directional_grid
 from .expression_parser import ExpressionParserMixin
 from .operation_sites import index as operation_sites
-from .exceptions import LexerError, ParseError, SVRFParseError
-from .keywords import _DIRECTIVE_HEADS, _LAYER_BP
+from .exceptions import LexerError, NestingLimitError, ParseError, SVRFParseError
+from .keywords import _DIRECTIVE_HEADS
 from .lexer import Lexer
 from .modifiers import QuotedScalar
 from .operation_handlers import OperationParserMixin
 from .parser_cursor import ParserCursorMixin
-from .preprocessor_schema import CONDITIONAL_OPENERS, PREPROCESSOR_SCHEMA_REGISTRY, pragma_arguments
+from .parser_steps import run_steps
+from .preprocessor_schema import (
+    CONDITIONAL_OPENERS, ELSE_BOUNDARY, PREPROCESSOR_SCHEMA_REGISTRY, THEN_BOUNDARY, pragma_arguments,
+)
 from . import protected_payload
 from .segmenter import SegmenterConfig, StatementSegmenter
 from .statement_handlers import StatementParserMixin
@@ -93,38 +96,6 @@ _SEGMENTER_CONFIG = SegmenterConfig(
 )
 
 
-def _run_statement_steps(root):
-    """Drive nested statement sequences without consuming a Python frame per branch."""
-    stack = [root]
-    value = error = None
-    try:
-        while stack:
-            try:
-                if error is None:
-                    child = stack[-1].send(value)
-                else:
-                    try:
-                        child = stack[-1].throw(error)
-                    finally:
-                        error = None
-            except StopIteration as done:
-                stack.pop()
-                value = done.value
-            except ParseError as exc:
-                stack.pop()
-                if not stack:
-                    raise
-                # Let the owning statement apply its normal strict/recovery policy.
-                error = exc
-            else:
-                stack.append(child)
-                value = None
-        return value
-    finally:
-        for frame in reversed(stack):
-            frame.close()
-
-
 def _copy_statement_body(body):
     # Seed deepcopy from the leaves up so shared headers can own independent deep trees.
     memo = {}
@@ -163,7 +134,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
 
     def _parse_tvf_script(self):
         from .source_map import SourceFile
-        from .tvf import TvfLiterals
+        from .tvf import TvfLiterals, opaque_tcl_message
 
         script = self._advance()
         text = script.raw
@@ -202,21 +173,25 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         inner = type(self)(tokens, self.filename, text, self.strict)
         body = inner.parse().statements
         self.warnings.extend(inner.warnings)
+        wrapper = ast.TvfScript(content=text, body=body, parse_status=status, **self._loc(script))
         if tail is not None:
+            # The syntax warning marks one character; the entire suffix is unvalidated.
+            wrapper._tail_site = ast.AstNode(
+                line=tail.line, col=tail.col, end_line=script.end_line, end_col=script.end_col,
+                start_offset=end, end_offset=script.end_offset, filename=self.filename,
+                source_text=ast._span_text(text, end, len(text)),
+            )
             if kind == "unterminated":
                 self._warn("parser.tvf.unterminated_verbatim", "Unterminated braced tvf::VERBATIM argument", token=tail)
             else:
-                self._warn("parser.tvf.opaque_tcl", "Remaining TVF commands require Tcl evaluation", token=tail)
-        return ast.TvfScript(content=text, body=body, parse_status=status, **self._loc(script))
+                self._warn("parser.tvf.opaque_tcl", opaque_tcl_message(text, end), token=tail)
+        return wrapper
 
     def _starts_line_statement_at(self, idx):
         return self._segmenter.starts_line_statement_at(idx)
 
     def _next_non_newline_token(self, idx):
         return self._segmenter.next_non_newline_token(idx)
-
-    def _looks_like_same_line_top_directive_at(self, idx):
-        return self._segmenter.looks_like_same_line_top_directive_at(idx)
 
     def _starts_same_line_statement_at(self, idx, mode):
         return self._segmenter.starts_same_line_statement_at(idx, mode)
@@ -243,7 +218,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             block.body = _copy_statement_body(body) if i else body
 
     def _parse_sequence(self, mode, stop_symbols=None, stop_preprocessors=None):
-        statements, _ = _run_statement_steps(self._sequence_steps(mode, stop_symbols, stop_preprocessors))
+        statements, _ = run_steps(self._sequence_steps(mode, stop_symbols, stop_preprocessors))
         return statements
 
     def _sequence_steps(self, mode, stop_symbols=None, stop_preprocessors=None, enclosing_headers=None):
@@ -309,7 +284,23 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
                 else:
                     effect = self._dfm_spec_effect(stmt)
             except ParseError as exc:
-                if self.strict:
+                if isinstance(exc, NestingLimitError):
+                    raise
+                opening = None
+                if exc.recovery_end is None and exc.recovery_limit is None:
+                    opening = self._segmenter.unclosed_group(statement_cst)
+                if opening is not None:
+                    # A grouped operand may already have read into the next line.
+                    self.pos = min(self.pos, statement_cst.end)
+                    site = opening
+                    if (self.pos == statement_cst.end and statement_cst.head is not None
+                            and statement_cst.head.words == ("VARIABLE",)):
+                        site = self._cur()
+                    if site is not exc.token:
+                        exc = ParseError("Expected ) to close expression", site.line, site.col, site)
+                    if self.strict:
+                        raise exc from None
+                elif self.strict:
                     raise
                 if exc.recovery_end is not None:
                     statement_cst = self._segmenter.recovery_span(
@@ -658,17 +649,9 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         return merged or [""]
 
     def _parse_preprocessor(self, mode):
-        token = self._cur()
-        schema = PREPROCESSOR_SCHEMA_REGISTRY.match(token.value)
-        if schema is None:
-            return self._parse_preprocessor_directive()
+        schema = PREPROCESSOR_SCHEMA_REGISTRY.match(self._cur().value)
         handler = getattr(self, schema.parser_method)
         return handler(mode) if schema.name in {"conditional", "encrypted_block"} else handler()
-
-    def _consume_noop_preprocessor(self):
-        self._advance()
-        self._collect_line_text()
-        return None
 
     def _parse_define(self):
         start = self._expect(TT.PREPROCESSOR, "#DEFINE")
@@ -692,8 +675,18 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         return self._parse_include(preprocessor=True)
 
     def _parse_preprocessor_directive(self):
+        begin = self.pos
         start = self._expect(TT.PREPROCESSOR)
-        args = self._collect_line_arguments()
+        # A matching closer is consumed by its enclosing production, never here.
+        if PREPROCESSOR_SCHEMA_REGISTRY.match(start.value).name == "terminator":
+            message = "Unexpected preprocessor terminator"
+            self._warn("parser.preprocessor.unexpected_terminator", message, token=start)
+            while self._cur().type not in (TT.NEWLINE, TT.EOF):
+                self._advance()
+            return ast.ErrorNode(message=message, skipped_text=self._verbatim_tokens(begin, self.pos),
+                                 **self._loc(start))
+        self._warn("parser.preprocessor.unknown", "Unknown preprocessor directive", token=start)
+        args = self._collect_line_arguments(unknown_directive=True)
         return ast.Directive(keywords=[start.value], arguments=args, **self._loc(start))
 
     def _parse_pp_option(self):
@@ -725,7 +718,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         return start, name, value, negated
 
     def _parse_ifdef(self, mode):
-        control, _, headers = _run_statement_steps(self._ifdef_steps(mode))
+        control, _, headers = run_steps(self._ifdef_steps(mode))
         if headers:
             self._complete_property_headers(headers)
         return control
@@ -733,7 +726,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
     def _ifdef_steps(self, mode):
         start, name, value, negated = self._ifdef_header()
 
-        stops = {"#ELSE", "#ENDIF"}
+        stops = THEN_BOUNDARY
         headers = []
         then_effect = else_effect = None
         then_header, then_property = self._parse_ifdef_branch_header(mode, stops)
@@ -745,7 +738,7 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
         else_header = else_property = None
         if self._match(TT.PREPROCESSOR, "#ELSE"):
             self._collect_line_text()
-            stops = {"#ENDIF"}
+            stops = ELSE_BOUNDARY
             else_header, else_property = self._parse_ifdef_branch_header(mode, stops)
             if else_header is None and else_property is None:
                 else_body, else_effect = yield self._sequence_steps(mode, stop_preprocessors=stops, enclosing_headers=headers)
@@ -1215,9 +1208,15 @@ class Parser(ParserCursorMixin, StatementParserMixin, OperationParserMixin, Expr
             return "".join(parts).strip()
         return " ".join(parts).strip()
 
-    def _collect_line_arguments(self):
+    def _collect_line_arguments(self, *, unknown_directive=False):
         args = []
         while self._cur().type not in (TT.EOF, TT.NEWLINE):
+            if unknown_directive and self._at_symbol("(") and self._segmenter.closing_bracket(self.pos) is None:
+                # Do not let a missing operand consume the next statement's head.
+                statement = self._active_statement_cst()
+                if statement is not None and self.tokens[statement.end].type != TT.EOF:
+                    opening = self._cur()
+                    raise ParseError("Expected ) to close expression", opening.line, opening.col, opening)
             args.append(self._parse_scalar_argument())
         self._match(TT.NEWLINE)
         return args

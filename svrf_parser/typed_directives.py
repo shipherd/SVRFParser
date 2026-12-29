@@ -1,5 +1,6 @@
 """Typed statement families shared by parsing, normalization and validation."""
 
+from .configuration_index import ConfigurationIndex
 from . import (
     pex_fault_reports, pex_net_summary, pex_netlist_flags, pex_netlist_limits, pex_netlist_pairs, pex_point_report,
     drc_check_order, erc_paths, extraction_modes, layout_input_layers, pex_cap_parameters, pex_parallel_mos,
@@ -96,12 +97,18 @@ def _configuration_checks():
 
 
 CONFIGURATION_CHECKS = dict(_configuration_checks())
+# These checks read only directives with their own heads. Other checks may
+# depend on variables, opaque statements, or the order of unrelated settings.
+_HEAD_ONLY = frozenset({drc_measure_scale, drc_check_text, layout_preserve_case})
 
 
 def finish(validator, statements):
+    views = {}
+    if isinstance(statements, ConfigurationIndex):
+        views = statements.directive_views(_HEAD_ONLY & validator.typed_families)
     for module, check in CONFIGURATION_CHECKS.items():
         if module in validator.typed_families:
-            check(validator, statements)
+            check(validator, views.get(module, statements))
 
 
 def argument_roles(module, words, node):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from . import ast, dfm_analyze, dfm_fill, dfm_property, dfm_space, directional_grid, edge_selection, measurement_formula, net_ratio, offgrid, rectangle_enclosure
 from . import dfm_or_edge, dfm_partition, dfm_polygon_edits, dfm_shift
@@ -30,8 +31,14 @@ PROPERTY_EXPRESSION = "property_expression"
 RULE_BODY_OPERATION = "rule_body_operation"
 LITERAL_STRING = "literal_string"
 
-_SCALAR_CONTEXTS = frozenset({SCALAR_EXPRESSION, DIRECTIVE_ARGUMENT})
-_LAYER_CONTEXTS = frozenset({LAYER_EXPRESSION, PROPERTY_EXPRESSION, RULE_BODY_OPERATION})
+_NO_TAGS = frozenset()
+_LEAVES = (ast.LayerRef, ast.StringLiteral, ast.NumberLiteral)
+
+
+@lru_cache(maxsize=32)
+def _with_tag(tags, tag):
+    # Share immutable combinations of context labels, never the nodes themselves.
+    return tags.union((tag,))
 
 
 def binary_child_contexts(op, parent, scalar, layer):
@@ -54,7 +61,7 @@ def unary_child_context(op, parent, scalar, layer):
 class ExpressionContextAnnotations:
     """Context tags keyed by AST node identity."""
 
-    _tags_by_id: dict[int, set[str]] = field(default_factory=dict)
+    _tags_by_id: dict[int, frozenset[str]] = field(default_factory=dict)
     _prior_variables: set[str] = field(default_factory=set)
     scalar_bound_names: set[str] = field(default_factory=set)
     depth_names: set[str] = field(default_factory=set)
@@ -79,10 +86,13 @@ class ExpressionContextAnnotations:
 
     def add(self, node, tag):
         if isinstance(node, ast.AstNode):
-            self._tags_by_id.setdefault(id(node), set()).add(tag)
+            key = id(node)
+            tags = self._tags_by_id.get(key, _NO_TAGS)
+            if tag not in tags:
+                self._tags_by_id[key] = _with_tag(tags, tag)
 
     def get(self, node):
-        return frozenset(self._tags_by_id.get(id(node), ()))
+        return self._tags_by_id.get(id(node), _NO_TAGS)
 
     def semantic_context_for(self, node, fallback="generic"):
         tags = self.get(node)
@@ -92,13 +102,13 @@ class ExpressionContextAnnotations:
             return fallback
         if fallback != "generic":
             return fallback
-        if tags & _SCALAR_CONTEXTS:
+        if SCALAR_EXPRESSION in tags or DIRECTIVE_ARGUMENT in tags:
             return "scalar"
         if RULE_BODY_OPERATION in tags:
             return "rule_body_operation"
         if PROPERTY_EXPRESSION in tags:
             return "property_expression"
-        if tags & _LAYER_CONTEXTS:
+        if LAYER_EXPRESSION in tags:
             return "layer"
         return fallback
 
@@ -109,10 +119,16 @@ def annotate_expression_contexts(program):
     annotations = ExpressionContextAnnotations()
     pending = [("statement", stmt, "top") for stmt in reversed(getattr(program, "statements", ()))]
     visited = set()
+    # Each kind of name query may overlap many nested operations, but contributes
+    # to the same set for this invocation. A layer query cannot cover a scalar one.
+    fact_nodes = {"layer": set(), "scalar": set()}
 
     while pending:
         kind, node, context = pending.pop()
         if node is None:
+            continue
+        if kind == "value" and type(node) in _LEAVES and context not in ("measurement_value", "dfm_value"):
+            annotations.add(node, context)
             continue
         if isinstance(node, ast.MacroNumericArgument):
             annotations.has_macro_numbers = True
@@ -125,7 +141,7 @@ def annotate_expression_contexts(program):
             _push_statement_contexts(pending, annotations, node, context)
             continue
         if kind == "value":
-            _push_value_contexts(pending, annotations, node, context)
+            _push_value_contexts(pending, annotations, node, context, fact_nodes)
 
     annotations._prior_variables.clear()
     if annotations.grid_layer_names:
@@ -156,11 +172,7 @@ def _push_statement_contexts(pending, annotations, node, context):
         annotations._prior_variables.add(node.name.upper())
         if not node.environment and len(node.values) == 1:
             rhs = node.values[0]
-            if isinstance(rhs, ast.LayerRef):
-                annotations.scalar_bound_names.add(rhs.name.upper())
-            elif not isinstance(rhs, (ast.NumberLiteral, ast.StringLiteral)):
-                annotations.scalar_bound_names.update(leaf.name.upper() for leaf in rhs.walk()
-                                                     if isinstance(leaf, ast.LayerRef))
+            _track_names(annotations.scalar_bound_names, rhs)
         pending.append(("value", node.values, SCALAR_EXPRESSION))
         return
     if isinstance(node, ast.DfmSpec):
@@ -196,8 +208,7 @@ def _push_statement_contexts(pending, annotations, node, context):
                 if index > 0 and isinstance(argument, ast.LayerRef) and argument.name in {"BACKUP", "WRAP"}:
                     tag = LITERAL_STRING
                 elif isinstance(argument, ast.AstNode):
-                    annotations.scalar_bound_names.update(x.name.upper() for x in argument.walk()
-                                                          if isinstance(x, ast.LayerRef))
+                    _track_names(annotations.scalar_bound_names, argument)
             if (head in {"WINDOW", "STEP"} and index > 0 and index + 1 < len(node.arguments)
                     and isinstance(argument, ast.LayerRef) and argument.name == "SMOOTH"
                     and isinstance(node.arguments[index+1], ast.Constraint)):
@@ -243,11 +254,9 @@ def _push_statement_contexts(pending, annotations, node, context):
                           else typed_directives.argument_roles(family, words, node))
                 for role, item in fields:
                     if role == "scalar":
-                        for ref in item.walk():
-                            if isinstance(ref, ast.LayerRef):
-                                annotations.scalar_bound_names.add(ref.name.upper())
-                                if family in (typed_directives.layout_shapes, typed_directives.layout_coordinates):
-                                    annotations.depth_names.add(ref.name.upper())
+                        depth = family in (typed_directives.layout_shapes, typed_directives.layout_coordinates)
+                        _track_names(annotations.scalar_bound_names, item,
+                                     depth=annotations.depth_names if depth else None)
                     pending.append(("value", item, roles[role]))
             if node.property_block is not None:
                 pending.append(("statement", node.property_block, PROPERTY_EXPRESSION))
@@ -298,7 +307,7 @@ def _push_statement_contexts(pending, annotations, node, context):
                 elif words in layout_inputs.PATHS or words in layout_inputs.PRIMARIES or isinstance(f, ast.Include):
                     pending.append(("value", f, LITERAL_STRING))
             for _, value in layout_inputs.fields(node):
-                annotations.scalar_bound_names.update(x.name.upper() for x in value.walk() if isinstance(x, ast.LayerRef))
+                _track_names(annotations.scalar_bound_names, value)
                 pending.append(("value", value, SCALAR_EXPRESSION))
             return
         if words in rule_selection.HEADS:
@@ -318,7 +327,7 @@ def _push_statement_contexts(pending, annotations, node, context):
                 if isinstance(f, ast.ReportWarningLimit):
                     for x in (f.maximum, f.max_labels):
                         if x is not None:
-                            annotations.scalar_bound_names.update(n.name.upper() for n in x.walk() if isinstance(n, ast.LayerRef))
+                            _track_names(annotations.scalar_bound_names, x)
                             pending.append(("value", x, SCALAR_EXPRESSION))
                 else:
                     pending.append(("value", f.arguments, LITERAL_STRING))
@@ -329,7 +338,7 @@ def _push_statement_contexts(pending, annotations, node, context):
                 if isinstance(field, ast.GeometryOption):
                     annotations.add(field, DIRECTIVE_ARGUMENT)
                 else:
-                    annotations.scalar_bound_names.update(x.name.upper() for x in field.walk() if isinstance(x, ast.LayerRef))
+                    _track_names(annotations.scalar_bound_names, field)
                     pending.append(("value", field, SCALAR_EXPRESSION))
             return
         if words in results_database.HEADS or words in result_reporting.HEADS:
@@ -362,7 +371,7 @@ def _push_statement_contexts(pending, annotations, node, context):
                 for value in values:
                     scalar = id(value) in scalars
                     if scalar:
-                        annotations.scalar_bound_names.update(x.name.upper() for x in value.walk() if isinstance(x, ast.LayerRef))
+                        _track_names(annotations.scalar_bound_names, value)
                     pending.append(("value", value, SCALAR_EXPRESSION if scalar else LITERAL_STRING))
             return
         if tuple(node.keywords) in layout_preservation.HEADS:
@@ -389,10 +398,7 @@ def _push_statement_contexts(pending, annotations, node, context):
             roles = {"literal":LITERAL_STRING, "layer":LAYER_EXPRESSION, "scalar":SCALAR_EXPRESSION}
             for role, value in layout_windows.fields(node):
                 if role == "scalar":
-                    for x in value.walk():
-                        if isinstance(x, ast.LayerRef):
-                            annotations.scalar_bound_names.add(x.name.upper())
-                            annotations.depth_names.add(x.name.upper())
+                    _track_names(annotations.scalar_bound_names, value, depth=annotations.depth_names)
                 pending.append(("value",value,roles[role]))
             return
         if tuple(node.keywords) in CELL_LIST_HEADS:
@@ -407,11 +413,7 @@ def _push_statement_contexts(pending, annotations, node, context):
         scalar = tuple(node.keywords) in GEOMETRY_TOLERANCES or depth
         if scalar:
             for arg in node.arguments:
-                for leaf in arg.walk():
-                    if isinstance(leaf, ast.LayerRef):
-                        annotations.scalar_bound_names.add(leaf.name.upper())
-                        if depth:
-                            annotations.depth_names.add(leaf.name.upper())
+                _track_names(annotations.scalar_bound_names, arg, depth=annotations.depth_names if depth else None)
         pending.append(("value", node.arguments, SCALAR_EXPRESSION if scalar else DIRECTIVE_ARGUMENT))
         if node.property_block is not None:
             pending.append(("statement", node.property_block, PROPERTY_EXPRESSION))
@@ -468,14 +470,27 @@ def _push_statement_contexts(pending, annotations, node, context):
     _push_node_field_contexts(pending, node, context)
 
 
+def _track_names(names, root, *, strings=False, depth=None, seen=None):
+    if type(root) is ast.NumberLiteral:
+        return
+    nodes = (root,) if type(root) in _LEAVES else ast._walk_nodes(root, seen)
+    for leaf in nodes:
+        if isinstance(leaf, ast.LayerRef):
+            name = leaf.name.upper()
+        elif strings and isinstance(leaf, ast.StringLiteral):
+            name = leaf.value.upper()
+        else:
+            continue
+        names.add(name)
+        if depth is not None:
+            depth.add(name)
+
+
 def _track_scalar_names(annotations, scalar):
-    for leaf in scalar.walk():
-        if isinstance(leaf, (ast.LayerRef, ast.StringLiteral)):
-            name = leaf.name if isinstance(leaf, ast.LayerRef) else leaf.value
-            annotations.scalar_bound_names.add(name.upper())
+    _track_names(annotations.scalar_bound_names, scalar, strings=True)
 
 
-def _push_value_contexts(pending, annotations, value, context):
+def _push_value_contexts(pending, annotations, value, context, fact_nodes):
     if context == "measurement_value":
         annotations.add(value, SCALAR_EXPRESSION)
         fields = measurement_formula.formula_fields(value)
@@ -646,9 +661,7 @@ def _push_value_contexts(pending, annotations, value, context):
         if family := _FACT_FAMILIES.get(value.op):
             for role, x in family.fact_fields(value):
                 names = annotations.grid_layer_names if role == "layer" else annotations.scalar_bound_names
-                for leaf in x.walk():
-                    if isinstance(leaf,(ast.LayerRef,ast.StringLiteral)):
-                        names.add((leaf.name if isinstance(leaf,ast.LayerRef) else leaf.value).upper())
+                _track_names(names, x, strings=True, seen=fact_nodes[role])
         if value.op in {"DFM PITCH", "PUSH"}:
             for layer in value.operands:
                 if isinstance(layer, (ast.LayerRef, ast.StringLiteral)):

@@ -40,10 +40,11 @@
       ]
     },
     {
-      "name": "noop",
-      "parser_method": "_consume_noop_preprocessor",
+      "name": "terminator",
+      "parser_method": "_parse_preprocessor_directive",
       "tags": [
         "#ELSE",
+        "#ENDCRYPT",
         "#ENDIF"
       ]
     },

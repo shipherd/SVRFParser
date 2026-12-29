@@ -94,6 +94,7 @@
       ],
       "modes": [
         "top",
+        "rule",
         "macro"
       ],
       "name": "variable",

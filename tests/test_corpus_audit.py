@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -50,6 +50,45 @@ class _FakeAuditRoot:
 
 
 class CorpusAuditTests(unittest.TestCase):
+    def test_bad_arguments_do_not_echo_rejected_values(self):
+        private = "restricted\nname\x1b"
+        for args in (["--top-symbols", private], ["--unresolved-policy", private],
+                     ["--" + private], ["--show"], [private]):
+            with self.subTest(args=args), redirect_stderr(StringIO()) as errors:
+                with self.assertRaises(SystemExit) as raised:
+                    main(["restricted-root", *args])
+                self.assertEqual(2, raised.exception.code)
+                self.assertNotIn("restricted", errors.getvalue())
+                self.assertNotIn("\x1b", errors.getvalue())
+
+    def test_root_check_errors_are_redacted_or_escaped(self):
+        with patch.object(Path, "is_dir", side_effect=OSError("restricted\r\nname\x1b")):
+            with self.assertRaises(SystemExit) as redacted:
+                main(["root"])
+            with self.assertRaises(SystemExit) as detailed:
+                main(["root", "--show-private-details"])
+        self.assertNotIn("restricted", str(redacted.exception))
+        self.assertIn(r"restricted\r\nname\x1b", str(detailed.exception))
+
+    def test_manifest_globs_affect_resolution_not_deck_selection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "decks"
+            root.mkdir()
+            for name in ("deck.drc", "deck.15a", "deck"):
+                (root / name).write_text("X = COPY Other\n", encoding="utf-8")
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_text(
+                '{"rules":[{"file_globs":["*.drc"],"external_symbols":["Other"]}]}',
+                encoding="utf-8",
+            )
+            with redirect_stdout(StringIO()) as output:
+                rc = main([str(root), "--no-includes", "--no-classify-external", "--summary-only",
+                           "--unresolved-policy", "practical", "--symbol-manifest", str(manifest)])
+        self.assertEqual(0, rc)
+        self.assertIn("Python reference only", output.getvalue())
+        self.assertIn("files=3", output.getvalue())
+        self.assertIn("manifest_resolved=1, remaining=2", output.getvalue())
+
     def test_cli_isolated_file_audit(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -102,6 +141,10 @@ class CorpusAuditTests(unittest.TestCase):
         self.assertEqual(set(sample_names), selected)
 
     def test_classify_diagnostic_buckets(self):
+        self.assertEqual(
+            classify_diagnostic(Diagnostic(SEVERITY_ERROR, "validation.empty_input", "msg")),
+            "unsupported_or_non_svrf",
+        )
         self.assertEqual(
             classify_diagnostic(
                 Diagnostic(SEVERITY_WARNING, "parser.assignment.empty", "msg")

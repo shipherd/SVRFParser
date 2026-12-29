@@ -32,8 +32,13 @@ class SizingPrecision(CrossParserChecks):
         check_matrix(self, cases, strict=True)
 
     def test_real_fields_and_following_statements(self):
+        prefix = PREFIX + "X = SIZE M BY "
+        tail = " INSIDE OF M STEP .25 TRUNCATE .5 MAXANGLE 100.5"
+        # V2 checks DBU multiples as written, not verified Calibre rounding behavior.
         cases = [
-            (PREFIX + "X = SIZE M BY " + FRACTION + " INSIDE OF M STEP .25 TRUNCATE .5 MAXANGLE 100.5", []),
+            (prefix + FRACTION + tail,
+             [("semantic.size.precision", "error", len(prefix), len(prefix) + len(FRACTION))]),
+            (prefix + "1.00100000000000000" + tail, []),
             (PREFIX + "X = M SIZE BEVEL\n2 BY .5\nPRECISION 1000", []),
             (PREFIX + "X = SIZE M BY 1 BEVEL\n(2) OR M", []),
             (PREFIX + "VARIABLE Q::N 2\nX = SIZE M BY 1 BEVEL Q::\nN\nALLOW\n45", []),

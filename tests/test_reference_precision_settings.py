@@ -1,6 +1,7 @@
 """Check measurement and input precision against the optional local reference."""
 
 import os
+from fractions import Fraction
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -124,13 +125,26 @@ class ReferencePrecisionSettings(CrossParserChecks):
         layout = f"LAYOUT PRECISION {d} {2 * n}"
         literal = command.string[command.start():numerator.end()]
         named = "PRECISION ${SVRF_REF_DEN} $SVRF_REF_NUM"
+        decimal = str(n / d)
         variants = {
             "ratio": literal + "\n" + layout,
-            "decimal": f"PRECISION {n / d}\nLAYOUT PRECISION {2 * n / d}",
+            "decimal": f"PRECISION {decimal}\nLAYOUT PRECISION {2 * n / d}",
             "named": named + "\n" + layout,
         }
         with patch.dict(os.environ, {"SVRF_REF_DEN": str(d), "SVRF_REF_NUM": str(n)}):
             for form, src in variants.items():
                 with self.subTest(form=form):
                     self.settings(src, _RULE, _INPUT)
-                    self.check_grid(src, d / n)
+                    if form != "decimal":
+                        self.check_grid(src, d / n)
+                        continue
+                    # The generated decimal can differ from the manual's exact ratio.
+                    # V2 checks the actual scale and distance spellings.
+                    expected = []
+                    for name, distance in (("Whole", str(d / n)), ("Half", str((d / n) / 2))):
+                        src += f"\n{name} = SIZE 1 BY "
+                        start = len(src)
+                        src += distance
+                        if (Fraction(decimal) * Fraction(distance)).denominator != 1:
+                            expected.append(("semantic.size.precision", "error", start, len(src)))
+                    self.check_diagnostics(src, expected)

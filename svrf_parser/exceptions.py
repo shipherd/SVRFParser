@@ -28,5 +28,15 @@ class ParseError(SVRFError):
         super().__init__(f"L{line}:{col}: {message}")
 
 
+class NestingLimitError(ParseError):
+    """A fatal parser depth limit, not a recoverable syntax error."""
+
+    code = "parser.nesting_limit"
+    message = "Maximum nesting exceeded"
+
+    def __init__(self, token):
+        super().__init__(f"{self.code}: {self.message}", token.line, token.col, token)
+
+
 # Backward-compatible alias used by the package entrypoint.
 SVRFParseError = ParseError

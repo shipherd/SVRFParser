@@ -195,23 +195,5 @@ class OperationModifierParserMixin:
             break
         return "".join(parts)
 
-    def _parse_compact_modifier(self):
-        token = self._cur()
-        if token.type == TT.IDENT:
-            value = token.value
-            self._advance()
-            if self._match(TT.SYMBOL, "("):
-                inner = []
-                while not self._at(TT.EOF) and not self._at_symbol(")"):
-                    inner.append(str(self._advance().raw))
-                self._match(TT.SYMBOL, ")")
-                return f"{value}({''.join(inner).strip()})"
-            return value
-        if token.type == TT.STRING:
-            return self._advance().value
-        if token.type == TT.NUMBER:
-            return str(self._advance().raw)
-        return None
-
     def _parse_modifier_value(self):
         return self._parse_expression(35, context="modifier")

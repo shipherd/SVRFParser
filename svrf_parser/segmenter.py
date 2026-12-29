@@ -14,9 +14,10 @@ from .command_dictionary import OP_STARTS, STMT_STARTS, compact_field_part, matc
 from .expression_heads import TRIE as _EXPRESSION_HEADS
 from .keywords import _CONNECT_OPTIONS
 from .name_syntax import NAME_PART_TYPES as _NAME_PART_TYPES, name_from_span, name_part_value, scan_name_end, spelled_name
+from .preprocessor_schema import PREPROCESSOR_SCHEMA_REGISTRY
 from .statement_cst import PropertyBlockHeader, RuleCheckHeader, StatementCst, StatementHead
 from .statement_schema import STATEMENT_SCHEMA_REGISTRY
-from .tokens import Token, TokenType
+from .tokens import TokenType
 from .trace_property import extent as trace_extent
 from .rule_groups import extent as group_extent
 from . import device_layers, rule_selection
@@ -99,16 +100,53 @@ class StatementSegmenter:
         )
 
     def closing_bracket(self, opening):
+        """Index both expression delimiters; opaque bracket contents cannot close an outer group."""
         if self._bracket_pairs is None:
-            stack, pairs = [], {}
+            brackets, groups, pairs = [], [], {}
             for i, token in enumerate(self.tokens):
                 if token.type == TT.SYMBOL:
                     if token.raw == "[":
-                        stack.append(i)
-                    elif token.raw == "]" and stack:
-                        pairs[stack.pop()] = i
+                        brackets.append(i)
+                    elif token.raw == "]" and brackets:
+                        start = brackets.pop()
+                        pairs[start] = i
+                        while groups and groups[-1] > start:
+                            groups.pop()
+                    elif token.raw == "(":
+                        groups.append(i)
+                    elif token.raw == ")" and groups and (not brackets or groups[-1] > brackets[-1]):
+                        pairs[groups.pop()] = i
+                    elif token.raw == "}" and not brackets:
+                        groups.clear()
             self._bracket_pairs = pairs
         return self._bracket_pairs.get(opening)
+
+    def _group_recovery_boundary(self, idx, stop_symbols):
+        token = self.tokens[idx]
+        if token.type in {TT.PREPROCESSOR, TT.RULE_COMMENT} or token.raw in stop_symbols:
+            return True
+        return self.can_start_expression_token(token) and not self.boolean_rhs_at(idx)
+
+    def unclosed_group(self, statement):
+        """Only reinterpret expressions and VARIABLE values, never opaque fields or rule bodies."""
+        variable = statement.head is not None and statement.head.words == ("VARIABLE",)
+        if not variable and statement.parse_kind not in {"assignment", "expression_statement"}:
+            return None
+        if self._token_at(statement.end).type == TT.EOF:
+            return None
+        i, opening = statement.start, None
+        while i < statement.end:
+            token = self.tokens[i]
+            if token.raw in {"(", "["}:
+                close = self.closing_bracket(i)
+                if close is not None:
+                    i = close
+                elif token.raw == "[":
+                    return None  # The bracket parser owns its own recovery.
+                else:
+                    opening = token
+            i += 1
+        return opening
 
     def _token_at(self, idx):
         if 0 <= idx < self.length:
@@ -178,6 +216,13 @@ class StatementSegmenter:
         next_idx = self.next_non_newline_index(newline_idx + 1)
         if next_idx >= self.length:
             return False
+        op = self.previous_non_newline_index(newline_idx - 1)
+        if op > 0 and self.tokens[op].type == TT.IDENT and self.tokens[op].value in self.config.prefix_boolean_ops:
+            # Only an infix head: neither a prefix list nor a DFM OR command.
+            left = self.tokens[op - 1]
+            if (left.type in _NAME_PART_TYPES or left.raw in {")", "]"}) and not (
+                    left.type == TT.IDENT and left.value == "DFM"):
+                return self.boolean_rhs_at(next_idx)
         nxt = self.tokens[next_idx]
         if not self.can_start_expression_token(nxt):
             return False
@@ -188,6 +233,22 @@ class StatementSegmenter:
             hit = match_tokens(self.tokens, next_idx)
             return bool(hit and hit[0].route == "operation")
         return False
+
+    def boolean_rhs_at(self, idx, *, grouped=False):
+        """A pending infix owns a wrapped input, not an independent operation."""
+        token = self._token_at(idx)
+        if not self.can_start_expression_token(token):
+            return False
+        if not grouped and token.raw == "[":
+            head = self.next_non_newline_token(idx + 1)
+            return not (head and head.type == TT.IDENT and head.value == "PROPERTY")
+        if grouped or self._token_at(idx + 1).raw in {":", "::"}:
+            return not self.starts_assignment_at(idx) and not self.starts_rule_check_at(idx, "top")
+        if self.starts_line_statement_at(idx) or self.starts_operation_at(idx):
+            return False
+        # A numeric layer also supplies a prefix operation's input (COPY 1).
+        return not (token.type == TT.IDENT and token.value in self.config.expression_prefix_words
+                    and self._token_at(idx + 1).type == TT.NUMBER)
 
     def continues_indented_expression_across_newline(
         self,
@@ -352,6 +413,9 @@ class StatementSegmenter:
 
         if nxt.type == TT.SYMBOL and nxt.value in {"?", ":"}:
             return True
+        if (prev and prev.type == TT.IDENT and prev.value in self.config.prefix_boolean_ops
+                and self.can_start_expression_token(nxt)):
+            return self.continues_rhs_across_newline(newline_idx)
         if nxt.type == TT.SYMBOL and nxt.value in {"[", "("}:
             if nxt.value == "(" and prev_idx > 0 and prev.value == "NET" and self._token_at(prev_idx - 1).value == "BY":
                 return False
@@ -363,12 +427,6 @@ class StatementSegmenter:
                     prev.value in ({"?", ":", "="} | self.config.arithmetic_symbols)
                     or prev.value in self.config.comparison_symbols
                 )
-                and self.continues_rhs_across_newline(newline_idx)
-            ):
-                return True
-            if (
-                prev.type == TT.IDENT
-                and prev.value in self.config.prefix_boolean_ops
                 and self.continues_rhs_across_newline(newline_idx)
             ):
                 return True
@@ -751,6 +809,7 @@ class StatementSegmenter:
         leading_name = self.scan_name_end(start_idx) if head_kind == "expression" else None
         suppress_same_line_break = False
         paren_depth = 0
+        group_start = None
         bracket_depth = 0
         brace_depth = 0
 
@@ -759,6 +818,15 @@ class StatementSegmenter:
             depth_zero = paren_depth == 0 and bracket_depth == 0 and brace_depth == 0
             if token.type == TT.EOF:
                 break
+
+            if group_start is not None and not bracket_depth and not brace_depth:
+                if token.type == TT.NEWLINE or token.raw in stop_symbols:
+                    after = self.next_non_newline_index(idx)
+                    if self._group_recovery_boundary(after, stop_symbols):
+                        if self.closing_bracket(group_start) is None:
+                            idx = after
+                            break
+                        group_start = None  # The balanced group owns all its internal lines.
 
             if consumed and depth_zero:
                 if token.type == TT.NEWLINE:
@@ -812,6 +880,11 @@ class StatementSegmenter:
                 bare_fields = False
             if token.type == TT.SYMBOL:
                 if token.value == "(":
+                    if depth_zero and (head_kind in {"assignment", "expression"}
+                                       or head_kind in {"statement_head", "directive"} and head_value == "VARIABLE"
+                                       or head_kind == "preprocessor"
+                                       and PREPROCESSOR_SCHEMA_REGISTRY.match(head_value).name == "generic"):
+                        group_start = idx
                     paren_depth += 1
                 elif token.value == "[":
                     bracket_depth += 1
@@ -819,6 +892,8 @@ class StatementSegmenter:
                     brace_depth += 1
                 elif token.value == ")" and paren_depth > 0:
                     paren_depth -= 1
+                    if not paren_depth:
+                        group_start = None
                 elif token.value == "]" and bracket_depth > 0:
                     bracket_depth -= 1
                 elif token.value == "}" and brace_depth > 0:

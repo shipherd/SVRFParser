@@ -33,7 +33,7 @@ from .operation_modifier_handlers import OperationModifierParserMixin
 from .operation_normalizer import normalize_operation_parts
 from .operation_schema import CONNECTIVITY_DEPENDENCY, OPERATION_SCHEMA_REGISTRY
 from .rdb import RdbParserMixin
-from .sizing import parse_size
+from .sizing import size_steps
 from .rectangles import fill as rectangle_fill, rectangle
 from . import dfm_fill, dfm_random, dfm_space, rectangle_enclosure
 from .svrf_spec import PARSER_SPEC
@@ -106,7 +106,8 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                 key = self._parse_name(preserve_case=True)
                 args.append(self._finish_node(ast.DfmPropertyLabel(key), i))
             else:
-                args.append(self._parse_expression(stop_tokens={",", ")"}, stop_on_newline=False))
+                arg = yield self._expression_steps(stop_tokens={",", ")"}, stop_on_newline=False)
+                args.append(arg)
             self._skip_newlines()
         if data_reader and len(args) not in (2, 3):
             self._field_error("Expected a layer or pin, property name and optional pin")
@@ -131,7 +132,11 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
                 break
             if operands and self._cur().type == TT.IDENT and self._cur().value in self._segmenter.config.infix_words:
                 break
-            operands.append(self._parse_prefix_operand())
+            if self._current_token_is_spaced_operand_before_paren():
+                operand = self._parse_prefix_operand()
+            else:
+                operand = yield self._expression_steps(50)
+            operands.append(operand)
         return self._build_prefix_boolean_result(start, operands)
 
     def _prefix_boolean_allows_parenthesized_newlines(self):
@@ -298,7 +303,7 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
         if schema.parse_strategy == "rectangle":
             return rectangle(self, op_name, self._loc(start))
         if schema.parse_strategy == "size":
-            return parse_size(self, self._loc(start))
+            return size_steps(self, self._loc(start))
         if schema.parse_strategy == "directional_size":
             return directional_sizing.parse(self, self.pos-1)
         if schema.parse_strategy == "extents":
@@ -306,6 +311,8 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
         if schema.parse_strategy == "layout_extent":
             return layout_extents.parse(self, op_name, self._loc(start))
         if schema.parse_strategy == "transform":
+            if op_name == "SHIFT":
+                return transforms.shift_steps(self, self._loc(start))
             return transforms.parse(self, op_name, self._loc(start))
         if schema.parse_strategy == "dfm_select":
             return select_secondary(self, self._loc(start))
@@ -438,15 +445,15 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
     def _parse_ornet(self, start, op_name, schema, modifier_starters):
         del schema, modifier_starters
         self._consume_rhs_newlines()
-        operands = [self._parse_expression(50)]
+        left = yield self._expression_steps(50)
         self._consume_rhs_newlines()
-        operands.append(self._parse_expression(50, context="layer"))
+        right = yield self._expression_steps(50, context="layer")
         modifiers = []
         if self._match(TT.IDENT, "BY"):
             if not (self._at(TT.IDENT, "NET") or self._at(TT.IDENT, "SHAPE")):
                 self._expect(TT.IDENT, "NET", "ORNET BY requires NET or SHAPE")
             modifiers.append("BY " + self._advance().value)
-        return ast.DRCOp(op=op_name, operands=operands, modifiers=modifiers, **self._loc(start))
+        return ast.DRCOp(op=op_name, operands=[left, right], modifiers=modifiers, **self._loc(start))
 
     def _parse_device_layer_operation(self, start, op_name, schema, modifier_starters):
         return device_layers.parse(self, self._loc(start))
@@ -664,6 +671,16 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
             location=self._loc(start),
         )
 
+    def _allow_operation_suffix(self, words, i):
+        if self._field_definition(i):
+            return False
+        if self.tokens[i-1].type != TT.NEWLINE or words == ("DFM", "DV"):
+            return True
+        # These suffixes belong to DFM even when they can start a command.
+        if words == ("DFM",) and self.tokens[i].value in {"DP", "RET", "PROPERTY", "RDB"}:
+            return True
+        return not self._field_starts_statement(i)
+
     def _resolve_operation_schema(self, start_idx):
         if self.tokens[start_idx].value == "DFM" and self.tokens[start_idx+1].type == TT.NEWLINE:
             second = self._next_non_newline_index(start_idx+1)
@@ -675,6 +692,7 @@ class OperationParserMixin(OperationExpressionParserMixin, OperationModifierPars
             self.tokens,
             start_idx,
             self._segmenter.next_non_newline_index,
+            allow_suffix=self._allow_operation_suffix,
         )
         if schema.parse_strategy == "offgrid":
             i = self._next_non_newline_index(start_idx+1)

@@ -2,13 +2,16 @@
 
 import os
 import re
+from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 from math import isfinite, ulp
 
 from . import ast
 from .exceptions import ParseError
 from .measurement_fields import atom_end
 from .modifiers import QuotedScalar
-from .numeric_expression import BoundaryNumber, RoundedFraction, integral_literal
+from .numeric_expression import BoundaryNumber, RoundedFraction, integral_literal, literal_parts
 from .preprocessor_guards import compatible, configuration_rows, coverage
 from .scalar_values import scoped_lookup, variable_value
 from .semantic_symbols import ValidationScope
@@ -138,6 +141,43 @@ def precision_scale(args, known, lookup, *, environment):
     return scale if isfinite(scale) else 0
 
 
+@dataclass(frozen=True, slots=True)
+class _Scale:
+    value: float
+    ratio: Fraction | None
+    short_numerator: bool = field(default=False, compare=False)
+
+    def __hash__(self):
+        return hash(self.ratio if self.ratio is not None else self.value)
+
+    def __eq__(self, other):
+        if not isinstance(other, _Scale):
+            return NotImplemented
+        # Division of individually rounded fields can split equal ratios.
+        if self.ratio is None and other.ratio is None:
+            return self.value == other.value
+        return self.ratio == other.ratio
+
+
+_DEFAULT = _Scale(1000.0, Fraction(1000), True)
+
+
+def _source_scale(args, value):
+    if not isinstance(args, PrecisionArguments):
+        return _Scale(value, None)
+    values = []
+    for i in range(len(args)):
+        parts = literal_parts(args.field(i))
+        if parts is None or parts.coefficient is None:
+            return _Scale(value, None)
+        # Decimal parses these bounded digits independently of the process's
+        # integer-string limit and the active decimal arithmetic context.
+        values.append(Fraction(Decimal(parts.coefficient + "e" + str(parts.power))))
+    # The single field or the second field is the numerator.
+    short = len(parts.coefficient) + max(0, parts.power) <= 309
+    return _Scale(value, values[0] if len(values) == 1 else values[1] / values[0], short)
+
+
 class DatabaseUnits:
     """Use a scale only if every reachable configuration at the field agrees."""
 
@@ -165,9 +205,10 @@ class DatabaseUnits:
                 elif x == 0:
                     self._invalid.add(r)
                 else:
-                    self._possible.setdefault(x, set()).add(r)
+                    scale = _source_scale(n.arguments, x)
+                    self._possible.setdefault(scale, set()).add(r)
                     if certain:
-                        self._certain.setdefault(x, set()).add(r)
+                        self._certain.setdefault(scale, set()).add(r)
         self._uniform = self._resolve(root)
         self._cache = {root: self._uniform}
 
@@ -178,9 +219,12 @@ class DatabaseUnits:
         # A bad setting blocks the implicit default, not a fully covered valid scale.
         default = not any(compatible(r, query) for r in self._invalid)
         if not scales:
-            return 1000.0 if default else None
-        if len(scales) == 1 and (default and scales[0] == 1000 or coverage(self._certain.get(scales[0], ()), query) == 2):
-            return scales[0]
+            return _DEFAULT if default else None
+        if len(scales) == 1:
+            scale = scales[0]
+            same_default = scale.ratio == 1000 if scale.ratio is not None else scale.value == 1000
+            if default and same_default or coverage(self._certain.get(scale, ()), query) == 2:
+                return scale
         return None
 
     def at(self, region):
@@ -193,8 +237,23 @@ class DatabaseUnits:
         return self._cache[region]
 
 
-def off_database_grid(value, scale):
-    if scale is None or not isfinite(dbu := value * scale):
+def off_database_grid(value, scale, expr, actual=None):
+    if scale is None:
+        return False
+    if scale.ratio is not None and (parts := literal_parts(expr, actual)) is not None:
+        if parts.coefficient == "0":
+            return False
+        if scale.ratio == 1000:
+            return parts.power < -3
+        if parts.coefficient is not None:
+            distance = Fraction(Decimal(parts.coefficient + "e" + str(parts.power)))
+            return (distance * scale.ratio).denominator != 1
+        # A normalized coefficient lacks a 2 or a 5. Even before division,
+        # a numerator below 10**309 < 2**1027 cannot supply 1027 of either.
+        if parts.power <= -1027 and scale.short_numerator:
+            return True
+    # Computed operands retain the evaluator's binary64 rounding allowance.
+    if not isfinite(dbu := value * scale.value):
         return False
     if dbu == 0:
         return value != 0

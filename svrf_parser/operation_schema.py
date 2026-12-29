@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from .command_dictionary import match_tokens
 from .exceptions import ParseError
 from .name_syntax import scan_name_end
-from .svrf_spec import OPERATION_SCHEMA_SPEC, PARSER_SPEC
+from .svrf_spec import KEYWORD_SPEC, OPERATION_SCHEMA_SPEC, PARSER_SPEC
 from .tokens import TokenType
 
 TT = TokenType
@@ -98,9 +98,38 @@ class ResolvedOperationSchema:
     parenthesized_scalar_modifiers: bool
 
 
+def _compile_heads(schemas):
+    """Compile the operation trie used by resolve() and the native table emitter."""
+    root = {}
+    dynamic = {"DFM": "dfm", "RET": "ret"}
+    for schema in schemas:
+        words = schema.head_prefix
+        if not words or any(not w.isascii() or not w.isidentifier() or w != w.upper() for w in words):
+            raise ValueError(f"Invalid operation head: {words!r}")
+        if any(word in KEYWORD_SPEC.keyword_aliases for word in words):
+            raise ValueError(f"Operation head contains a noncanonical alias: {schema.name}")
+        if schema.family != dynamic.get(schema.name, "fixed"):
+            raise ValueError(f"Invalid operation family for {schema.name}: {schema.family}")
+        branch = root
+        for word in words:
+            branch = branch.setdefault(word, {})
+        if None in branch:
+            raise ValueError(f"Duplicate operation head: {' '.join(words)}")
+        if schema.name != " ".join(words):
+            raise ValueError(f"Operation name does not match head: {schema.name}")
+        branch[None] = schema
+    return root
+
+
 class OperationSchemaRegistry:
     def __init__(self, schemas, contracts=()):
-        self.contracts = {entry.name: entry for entry in contracts}
+        self.contracts = {}
+        for entry in contracts:
+            if entry.name in self.contracts:
+                raise ValueError(f"Duplicate operation contract: {entry.name}")
+            if entry.max_operands is not None and (entry.min_operands or 0) > entry.max_operands:
+                raise ValueError(f"Inconsistent operand bounds: {entry.name}")
+            self.contracts[entry.name] = entry
         self.schemas = tuple(
             sorted(
                 schemas,
@@ -108,10 +137,7 @@ class OperationSchemaRegistry:
                 reverse=True,
             )
         )
-        self._by_first_word = {}
-        for schema in self.schemas:
-            if schema.head_prefix:
-                self._by_first_word.setdefault(schema.head_prefix[0], []).append(schema)
+        self.heads = _compile_heads(self.schemas)
 
     def contract_for(self, name):
         return self.contracts.get(str(name).upper())
@@ -138,22 +164,6 @@ class OperationSchemaRegistry:
         return starters
 
     @staticmethod
-    def _match_prefix(tokens, start_idx, head_prefix, next_non_newline_index):
-        idx = start_idx
-        words = []
-        for offset, word in enumerate(head_prefix):
-            if idx >= len(tokens):
-                return None
-            token = tokens[idx]
-            if token.type != TT.IDENT or token.value != word:
-                return None
-            words.append(word)
-            idx += 1
-            if offset + 1 < len(head_prefix):
-                idx = next_non_newline_index(idx)
-        return idx, tuple(words)
-
-    @staticmethod
     def _resolved(schema, words, end_idx, **updates):
         return ResolvedOperationSchema(
             name=updates.get("name", schema.name),
@@ -175,21 +185,22 @@ class OperationSchemaRegistry:
             ),
         )
 
-    def _resolve_ret(self, schema, tokens, end_idx, words, next_non_newline_index):
-        idx = next_non_newline_index(end_idx)
-        if idx < len(tokens) and tokens[idx].type == TT.IDENT:
-            words = tuple(words) + (tokens[idx].value,)
-            return self._resolved(schema, words, idx + 1, name=" ".join(words))
-        return self._resolved(schema, words, end_idx, name=" ".join(words))
+    def _resolve_dynamic(self, schema, tokens, end_idx, next_non_newline_index, allow_suffix):
+        def suffix(words, i):
+            return (i < len(tokens) and tokens[i].type == TT.IDENT
+                    and (i + 1 == len(tokens) or tokens[i + 1].raw not in {":", "::"})
+                    and (allow_suffix is None or allow_suffix(words, i)))
 
-    def _resolve_dfm(self, schema, tokens, end_idx, words, next_non_newline_index):
+        words = schema.head_prefix
         idx = next_non_newline_index(end_idx)
-        if idx >= len(tokens) or tokens[idx].type != TT.IDENT:
-            return self._resolved(schema, words, end_idx, name=" ".join(words))
+        if not suffix(words, idx):
+            return self._resolved(schema, words, end_idx)
 
         second = tokens[idx].value
-        words = tuple(words) + (second,)
+        words += (second,)
         idx += 1
+        if schema.family == "ret":
+            return self._resolved(schema, words, idx, name=" ".join(words))
 
         updates = {}
         if second == "LEFDEF":
@@ -205,43 +216,38 @@ class OperationSchemaRegistry:
                 "parse_strategy": "dfm_rdb",
                 "parenthesized_scalar_modifiers": True,
             }
-        elif second == "DV":
+        elif second in {"DV", "DP", "RET"}:
+            if second == "DP":
+                updates = {"parenthesized_scalar_modifiers": True}
+            elif second == "RET":
+                updates = {"modifier_family": "ret"}
             j = next_non_newline_index(idx)
-            if j < len(tokens) and tokens[j].value in {"OVERRIDE", "ANALYZE", "INTERACT"}:
+            if suffix(words, j) and (second != "DV" or tokens[j].value in {"OVERRIDE", "ANALYZE", "INTERACT"}):
                 words += (tokens[j].value,)
                 idx = j + 1
-        elif second == "DP":
-            updates = {"parenthesized_scalar_modifiers": True}
-            third_idx = next_non_newline_index(idx)
-            if third_idx < len(tokens) and tokens[third_idx].type == TT.IDENT:
-                words = tuple(words) + (tokens[third_idx].value,)
-                idx = third_idx + 1
-        elif second == "RET":
-            updates = {"modifier_family": "ret"}
-            third_idx = next_non_newline_index(idx)
-            if third_idx < len(tokens) and tokens[third_idx].type == TT.IDENT:
-                words = tuple(words) + (tokens[third_idx].value,)
-                idx = third_idx + 1
 
         return self._resolved(schema, words, idx, name=" ".join(words), **updates)
 
-    def resolve(self, tokens, start_idx, next_non_newline_index):
+    def resolve(self, tokens, start_idx, next_non_newline_index, *, allow_suffix=None):
         token = tokens[start_idx]
-        if token.type == TT.IDENT:
-            candidates = self._by_first_word.get(token.value, ())
-        else:
-            candidates = ()
-        for schema in candidates:
-            matched = self._match_prefix(tokens, start_idx, schema.head_prefix, next_non_newline_index)
-            if matched is None:
-                continue
-            end_idx, words = matched
+        branch = self.heads
+        schema = None
+        idx = start_idx
+        # A partial longer head must not consume words after the last terminal.
+        while idx < len(tokens) and tokens[idx].type == TT.IDENT:
+            branch = branch.get(tokens[idx].value)
+            if branch is None:
+                break
+            if None in branch:
+                schema, end_idx = branch[None], idx + 1
+                if len(branch) == 1:
+                    break
+            idx = next_non_newline_index(idx + 1)
+        if schema is not None:
+            words = schema.head_prefix
             if schema.family == "fixed":
                 return self._resolved(schema, words, end_idx)
-            if schema.family == "ret":
-                return self._resolve_ret(schema, tokens, end_idx, words, next_non_newline_index)
-            if schema.family == "dfm":
-                return self._resolve_dfm(schema, tokens, end_idx, words, next_non_newline_index)
+            return self._resolve_dynamic(schema, tokens, end_idx, next_non_newline_index, allow_suffix)
         raw = token.value if token.type == TT.IDENT else str(token.raw)
         return ResolvedOperationSchema(
             name=raw,

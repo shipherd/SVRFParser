@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .svrf_spec import PREPROCESSOR_SCHEMA_SPEC
 from .tokens import TokenType
-
-CONDITIONAL_OPENERS = frozenset({"#IFDEF", "#IFNDEF", "#IFDEF_EXP"})
 
 
 def pragma_arguments(tokens):
@@ -32,50 +31,26 @@ class PreprocessorSchema:
     parser_method: str
 
     def matches(self, tag):
-        if self.tags:
-            return tag in self.tags
-        return True
+        return not self.tags or tag in self.tags
 
 
 class PreprocessorSchemaRegistry:
     def __init__(self, schemas):
-        self.schemas = tuple(
-            sorted(
-                schemas,
-                key=lambda schema: (1 if schema.tags else 0, len(schema.tags), schema.name),
-                reverse=True,
-            )
-        )
+        self.schemas = tuple(schemas)
+        self._fallback, = (s for s in self.schemas if not s.tags)
+        self._by_tag = {tag: s for s in self.schemas for tag in s.tags}
+        if len(self._by_tag) != sum(len(s.tags) for s in self.schemas):
+            raise ValueError("Preprocessor tags must have a single owner")
 
     def match(self, tag):
-        for schema in self.schemas:
-            if schema.matches(tag):
-                return schema
-        return None
+        return self._by_tag.get(tag, self._fallback)
 
 
-PREPROCESSOR_SCHEMAS = (
-    PreprocessorSchema("define", frozenset({"#DEFINE"}), "_parse_define"),
-    PreprocessorSchema("include", frozenset({"#INCLUDE"}), "_parse_pp_include"),
-    PreprocessorSchema("undefine", frozenset({"#UNDEFINE"}), "_parse_undefine"),
-    PreprocessorSchema("options", frozenset({"#PRAGMA", "#USING"}), "_parse_pp_option"),
-    PreprocessorSchema(
-        "conditional",
-        CONDITIONAL_OPENERS,
-        "_parse_ifdef_from_preprocessor",
-    ),
-    PreprocessorSchema(
-        "encrypted_block",
-        frozenset({"#ENCRYPT", "#DECRYPT"}),
-        "_parse_encrypted_block",
-    ),
-    PreprocessorSchema(
-        "noop",
-        frozenset({"#ELSE", "#ENDIF"}),
-        "_consume_noop_preprocessor",
-    ),
-    PreprocessorSchema("generic", frozenset(), "_parse_preprocessor_directive"),
+PREPROCESSOR_SCHEMAS = tuple(
+    PreprocessorSchema(entry.name, entry.tags, entry.parser_method)
+    for entry in PREPROCESSOR_SCHEMA_SPEC.entries
 )
-
-
 PREPROCESSOR_SCHEMA_REGISTRY = PreprocessorSchemaRegistry(PREPROCESSOR_SCHEMAS)
+CONDITIONAL_OPENERS = PREPROCESSOR_SCHEMA_REGISTRY.match("#IFDEF").tags
+THEN_BOUNDARY = frozenset({"#ELSE", "#ENDIF"})
+ELSE_BOUNDARY = frozenset({"#ENDIF"})

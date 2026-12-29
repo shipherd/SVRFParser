@@ -1,13 +1,28 @@
-"""Shared sample-corpus file selection helpers for project tooling."""
+"""Shared file selection and CLI helpers for the Python reference corpus tools."""
 
 from __future__ import annotations
 
+import argparse
+import os
 from pathlib import Path
 
 
 # Kept for compatibility with older callers. An empty set means corpus
 # selection is intentionally not suffix-limited.
 SUPPORTED_SAMPLE_SUFFIXES = frozenset()
+
+
+class CorpusArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse embeds rejected paths and values before privacy options are known.
+        super().error("Invalid arguments. Use --help for usage.")
+
+
+def escape_report_text(text):
+    """Keep terminal controls out of reports without changing printable paths."""
+    if text.isprintable():
+        return text
+    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
 
 
 def is_supported_sample_file(path):
@@ -29,8 +44,8 @@ def iter_sample_files(root):
     yield every regular file under it recursively, without filtering by suffix.
     """
 
-    if isinstance(root, (str, bytes)):
-        root = Path(root)
+    if isinstance(root, (str, bytes, os.PathLike)):
+        root = Path(os.fsdecode(root))
     if root.is_file():
         yield root
         return

@@ -1,4 +1,4 @@
-"""Test harness for SVRF parser - parses candidate SVRF files and reports results."""
+"""Parse candidate SVRF files with the Python reference parser only (not native)."""
 
 import os
 import sys
@@ -9,80 +9,54 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from svrf_parser import parse_file_with_diagnostics
-from sample_corpus import iter_sample_files
+from sample_corpus import CorpusArgumentParser, escape_report_text, iter_sample_files
 from report_privacy import ReportPrivacy
 from svrf_parser.svrf_constructs import count_svrf_constructs
 
 SAMPLES_DIR = None
 
 
-def _usage():
-    print("Usage: python test_samples.py <samples_dir_or_file> [single_file] "
-          "[--fail-on-warnings] [--show-private-details]")
-
-
 def _parse_cli_args(argv):
-    fail_on_warnings = False
-    show_private_details = False
-    positional = []
-    for arg in argv:
-        if arg == "--fail-on-warnings":
-            fail_on_warnings = True
-        elif arg == "--show-private-details":
-            show_private_details = True
-        elif arg.startswith("--"):
-            raise SystemExit("Unknown option.")
-        else:
-            positional.append(arg)
-
-    if not positional:
-        _usage()
-        raise SystemExit(1)
-
-    samples_dir = positional[0]
-    single_file = positional[1] if len(positional) > 1 else None
-    return samples_dir, single_file, fail_on_warnings, show_private_details
-
-
-def _get_samples_dir():
-    global SAMPLES_DIR
-    if SAMPLES_DIR:
-        return SAMPLES_DIR
-    if len(sys.argv) > 1:
-        SAMPLES_DIR = sys.argv[1]
-        return SAMPLES_DIR
-    _usage()
-    sys.exit(1)
+    parser = CorpusArgumentParser(prog="test_samples.py", description=__doc__, allow_abbrev=False)
+    parser.add_argument("samples_dir_or_file", help="File or directory to scan recursively, regardless of extension.")
+    parser.add_argument("single_file", nargs="?", help="Absolute file path or a path relative to the sample root.")
+    parser.add_argument("--fail-on-warnings", action="store_true", help="Fail on parser warnings.")
+    parser.add_argument("--show-private-details", action="store_true",
+                        help="Include source paths, diagnostics, and exception text in output.")
+    args = parser.parse_intermixed_args(argv)
+    if not args.samples_dir_or_file or args.single_file == "":
+        parser.error("Empty path.")
+    return args.samples_dir_or_file, args.single_file, args.fail_on_warnings, args.show_private_details
 
 
 def _resolve_target(root, single_file=None):
-    if not single_file:
-        return Path(root)
-    single_path = Path(single_file)
-    if single_path.is_absolute():
-        return single_path
-    rooted = Path(root) / single_path
-    return rooted if rooted.exists() else single_path
+    return Path(root) if single_file is None else Path(root) / single_file
 
 
 def find_sample_files(root):
     """Collect candidate SVRF files from a directory or direct file path."""
-    root_path = Path(root)
-    if root_path.is_file():
-        return [str(root_path)]
-    if not root_path.is_dir():
+    root_path = Path(os.fsdecode(root))
+    if not root_path.is_file() and not root_path.is_dir():
         print("No sample file or directory found at the requested location.")
         return []
     return [str(path) for path in iter_sample_files(root_path)]
 
 
 def run_tests(samples_dir=None, *, fail_on_warnings=False, show_private_details=False):
-    samples_dir = samples_dir or _get_samples_dir()
+    if samples_dir is None:
+        samples_dir = SAMPLES_DIR
+    if samples_dir is None:
+        root, single_file, fail, private = _parse_cli_args(sys.argv[1:])
+        samples_dir = _resolve_target(root, single_file)
+        fail_on_warnings = fail_on_warnings or fail
+        show_private_details = show_private_details or private
     privacy = ReportPrivacy(show_private_details=show_private_details)
     try:
+        if isinstance(samples_dir, bytes):
+            samples_dir = os.fsdecode(samples_dir)
         files = find_sample_files(samples_dir)
     except Exception as error:
-        print(f"Cannot select candidate files: {privacy.exception(error)}")
+        print(f"Cannot select candidate files: {escape_report_text(privacy.exception(error))}")
         return 1
 
     if not files:
@@ -94,11 +68,11 @@ def run_tests(samples_dir=None, *, fail_on_warnings=False, show_private_details=
     failed = 0
     results = []
 
-    print(f"Found {total} candidate files.\n")
+    print(f"Found {total} candidate files. Python reference only.\n")
     print("-" * 80)
 
     for path in files:
-        rel = privacy.path(path, root=samples_dir)
+        rel = escape_report_text(privacy.path(path, root=samples_dir))
         size_str = "size unknown"
         try:
             size = os.path.getsize(path)
@@ -121,14 +95,14 @@ def run_tests(samples_dir=None, *, fail_on_warnings=False, show_private_details=
             if warning_failure:
                 print(f"        Parser warnings: {n_warnings}")
                 for warning in warnings[:3]:
-                    print(f"        {privacy.diagnostic(warning)}")
+                    print(f"        {escape_report_text(privacy.diagnostic(warning))}")
                 failed += 1
                 results.append(('FAIL', rel, f"{n_warnings} parser warnings"))
                 continue
             passed += 1
             results.append(('PASS', rel, None))
         except Exception as e:
-            err_msg = privacy.exception(e)
+            err_msg = escape_report_text(privacy.exception(e))
             if len(err_msg) > 120:
                 err_msg = err_msg[:120] + "..."
             print(f"  FAIL  {rel} ({size_str})")
@@ -149,7 +123,4 @@ def run_tests(samples_dir=None, *, fail_on_warnings=False, show_private_details=
 
 
 if __name__ == '__main__':
-    samples_dir, single_file, fail_on_warnings, show_private_details = _parse_cli_args(sys.argv[1:])
-    SAMPLES_DIR = str(_resolve_target(samples_dir, single_file))
-    sys.exit(run_tests(SAMPLES_DIR, fail_on_warnings=fail_on_warnings,
-                       show_private_details=show_private_details))
+    sys.exit(run_tests())

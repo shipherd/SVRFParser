@@ -60,17 +60,33 @@ def _iter_slot_names(cls):
     return _slot_names_for(cls)
 
 
-def _iter_direct_child_nodes(value):
-    if isinstance(value, AstNode):
-        yield value
-        return
-    if isinstance(value, list):
-        for item in value:
-            yield from _iter_direct_child_nodes(item)
-        return
-    if isinstance(value, tuple):
-        for item in value:
-            yield from _iter_direct_child_nodes(item)
+@lru_cache(maxsize=None)
+def _walk_slots(cls):
+    return tuple(slot for slot in reversed(_iter_slot_names(cls)) if slot not in _POSITION_FIELDS)
+
+
+def _walk_nodes(root, seen=None):
+    """Preorder walk. A shared seen set can prune overlapping subtree queries."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, AstNode):
+            if isinstance(node, (list, tuple)):
+                stack.extend(reversed(node))
+            continue
+        if seen is not None:
+            key = id(node)
+            if key in seen:
+                continue
+            seen.add(key)
+        yield node
+        if type(node).iter_fields is AstNode.iter_fields:
+            for slot in _walk_slots(type(node)):
+                stack.append(getattr(node, slot, None))
+        else:
+            # Extension nodes may compute their fields in an instance-specific order.
+            for _, child in reversed(list(node.iter_fields(include_position=False))):
+                stack.append(child)
 
 
 def _field_pairs(left, right, include_position):
@@ -216,14 +232,7 @@ class AstNode:
         return True
 
     def walk(self):
-        stack = [self]
-        while stack:
-            node = stack.pop()
-            yield node
-            children = []
-            for _, value in node.iter_fields(include_position=False):
-                children.extend(_iter_direct_child_nodes(value))
-            stack.extend(reversed(children))
+        return _walk_nodes(self)
 
     def __repr__(self):
         fields = []
@@ -310,13 +319,14 @@ class Include(AstNode):
 
 
 class TvfScript(AstNode):
-    __slots__ = ("content", "body", "parse_status")
+    __slots__ = ("content", "body", "parse_status", "_tail_site")
 
     def __init__(self, content="", body=None, parse_status="literal", **kw):
         super().__init__(**kw)
         self.content = content
         self.body = [] if body is None else body
         self.parse_status = parse_status
+        self._tail_site = None
 
 
 class EncryptedBlock(AstNode):

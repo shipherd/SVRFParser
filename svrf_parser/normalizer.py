@@ -269,16 +269,6 @@ def _normalize_simple_rule_body(clauses):
     return []
 
 
-def _normalize_clause_values(clause):
-    if isinstance(clause, ScalarClause):
-        return [_value_to_ast(value) for value in clause.values]
-    if isinstance(clause, (OperandClause, ModifierClause, OpaqueEmbeddedLanguageChunk)):
-        return [str(value) for value in clause.values]
-    if isinstance(clause, DelimitedGroupClause):
-        return [str(clause.open_symbol), str(clause.close_symbol or "")]
-    return []
-
-
 def _normalize_directive_clause_values(clause):
     if isinstance(clause, ScalarClause):
         return list(clause.values)

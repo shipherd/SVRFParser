@@ -118,7 +118,20 @@ def parse_and(p, left, head, stop_tokens, stop_on_newline):
             value = p._parse_expression(35, stop_tokens, stop_on_newline, context="scalar")
             counts.append(p._finish_node(ast.Constraint(op=t.value, value=value), i))
             continue
-        if not p._can_start_expression_token(t) or seg.starts_assignment_at(i) or seg.starts_rule_check_at(i, "top"):
+        if i != p.pos:
+            need_rhs = left is not None and len(args) == 1 and not counts
+            if need_rhs and p.pos == head + 1:
+                if not seg.boolean_rhs_at(i, grouped=not stop_on_newline):
+                    break
+            elif not p._can_start_expression_token(t) or seg.starts_line_statement_at(i) or seg.starts_operation_at(i):
+                break
+            if i > head and args and not need_rhs:
+                after = atom_end(p, i) if t.raw == "(" else seg.scan_name_end(i)
+                if len(args) >= 2 or (after is not None and seg.infix_after_input(after) and not mode_at(p, after)[0]):
+                    break
+                if not modes and (after is None or not mode_at(p, after)[0]) and t.col <= indent:
+                    break
+        elif not p._can_start_expression_token(t) or seg.starts_assignment_at(i) or seg.starts_rule_check_at(i, "top"):
             break
         if t.type == TT.IDENT and t.value in INFIX and (args or i > head):
             break
@@ -128,15 +141,6 @@ def parse_and(p, left, head, stop_tokens, stop_on_newline):
                     and (not start or p.tokens[start-1].type == TT.NEWLINE or p.tokens[start-1].raw == "{"))
             if (len(args) >= 2 or counts or bare) and standalone_inputs(p, i+1, 1):
                 break
-        if i != p.pos:
-            if seg.starts_line_statement_at(i) or seg.starts_operation_at(i):
-                break
-            if i > head and args:
-                after = atom_end(p, i) if t.raw == "(" else seg.scan_name_end(i)
-                if len(args) >= 2 or (after is not None and seg.infix_after_input(after) and not mode_at(p, after)[0]):
-                    break
-                if not modes and (after is None or not mode_at(p, after)[0]) and t.col <= indent:
-                    break
         p.pos = i
         # The infix right operand may contain a higher-precedence geometry operation.
         bp = 20 if left is not None and i > head else 50

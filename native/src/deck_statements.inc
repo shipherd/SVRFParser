@@ -1,0 +1,26 @@
+/* Generated from specification data; see tests/check_tables.py. */
+    case N_Attach:
+    case N_Connect:
+    case N_DMacro:
+    case N_Define:
+    case N_Device:
+    case N_DfmClause:
+    case N_DfmFormulaChoice:
+    case N_DfmSpec:
+    case N_Directive:
+    case N_EncryptedBlock:
+    case N_GridDirectionChoice:
+    case N_Group:
+    case N_IfDef:
+    case N_IfDefExp:
+    case N_Include:
+    case N_LayerAssignment:
+    case N_LayerDef:
+    case N_LayerMap:
+    case N_LocalSvrf:
+    case N_MacroCall:
+    case N_PercLoad:
+    case N_PexThickness:
+    case N_RuleCheckBlock:
+    case N_TraceProperty:
+    case N_VariableDef:

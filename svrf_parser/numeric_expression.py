@@ -3,6 +3,7 @@
 import math
 import operator
 from decimal import Decimal
+from typing import NamedTuple
 
 from . import ast
 from .tokens import OutOfRangeReal
@@ -31,6 +32,61 @@ def _literal(node):
         return x if math.isfinite(x) else None
     except (OverflowError, ValueError):
         return None
+
+
+class DecimalParts(NamedTuple):
+    """Unsigned coefficient times 10**power, with no trailing coefficient zeros."""
+    coefficient: str | None
+    power: int
+
+
+def literal_parts(value, actual=None):
+    """Inspect the source, never the formatted float or the result of arithmetic."""
+    while isinstance(value, ast.UnaryOp) and value.op in {"+", "-"}:
+        value = value.operand
+    if isinstance(value, ast.LayerRef) and actual is not None:
+        return literal_parts(actual.expression if isinstance(actual, ast.MacroNumericArgument) else actual)
+    if not isinstance(value, ast.NumberLiteral) or _literal(value) is None:
+        return None
+    if isinstance(value.value, int):
+        text = str(abs(value.value))
+    else:
+        text = value._number_text
+        if not text or float(text) != abs(value.value):
+            return None  # Constructed or edited AST.
+    if not value.value:
+        return DecimalParts("0", 0)
+    end = text.find("e")
+    if end < 0:
+        end = text.find("E")
+    exponent = 0
+    if end < 0:
+        end = len(text)
+    else:
+        i = end + 1
+        negative = text[i] == "-"
+        i += text[i] in "+-"
+        while i < len(text):
+            exponent = 10 * exponent + int(text[i])
+            if exponent > len(text) + 4096:
+                break
+            i += 1
+        if negative:
+            exponent = -exponent
+    point = text.find(".", 0, end)
+    if point >= 0:
+        exponent -= end - point - 1
+    start = 0
+    while text[start] in "0.+-":
+        start += 1
+    while text[end - 1] in "0.":
+        end -= 1
+        exponent += text[end] != "."
+    # Very long spellings can still be checked for integrality without
+    # materializing the coefficient. Keep this limit in sync with native.
+    digits = end - start - (start <= point < end)
+    coefficient = text[start:end].replace(".", "") if digits <= 1536 else None
+    return DecimalParts(coefficient, exponent)
 
 
 def literal_decimal(value):
@@ -105,9 +161,8 @@ def integral_literal(value):
         return True
     if not value.value.is_integer():
         return False
-    # A decimal fraction can round to an integer in binary64.
-    exact = literal_decimal(value)
-    return exact is None or exact == exact.to_integral_value()
+    exact = literal_parts(value)
+    return exact is None or exact.power >= 0
 
 
 def valid_layer_literal(layer):

@@ -1,8 +1,7 @@
-"""Audit an SVRF sample corpus and bucket residual diagnostics."""
+"""Audit all candidate files with the Python reference validator only (not native)."""
 
 from __future__ import annotations
 
-import argparse
 import os
 from collections import Counter
 from dataclasses import dataclass
@@ -11,7 +10,7 @@ from pathlib import Path
 
 from svrf_parser import validate_svrf_file
 from svrf_parser.diagnostic_postprocess import undefined_symbol_name
-from sample_corpus import iter_sample_files
+from sample_corpus import CorpusArgumentParser, escape_report_text, iter_sample_files
 from report_privacy import ReportPrivacy
 from svrf_parser.unresolved_policy import load_symbol_manifest
 
@@ -50,6 +49,7 @@ def classify_diagnostic(diagnostic):
     if code in {"validation.support.limited_feature", "validation.support.opaque_content"}:
         return "limited_support_feature"
     if code in {
+        "validation.empty_input",
         "validation.no_statements",
         "validation.no_svrf_constructs",
         "validation.low_svrf_ratio",
@@ -123,7 +123,6 @@ def audit_path(path, *, unresolved_policy="strict", symbol_manifest=None, run_di
 
 def audit_corpus(root, *, unresolved_policy="strict", symbol_manifest=None, run_directory=None,
                  follow_includes=True, classify_external=True):
-    files = list(iter_sample_files(Path(root)))
     return [
         audit_path(
             path,
@@ -132,7 +131,7 @@ def audit_corpus(root, *, unresolved_policy="strict", symbol_manifest=None, run_
             run_directory=run_directory,
             follow_includes=follow_includes, classify_external=classify_external,
         )
-        for path in files
+        for path in iter_sample_files(root)
     ]
 
 
@@ -140,7 +139,7 @@ def _format_counter(counter_dict, *, top=None):
     items = sorted(counter_dict.items(), key=lambda item: (-item[1], item[0]))
     if top is not None:
         items = items[:top]
-    return ", ".join(f"{key}={value}" for key, value in items) if items else "none"
+    return ", ".join(f"{escape_report_text(key)}={value}" for key, value in items) if items else "none"
 
 
 def has_audit_failures(summaries):
@@ -198,7 +197,7 @@ def _print_summary(summaries, *, top_symbols=10, include_files=True, privacy=Non
         return
 
     for summary in summaries:
-        print(privacy.path(summary.path))
+        print(escape_report_text(privacy.path(summary.path)))
         print(
             f"  valid={summary.valid} errors={summary.error_count} warnings={summary.warning_count}"
         )
@@ -223,12 +222,12 @@ def _print_summary(summaries, *, top_symbols=10, include_files=True, privacy=Non
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CorpusArgumentParser(prog="audit_sample_corpus.py", description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "root",
         nargs="?",
         default=os.environ.get("SVRF_SAMPLES_DIR", ""),
-        help="Sample corpus directory or file. Defaults to SVRF_SAMPLES_DIR.",
+        help="File or directory to scan recursively, regardless of extension. Defaults to SVRF_SAMPLES_DIR.",
     )
     parser.add_argument(
         "--top-symbols",
@@ -275,11 +274,10 @@ def main(argv=None):
     if not args.root:
         raise SystemExit("Sample root not provided and SVRF_SAMPLES_DIR is not set.")
 
-    root = Path(args.root)
-    if not root.exists() or not (root.is_dir() or root.is_file()):
-        raise SystemExit("Sample root does not exist or is not a file/directory.")
-
     try:
+        root = Path(args.root)
+        if not (root.is_dir() or root.is_file()):
+            raise SystemExit("Sample root does not exist or is not a file/directory.")
         symbol_manifest = load_symbol_manifest(args.symbol_manifest) if args.symbol_manifest else None
         summaries = audit_corpus(
             root,
@@ -289,9 +287,11 @@ def main(argv=None):
             follow_includes=not args.no_includes, classify_external=not args.no_classify_external,
         )
     except Exception as error:
-        raise SystemExit(f"Cannot audit the requested input: {privacy.exception(error)}") from None
+        detail = escape_report_text(privacy.exception(error))
+        raise SystemExit(f"Cannot audit the requested input: {detail}") from None
     if not summaries:
         raise SystemExit("No candidate files found at the requested location.")
+    print("SVRF audit: Python reference only.")
     _print_summary(
         summaries,
         top_symbols=max(args.top_symbols, 1),

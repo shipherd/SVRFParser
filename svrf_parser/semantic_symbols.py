@@ -10,7 +10,7 @@ from .diagnostics import Diagnostic, SEVERITY_ERROR, SEVERITY_WARNING
 from .keywords import _DIRECTIVE_HEADS, _DRC_MODIFIERS, _SVRF_KEYWORDS
 from .macro_layers import MacroLayers
 from .name_syntax import ascii_name_key
-from .preprocessor_guards import GuardIndex, compatible, control_key, coverage, source_presence
+from .preprocessor_guards import GuardIndex, compatible, control_key, coverage, guaranteed, source_presence
 from .symbol_availability import Availability, guarded_availability
 
 _SCOPE_KINDS = ("layers", "variables", "macros", "groups", "rules", "preprocessor", "pattern_maps")
@@ -109,20 +109,6 @@ def _coerce_argument_text(argument):
     if isinstance(argument, str):
         return argument
     return None
-
-
-def _coerce_argument_number(argument):
-    if isinstance(argument, ast.NumberLiteral):
-        return argument.value
-    if isinstance(argument, (int, float)):
-        return argument
-    text = _coerce_argument_text(argument)
-    if text is None:
-        return None
-    try:
-        return float(text)
-    except (TypeError, ValueError):
-        return None
 
 
 def _normalized_directive_tail(node, prefix_len):
@@ -316,9 +302,16 @@ class ValidationScope:
         if name:
             self.layers.add(_normalized_scope_name(name))
 
-    def define_variable(self, name):
-        if name:
-            self.variables.add(_normalized_scope_name(name))
+    def define_variable(self, name, path=None):
+        if not name:
+            return
+        key = _normalized_scope_name(name)
+        if path is None or path == self.branch_path:
+            self.variables.add(key)
+        else:
+            # A declaration inside a guarded rule body retains the inner guard.
+            self.conditional.setdefault("variables", set()).add(key)
+            self.conditional_paths.setdefault(("variables", key), set()).add(path)
 
     def define_macro(self, name):
         if name:
@@ -628,6 +621,15 @@ def build_symbol_table(statements, filename="<input>", strict=False):
         elif kind == "variable":
             bucket = table.variables
             conditional_bucket = table.conditional_variables
+            prior = table.definition_paths.get(("variables", name))
+            if prior and (branch_path or name not in bucket):
+                # Preserve partial guarded overrides. Diagnose repeats in the
+                # same configuration or after an exhaustive set of alternatives.
+                query = table.guards.resolve(branch_path)
+                owners = (table.guards.resolve(path) for path in prior)
+                if coverage((r for r in owners if guaranteed(query, r)), query) == 2:
+                    diagnostics.append(_node_diagnostic(SEVERITY_ERROR, "semantic.duplicate_variable",
+                                                       f"Duplicate variable definition for {name}", stmt, stmt_filename))
         elif kind == "macro":
             bucket = table.macros
             conditional_bucket = table.conditional_macros
@@ -669,13 +671,15 @@ def build_symbol_table(statements, filename="<input>", strict=False):
     def visit_statements(stream, default_filename):
         pending = []
 
-        def push_stream(items, item_filename, branch_path):
+        def push_stream(items, item_filename, branch_path, in_rule=False):
             for entry in reversed(list(items)):
-                pending.append((entry, item_filename, branch_path))
+                if in_rule and not isinstance(entry, (ast.VariableDef, ast.IfDef, ast.EncryptedBlock, ast.TvfScript)):
+                    continue
+                pending.append((entry, item_filename, branch_path, in_rule))
 
         push_stream(stream, default_filename, ())
         while pending:
-            item, item_default_filename, branch_path = pending.pop()
+            item, item_default_filename, branch_path, in_rule = pending.pop()
             if isinstance(item, tuple):
                 stmt, stmt_filename = item
             else:
@@ -693,6 +697,7 @@ def build_symbol_table(statements, filename="<input>", strict=False):
                 add_symbol("group", stmt.name, stmt, stmt_filename, branch_path)
             elif isinstance(stmt, ast.RuleCheckBlock):
                 add_symbol("rule", stmt.name, stmt, stmt_filename, branch_path)
+                push_stream(stmt.body, stmt_filename, branch_path, True)
             elif isinstance(stmt, ast.Define) and stmt.name:
                 preprocessor(stmt, stmt.name, branch_path)
             elif isinstance(stmt, ast.Directive) and stmt.keywords == ["#UNDEFINE"] and len(stmt.arguments) == 1:
@@ -702,9 +707,9 @@ def build_symbol_table(statements, filename="<input>", strict=False):
                 for side, body in ((False, stmt.else_body), (True, stmt.then_body)):
                     path = (*branch_path, (id(stmt), side))
                     if body and table.guards.resolve(path) is not None:
-                        push_stream(body, stmt_filename, path)
+                        push_stream(body, stmt_filename, path, in_rule)
             elif isinstance(stmt, (ast.EncryptedBlock, ast.TvfScript)) and stmt.body:
-                push_stream(stmt.body, stmt_filename, branch_path)
+                push_stream(stmt.body, stmt_filename, branch_path, in_rule)
 
     visit_statements(statements, filename)
     table.macro_layers.build(statements, table)

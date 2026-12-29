@@ -1,0 +1,12 @@
+/* Generated from specification data; see tests/check_tables.py. */
+    {"AREA", PM_AREA, 1, 1},
+    {"DONUT", PM_HOLE_COUNT, 0, 0},
+    {"HOLES", PM_AREA, 0, 0},
+    {"LENGTH", PM_EDGE_LENGTH, 1, 1},
+    {"NOT AREA", PM_AREA, 1, 0},
+    {"NOT DONUT", PM_HOLE_COUNT, 0, 0},
+    {"NOT LENGTH", PM_EDGE_LENGTH, 1, 0},
+    {"NOT PATH LENGTH", PM_PATH_LENGTH, 1, 0},
+    {"PATH LENGTH", PM_PATH_LENGTH, 1, 0},
+    {"PERIMETER", PM_PERIMETER, 1, 1},
+    {"VERTEX", PM_VERTEX_COUNT, 1, 0},

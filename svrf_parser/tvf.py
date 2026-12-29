@@ -16,6 +16,26 @@ def is_tvf_script(text):
     return _HEADER.match(text) is not None
 
 
+def opaque_tcl_message(text, start):
+    """Describe only the rejected command head, never inspect subsequent commands."""
+    message = "Remaining TVF commands require Tcl evaluation"
+    if text[start] == "#":
+        return message + ": Tcl comment ends with a backslash"
+    if text.startswith("::", start):
+        start += 2
+    head = "tvf::VERBATIM"
+    if not text.startswith(head, start):
+        return message
+    i = start + len(head)
+    if i == len(text) or text[i] not in " \t":
+        return message
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if i < len(text) and text[i] == "{":
+        return message + ": braced tvf::VERBATIM has a continuation or trailing tokens"
+    return message + ": tvf::VERBATIM requires a literal braced argument for static extraction"
+
+
 class TvfTokens(list):
     """Keep the original literal map available when re-lexing a protected body."""
 

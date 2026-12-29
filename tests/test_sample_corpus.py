@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from sample_corpus import (
     SUPPORTED_SAMPLE_SUFFIXES,
@@ -39,6 +41,16 @@ class _FakeSampleRoot:
 
 
 class SampleCorpusTests(unittest.TestCase):
+    def test_bytes_roots_select_the_same_files_in_stable_order(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "nested").mkdir()
+            paths = [root / "nested" / "deck.15a.encrypt", root / "deck", root / ".hidden"]
+            for path in paths:
+                path.touch()
+            self.assertEqual(sorted(paths), list(iter_sample_files(os.fsencode(root))))
+            self.assertEqual([paths[1]], list(iter_sample_files(os.fsencode(paths[1]))))
+
     def test_supported_sample_suffixes_empty_means_no_suffix_filter(self):
         self.assertEqual(frozenset(), SUPPORTED_SAMPLE_SUFFIXES)
 

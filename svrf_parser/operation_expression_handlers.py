@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from . import ast, edge_selection
+from . import ast, edge_selection, push
 from .geometry_measure import angle, constrained_angle, convex_edge, locate_measure
 from .boolean_geometry import INFIX, later_and, mode_at, parse_and
 from .cell_selection import parse_cell
 from .exceptions import ParseError
 from .keywords import _DRC_MODIFIERS
+from .measurement_fields import head, resume_before_field
 from .operation_normalizer import normalize_operation_parts
 from .operation_schema import CONNECTIVITY_DEPENDENCY
-from .sizing import parse_size
+from .sizing import size_steps
 from .rectangles import rectangle
 from . import text_selection
 from .svrf_spec import PARSER_SPEC
@@ -194,6 +195,44 @@ class OperationExpressionParserMixin:
             operands.append(self._parse_expression(35, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline))
         return self._build_prefix_boolean_result(op, operands)
 
+    def _push_steps(self):
+        loc = self._loc(self._advance())
+        layer = None
+        fields, sites, seen = [], [], set()
+        while True:
+            i = self._next_non_newline_index()
+            if not head(self, i, push.FIELDS):
+                if layer is not None:
+                    break
+                resume_before_field(self, 1, push.WORDS)
+                layer = yield from self._layer_argument_steps(push.FIELDS, "PUSH", "an input layer", keep_next=True)
+                continue
+            if layer is not None and i != self.pos and self._segmenter.starts_infix_line(i):
+                break
+            key = self.tokens[i].value
+            group = "mode" if key in {"LIGHT", "MEDIUM"} else key
+            if group in seen:
+                self._field_error("Repeated or conflicting PUSH option: " + key, i)
+            seen.add(group)
+            self.pos = i + 1
+            if key == "LOCATE":
+                if self.tokens[self._next_non_newline_index()].raw == "(":
+                    target = yield from self._layer_argument_steps(push.WORDS, "PUSH LOCATE", "a target layer",
+                                                                   keep_next=True)
+                else:
+                    target = push._target(self)
+                field = self._finish_node(ast.GeometryOption(key, [target]), i)
+                fields.append(field)
+                sites.append(field)
+            else:
+                fields.append(key)
+                sites.append(self._finish_node(ast.AstNode(), i))
+        if not fields:
+            return ast.UnaryOp("PUSH", layer, **loc)
+        result = ast.DRCOp("PUSH", [layer], [], fields, **loc)
+        result._modifier_sites = tuple(sites)
+        return result
+
     def _parse_unary_ident_nud(self, token, loc, stop_tokens, stop_on_newline):
         if token.value == "COPY" and self._expression_context == "layer":
             i = self._next_non_newline_index(self.pos+1)
@@ -205,14 +244,13 @@ class OperationExpressionParserMixin:
                 raise ParseError("Expected a layer after COPY", token.line, token.col, token,
                                  recovery_end=stop, recovery_limit=stop)
             self.pos = i
-            operand = self._parse_expression(50, stop_tokens, stop_on_newline)
+            operand = yield self._expression_steps(50, stop_tokens, stop_on_newline)
             return ast.UnaryOp(op="COPY", operand=operand, **loc)
         if token.value == "PUSH":
-            from .push import parse
-            return parse(self, self.pos)
+            return (yield from self._push_steps())
         if token.value in {"HOLES", "DONUT"}:
             start = self._advance()
-            operand = self._parse_expression(50, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
+            operand = yield self._expression_steps(50, stop_tokens, stop_on_newline)
             if (
                 self._cur().type == TT.IDENT and self._cur().value in (_MODIFIER_STARTERS | _DRC_MODIFIERS)
             ) or (
@@ -228,11 +266,11 @@ class OperationExpressionParserMixin:
                 )
             return ast.UnaryOp(op=start.value, operand=operand, **loc)
         self._advance()
-        operand = self._parse_expression(50, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
+        operand = yield self._expression_steps(50, stop_tokens, stop_on_newline)
         if (token.value == "NOT" and self._expression_context == "layer" and self._can_start_expression_token()
                 and not (self._cur().type == TT.IDENT and self._cur().value in INFIX)
                 and not self._segmenter.starts_line_statement_at(self.pos)):
-            right = self._parse_expression(50, stop_tokens, stop_on_newline, context="layer")
+            right = yield self._expression_steps(50, stop_tokens, stop_on_newline, context="layer")
             return ast.BinaryOp(op="NOT", left=operand, right=right, **loc)
         return ast.UnaryOp(op=token.value, operand=operand, **loc)
 
@@ -304,17 +342,13 @@ class OperationExpressionParserMixin:
             outer = self._ternary_separator
             self._ternary_separator, compact_only = self._find_ternary_separator(compact_only)
             try:
-                then_expr = self._parse_expression(0, stop_tokens=stop_tokens | {":"}, stop_on_newline=stop_on_newline)
+                then_expr = yield self._expression_steps(0, stop_tokens | {":"}, stop_on_newline)
             finally:
                 self._ternary_separator = outer
             self._skip_newlines()
             self._expect(TT.SYMBOL, ":")
             self._skip_newlines()
-            else_expr = self._parse_expression(
-                lbp,
-                stop_tokens=stop_tokens,
-                stop_on_newline=stop_on_newline,
-            )
+            else_expr = yield self._expression_steps(lbp, stop_tokens, stop_on_newline)
             frames.append((current_left, then_expr, current_loc, question))
             if self._at(TT.SYMBOL, "?") and self._led_binding_power() == lbp:
                 current_left = else_expr
@@ -338,7 +372,7 @@ class OperationExpressionParserMixin:
     def _parse_symbol_binary_led(self, left, lbp, loc, stop_tokens, stop_on_newline):
         op = self._advance().value
         self._consume_rhs_newlines()
-        right = self._parse_expression(lbp, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
+        right = yield self._expression_steps(lbp, stop_tokens, stop_on_newline)
         return ast.BinaryOp(op=op, left=left, right=right, **loc)
 
     def _parse_constraint_led(self, left, loc):
@@ -416,7 +450,7 @@ class OperationExpressionParserMixin:
 
     def _parse_size_led(self, left, loc):
         self._advance()
-        return parse_size(self, loc, left)
+        return size_steps(self, loc, left)
 
     def _parse_size_led_from_schema(self, left, lbp, loc, stop_tokens, stop_on_newline):
         del lbp, stop_tokens, stop_on_newline
@@ -481,10 +515,15 @@ class OperationExpressionParserMixin:
         if self._at_ident("AND") and self._expression_context == "layer":
             return parse_and(self, left, self.pos, stop_tokens, stop_on_newline)
         op = self._advance().value
-        self._consume_rhs_newlines()
+        if op in _PREFIX_BOOLEAN_OPS and self._cur().type == TT.NEWLINE:
+            rhs = self._next_non_newline_index()
+            if self._segmenter.boolean_rhs_at(rhs, grouped=not stop_on_newline):
+                self.pos = rhs
+        else:
+            self._consume_rhs_newlines()
         if op in _PREFIX_BOOLEAN_OPS and not self._can_start_expression_token():
             return ast.UnaryOp(op=op, operand=left, **loc)
-        right = self._parse_expression(lbp, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
+        right = yield self._expression_steps(lbp, stop_tokens, stop_on_newline)
         result = ast.BinaryOp(op=op, left=left, right=right, **loc)
         if self._cur().type == TT.IDENT and self._cur().value in _MODIFIER_STARTERS:
             modifiers = self._parse_operation_modifiers()
@@ -500,7 +539,7 @@ class OperationExpressionParserMixin:
                    and not self._at_statement_boundary("rule", allow_same_line_statement=False)):
                 # This reduction becomes a child before the Pratt loop sees it.
                 self._finish_node(result, self._expression_start)
-                extra = self._parse_expression(lbp, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
+                extra = yield self._expression_steps(lbp, stop_tokens, stop_on_newline)
                 result = ast.BinaryOp(op=op, left=result, right=extra, **loc)
         return result
 

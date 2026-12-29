@@ -73,11 +73,6 @@ class ParserCursorMixin:
             return self._advance()
         return None
 
-    def _match_ident(self, value):
-        if self._at_ident(value):
-            return self._advance()
-        return None
-
     def _expect(self, type_, value=None, message=None):
         token = self._cur()
         if self._at(type_, value):
@@ -154,7 +149,11 @@ class ParserCursorMixin:
         return diagnostic
 
     def _find_span_start_token(self, start_idx):
-        idx = min(max(0, start_idx), self.length - 1)
+        idx = start_idx
+        if idx < 0:
+            idx = 0
+        elif idx >= self.length:
+            idx = self.length - 1
         while idx < self.length and self.tokens[idx].type == TT.NEWLINE:
             idx += 1
         if idx >= self.length:
@@ -165,8 +164,7 @@ class ParserCursorMixin:
         return token
 
     def _find_span_end_token(self, end_idx):
-        idx = min(max(0, end_idx), self.length)
-        idx -= 1
+        idx = (end_idx if end_idx < self.length else self.length) - 1
         while idx >= 0 and self.tokens[idx].type == TT.NEWLINE:
             idx -= 1
         if idx < 0:

@@ -4,14 +4,15 @@ from . import ast, directive_scalars, measurement_fields as mf
 from .database_units import off_database_grid
 from .exceptions import ParseError
 from .keywords import _DRC_MODIFIERS
-from .macro_arguments import signed_literal
+from .macro_arguments import DirectBindings, numeric_argument
 from .name_syntax import (NAME_PART_TYPES, SpelledName, ascii_name_key, connect_layer_key,
                           layer_name_key, name_from_span, spelled_name)
-from .numeric_expression import integral_operand
+from .numeric_expression import RoundedFraction, integral_operand
 from .offgrid import layer_type
 from .preprocessor_guards import configuration_rows, coverage
 from .scalar_values import constant_number, scoped_lookup
 from .semantic_connect_layers import ConnectivityLayers
+from .semantic_macros import distinct_params
 from .tokens import TokenType as T
 
 
@@ -226,55 +227,67 @@ def _validate_layer(v, scope, flags, arg):
 
 def _assertions_only(macro):
     # Other statements can introduce names or connectivity during expansion.
-    return bool(macro.body) and all(isinstance(s, ast.Directive) and tuple(s.keywords) in HEADS
-                                    for s in macro.body)
+    return (bool(macro.body) and all(isinstance(s, ast.Directive) and tuple(s.keywords) in HEADS
+                                     for s in macro.body)
+            and distinct_params(macro))
 
 
-def _bound_arguments(macro, call):
-    bindings = dict(zip(macro.params, call.arguments))
+def _call_operands(macro, bindings):
+    # Layer names bind directly. Numeric expressions keep their original structure.
     for stmt in macro.body:
         form, flags, args = _parts(stmt)
-        if form == "SCOPE":
-            continue
         for arg in args:
-            if isinstance(arg, ast.LayerRef):
-                actual = bindings.get(arg.name)
-                if form == "LAYERS" and isinstance(actual, (ast.LayerRef, ast.StringLiteral)):
-                    yield form, flags, actual
-                elif form == "NUMBER" and (isinstance(actual, (ast.LayerRef, ast.NumberLiteral, ast.MacroNumericArgument))
-                                           or signed_literal(actual)):
-                    yield form, flags, actual
+            if form == "NUMBER":
+                yield form, flags, arg
+            elif form == "LAYERS" and (actual := bindings.actual(arg)) is not None:
+                yield form, flags, actual
 
 
-def _validate_numbers(v, scope, flags, args):
+def _check_number(v, scope, flags, expr, x, lookup, site):
+    if x is None:
+        return
     guards = v.symbol_table.guards
-    lookup = scoped_lookup(v.scalar_values, scope, guards)
     scale = v.database_units.at(guards.resolve(scope.branch_path)) if "GRID" in flags and v.database_units else None
-    for arg in args:
-        expr = arg.expression if isinstance(arg, ast.MacroNumericArgument) else arg
-        v._validate_value(expr, scope, context="scalar")
-        x = constant_number(expr, lookup=lookup, on_error=v.error, require_finite=True)
-        if x is None:
-            continue
-        if ("POSITIVE" in flags and x <= 0 or "NONNEGATIVE" in flags and x < 0
-                or "NONZERO" in flags and x == 0
-                or "INTEGER" in flags and (not x.is_integer() or not integral_operand(expr, lookup))
-                or "GRID" in flags and off_database_grid(x, scale)):
-            v.error(_CODE + "number", "Number does not meet DFM ASSERT restrictions", arg)
+    if ("POSITIVE" in flags and x <= 0 or "NONNEGATIVE" in flags and x < 0
+            or "NONZERO" in flags and x == 0
+            or "INTEGER" in flags and (not x.is_integer() or not integral_operand(expr, lookup))
+            or "GRID" in flags and off_database_grid(x, scale, expr, site)):
+        v.error(_CODE + "number", "Number does not meet DFM ASSERT restrictions", site)
+
+
+def _numeric_actual(v, scope, actual, lookup):
+    if isinstance(actual, ast.StringLiteral):
+        v.error(_CODE + "number", "Expected a numeric argument for DFM ASSERT NUMBER", actual)
+        return None
+    expr = actual if isinstance(actual, ast.LayerRef) else numeric_argument(actual)
+    if expr is None:
+        return None  # The ordinary macro argument check owns malformed expressions.
+    v._validate_value(expr, scope, context="scalar")
+    x = constant_number(expr, lookup=lookup, on_error=v.error, require_finite=True)
+    if x is not None and x.is_integer() and not integral_operand(expr, lookup):
+        return RoundedFraction(x)
+    return x
 
 
 def validate_call(v, macro, call, scope):
     if not _assertions_only(macro):
         return ()
-    checked = set()
-    for form, flags, actual in _bound_arguments(macro, call):
+    lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
+    bindings = DirectBindings(macro, call, lookup)
+
+    def read(actual):
+        return _numeric_actual(v, scope, actual, lookup)
+
+    for form, flags, arg in _call_operands(macro, bindings):
         if form == "LAYERS":
-            _validate_layer(v, scope, flags, actual)
+            if isinstance(arg, (ast.LayerRef, ast.StringLiteral)):
+                _validate_layer(v, scope, flags, arg)
+            elif numeric_argument(arg) is not None:
+                v.error(_CODE + "layer", "Expected a layer name for DFM ASSERT LAYERS", arg)
         else:
-            _validate_numbers(v, scope, flags, (actual,))
-            if isinstance(actual, ast.MacroNumericArgument):
-                checked.add(actual)
-    return checked
+            x, site = bindings.number(arg, read, v.error)
+            _check_number(v, scope, flags, arg, x, bindings.lookup, site)
+    return bindings.values.keys()
 
 
 def validate(v, node, scope):
@@ -283,7 +296,11 @@ def validate(v, node, scope):
         for arg in args:
             _validate_layer(v, scope, flags, arg)
     elif form == "NUMBER":
-        _validate_numbers(v, scope, flags, args)
+        lookup = scoped_lookup(v.scalar_values, scope, v.symbol_table.guards)
+        for arg in args:
+            v._validate_value(arg, scope, context="scalar")
+            x = constant_number(arg, lookup=lookup, on_error=v.error, require_finite=True)
+            _check_number(v, scope, flags, arg, x, lookup, arg)
 
 
 def _rows(statements, guards):
@@ -334,8 +351,16 @@ def finish(v, statements):
         return
 
     definitions = {}
+    variables = {}
     layers = ConnectivityLayers(guards.root) if needs_nodal or any("NODAL" in u[2] for u in uses) else None
     connections, opaque = [], set()
+
+    def remember_number(actual):
+        if isinstance(actual, (ast.LayerRef, ast.MacroNumericArgument)):
+            for ref in actual.walk():
+                if isinstance(ref, ast.LayerRef) and (key := layer_name_key(ref.name)):
+                    uses.append((key, ref, None, region, rule))
+
     for node, region, rule in _rows(statements, guards):
         if isinstance(node, ast.MacroCall) and node.kind == "CMACRO":
             name = ascii_name_key(node.name)
@@ -344,11 +369,17 @@ def finish(v, statements):
                 v.error(_CODE + "scope", "Calling scope does not meet DFM ASSERT", node)
             macro = templates.get(name)
             if macro is not None and len(node.arguments) == len(macro.params):
-                for form, flags, arg in _bound_arguments(macro, node):
-                    if form == "LAYERS" and flags & {"LOCAL", "GLOBAL", "NODAL"} and (key := layer_name_key(_text(arg))):
+                bindings = DirectBindings(macro, node)
+                for form, flags, arg in _call_operands(macro, bindings):
+                    if form == "NUMBER":
+                        bindings.inputs(arg, remember_number)
+                    elif (isinstance(arg, (ast.LayerRef, ast.StringLiteral))
+                            and flags & {"LOCAL", "GLOBAL", "NODAL"} and (key := layer_name_key(_text(arg)))):
                         uses.append((key, arg, flags, region, rule))
                 continue
-        if isinstance(node, (ast.LayerDef, ast.LayerAssignment)):
+        if isinstance(node, ast.VariableDef):
+            variables.setdefault(layer_name_key(node.name), set()).add(region)
+        elif isinstance(node, (ast.LayerDef, ast.LayerAssignment)):
             key = layer_name_key(node.name)
             owners = definitions.setdefault((key, rule), (set(), set()))
             owners[isinstance(node, ast.LayerAssignment)].add(region)
@@ -385,6 +416,12 @@ def finish(v, statements):
         elif coverage(derived, region) == 2:
             origin = "LOCAL" if local else "GLOBAL"
         else:
+            continue
+        if flags is None:
+            # A numeric variable can share a name with a layer. Only reject a
+            # definite layer when no visible variable could supply the value.
+            if not coverage(variables.get(key, ()), region):
+                v.error(_CODE + "number", "Expected a numeric argument for DFM ASSERT NUMBER", arg)
             continue
         if flags & (_SCOPE - {origin}):
             v.error(_CODE + "layer_scope", "Expected a derived layer in the specified scope", arg)

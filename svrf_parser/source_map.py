@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from . import ast
 from .lexer import Lexer
 from .tokens import TokenType
+from .tvf import TvfLiterals, is_tvf_script, tvf_prefix
 
 
 def read_source_text(path):
@@ -58,6 +59,7 @@ class SourceMap:
         self._length = 0
         self.text = ""
         self._line_starts = [0]
+        self._identity_source = None
 
     def append(self, text, source, source_start, include_stack, occurrence):
         if not text:
@@ -76,6 +78,13 @@ class SourceMap:
     def finish(self):
         self.text = "".join(self._pieces)
         self._pieces.clear()
+        if len(self.segments) == 1:
+            segment = self.segments[0]
+            # A lone child or a suffix after a failed INCLUDE is not the root.
+            if not segment.include_stack and not segment.source_start and self.text is segment.source.text:
+                self._identity_source = segment.source
+                self._line_starts = segment.source.line_starts
+                return
         self._line_starts = _line_starts(self.text)
 
     def _locate(self, offset, *, endpoint=False):
@@ -124,6 +133,8 @@ class SourceMap:
         return replace(diagnostic, **span)
 
     def remap_program(self, program, root_source):
+        literal_maps = {}
+
         def remap(node):
             span = self._span(node.start_offset, node.end_offset, for_node=not isinstance(node, ast.EncryptedBlock))
             node.filename = span.pop("filename")
@@ -131,11 +142,23 @@ class SourceMap:
             source_text = span.pop("snippet")
             if isinstance(node, ast.EncryptedBlock) and source_text != node.source_text:
                 # Keep the original payload while its body reflects textual includes.
-                tokens = Lexer(source_text, filename=node.filename).tokens()
+                source = self._locate(node.start_offset)[0].source
+                original = source_text
+                if is_tvf_script(source.text):
+                    # Physical ranges can span Tcl commands between literals.
+                    # Re-lex only the original logical SVRF, before expansion.
+                    if source.filename not in literal_maps:
+                        ranges = [(a, b) for kind, a, b in tvf_prefix(source.text) if kind == "literal"]
+                        literal_maps[source.filename] = TvfLiterals(source.text, ranges)
+                    literals = literal_maps[source.filename]
+                    original = literals.text[literals.logical(span["start_offset"]):literals.logical(span["end_offset"])]
+                tokens = Lexer(original, filename=node.filename).tokens()
                 payload = next((token for token in tokens if token.type == TokenType.ENCRYPTED), None)
                 node.content = payload.value if payload is not None else ""
             node.set_span(**span, source_text=source_text)
-        if self.segments:
+        # The parser already positioned every operand in an unchanged source.
+        # Only the program itself must extend over leading and trailing trivia.
+        if self.segments and (self._identity_source is not root_source or program.filename != root_source.filename):
             for node in program.walk():
                 if node is program or not node.line:
                     continue
@@ -148,6 +171,8 @@ class SourceMap:
                 elif isinstance(node, ast.LayerDef) and node._member_sites:
                     for site in node._member_sites.values():
                         remap(site)
+                elif isinstance(node, ast.TvfScript) and node._tail_site is not None:
+                    remap(node._tail_site)
                 elif isinstance(node, ast.LayerMap) and node._invalid_targets:
                     for site in node._invalid_targets.values():
                         remap(site)

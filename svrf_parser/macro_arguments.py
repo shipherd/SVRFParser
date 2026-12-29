@@ -7,6 +7,7 @@ from . import ast
 from .name_syntax import ascii_name_key
 from .numeric_expression import constant_number
 from .preprocessor_guards import compatible, coverage, immutable_arm, intersection
+from .semantic_macros import direct_macro, distinct_params
 
 
 def signed_literal(node):
@@ -15,17 +16,24 @@ def signed_literal(node):
             and not (node.operand.source_text or "").startswith("("))
 
 
+def numeric_argument(arg):
+    """The expression in a numeric actual, excluding bare names and strings."""
+    if isinstance(arg, ast.MacroNumericArgument):
+        return arg.expression
+    if isinstance(arg, ast.NumberLiteral) or signed_literal(arg):
+        return arg
+    return None
+
+
 def check_arguments(validator, node, scope):
     owner = scope.macro_owner
     args = node.cmacro_args if isinstance(node, ast.Device) else node.arguments
     params = owner.params if owner is not None else ()
     dependent = False
     asserted = ()
-    if owner is None and isinstance(node, ast.MacroCall) and node.kind == "CMACRO":
-        defs = validator.symbol_table.macro_definitions.get(node.name.upper(), ())
-        if len(defs) == 1 and not defs[0][0] and len(args) == len(defs[0][1].params):
-            from .dfm_assert import validate_call
-            asserted = validate_call(validator, defs[0][1], node, scope)
+    if owner is None and (macro := direct_macro(validator.symbol_table, node)) is not None:
+        from .dfm_assert import validate_call
+        asserted = validate_call(validator, macro, node, scope)
 
     def reference(ref):
         nonlocal dependent
@@ -40,10 +48,107 @@ def check_arguments(validator, node, scope):
             if arg in asserted:
                 continue  # The NUMBER operand was checked in the caller's scalar scope.
             constant_number(arg.expression, lookup=reference, on_error=validator.error)
-        elif (isinstance(arg, ast.AstNode) and not isinstance(arg, (ast.LayerRef, ast.StringLiteral, ast.NumberLiteral))
-              and not signed_literal(arg)):
+        elif (isinstance(arg, ast.AstNode) and not isinstance(arg, (ast.LayerRef, ast.StringLiteral))
+              and numeric_argument(arg) is None):
             validator.error("semantic.macro.argument_expression", "Enclose a macro numeric expression in parentheses", arg)
     return dependent
+
+
+def _domain_term(expr):
+    if isinstance(expr, ast.BinaryOp) and expr.op in {"/", "%"}:
+        return expr.right
+    return expr
+
+
+def _origin(sites, fallback):
+    site = None
+    for actual in sites:
+        if site is not None and actual is not site:
+            return fallback
+        site = actual
+    return site
+
+
+def _range_term(expr, lookup):
+    # Finite checks report the whole operand. Narrow only on failure, with a
+    # fixed probe budget even for very long left-associated expressions.
+    def fails(term, resolve):
+        errors = []
+        constant_number(term, lookup=resolve, on_error=lambda *_: errors.append(True), require_finite=True)
+        return bool(errors)
+
+    for _ in range(16):
+        if isinstance(expr, ast.BinaryOp):
+            children = (expr.left, expr.right)
+        elif isinstance(expr, ast.FuncCall):
+            children = expr.args
+        elif isinstance(expr, ast.UnaryOp):
+            children = (expr.operand,)
+        else:
+            return expr
+        for child in children:
+            if fails(child, lookup):
+                expr = child
+                break
+        else:
+            return expr
+    # Do not blame an actual for a deeper constant failure in the definition.
+    return None if fails(expr, None) else expr
+
+
+class DirectBindings:
+    """Map direct operands to caller sites without substituting inside actuals."""
+
+    def __init__(self, macro, call, caller=None):
+        self.call = call
+        self.arguments = dict(zip(macro.params, call.arguments, strict=True))
+        self.caller = caller
+        self.values = {}
+
+    def actual(self, ref):
+        if isinstance(ref, ast.LayerRef):
+            return self.arguments.get(ascii_name_key(ref.name))
+        return None
+
+    def sites(self, expr):
+        for ref in expr.walk():
+            if (actual := self.actual(ref)) is not None:
+                yield actual
+
+    def lookup(self, ref):
+        actual = self.actual(ref)
+        return self.caller(ref) if actual is None else self.values[actual]
+
+    def inputs(self, expr, read):
+        """Visit each actual once per call, and identify this operand's origin."""
+        site = None
+        for actual in self.sites(expr):
+            site = self.call if site is not None and site is not actual else actual
+            if actual not in self.values:
+                self.values[actual] = read(actual)
+        return site
+
+    def number(self, expr, read, report):
+        # A failed fold can stop before a later numeric formal.
+        site = self.inputs(expr, read)
+        if site is None:
+            return None, None
+
+        def issue(code, message, term):
+            if code == "semantic.numeric.domain":
+                term = _domain_term(term)
+            elif code == "semantic.directive.invalid_value":
+                term = _range_term(term, self.lookup)
+                if term is None:
+                    return
+            else:
+                return  # Grammar errors belong to the definition.
+            site = _origin(self.sites(term), self.call)
+            if site is not None:
+                report(code, message, site)
+
+        x = constant_number(expr, lookup=self.lookup, on_error=issue, require_finite=True)
+        return x, site
 
 
 def _bind(arg, env, root, report):
@@ -52,7 +157,7 @@ def _bind(arg, env, root, report):
     if isinstance(arg, ast.LayerRef):
         return env.get(ascii_name_key(arg.name), (False, None, site, arg.source_text or arg.name))
     if not isinstance(arg, ast.MacroNumericArgument):
-        if isinstance(arg, ast.NumberLiteral) or signed_literal(arg):
+        if numeric_argument(arg) is not None:
             return True, constant_number(arg), site, arg.source_text
         return False, None, site, arg.source_text
     origins, bad = set(), False
@@ -71,14 +176,14 @@ def _bind(arg, env, root, report):
 
     def issue(code, message, expr):
         nonlocal bad
-        term = expr.right if isinstance(expr, ast.BinaryOp) and expr.op in {"/", "%"} else expr
-        sites = {env[key][2] for ref in term.walk() if isinstance(ref, ast.LayerRef)
-                 and (key := ascii_name_key(ref.name)) in env}
-        report(code, message, next(iter(sites)) if len(sites) == 1 else site)
+        term = _domain_term(expr)
+        sites = (env[key][2] for ref in term.walk() if isinstance(ref, ast.LayerRef)
+                 and (key := ascii_name_key(ref.name)) in env)
+        report(code, message, _origin(sites, site) or site)
         bad = True
 
     value = constant_number(arg.expression, lookup=lookup, on_error=issue)
-    return None if bad else (True, value, next(iter(origins)) if len(origins) == 1 else site,
+    return None if bad else (True, value, _origin(origins, site) or site,
                              format(value, ".17g") if value is not None else None)
 
 
@@ -173,7 +278,7 @@ class NumericCalls:
                     r = join(guards.root, guard, {})
                     if (r is not None and compatible(r, region)
                         and (len(args) == len(d.params) or device and len(args) >= len(d.params))
-                        and len(set(d.params)) == len(d.params)):
+                        and distinct_params(d)):
                         targets.append((d, r))
                         if owner is not None:
                             parents[d].add(owner)

@@ -4,30 +4,8 @@ from itertools import tee
 from typing import NamedTuple
 
 from . import ast
+from .configuration_index import configuration_rows as configuration_rows
 
-
-def configuration_rows(statements, guards, region=None):
-    """Yield global statements in expansion order; runtime IF arms are only possible."""
-    pending = [(iter(statements), guards.root if region is None else region, True)]
-    while pending:
-        rows, r, certain = pending[-1]
-        n = next(rows, None)
-        if n is None:
-            pending.pop()
-        elif isinstance(n, ast.IfDef):
-            for yes, body in ((False, n.else_body), (True, n.then_body)):
-                if body and (arm := guards.arm(r, id(n), yes)) is not None:
-                    pending.append((iter(body), arm, certain))
-        elif isinstance(n, ast.IfExpr):
-            if n.else_body:
-                pending.append((iter(n.else_body), r, False))
-            pending.extend((iter(body), r, False) for _, body in reversed(n.elseifs) if body)
-            if n.then_body:
-                pending.append((iter(n.then_body), r, False))
-        elif isinstance(n, (ast.EncryptedBlock, ast.TvfScript)) and n.parse_status in {"literal", "plaintext"}:
-            pending.append((iter(n.body), r, certain))
-        else:
-            yield n, r, certain
 
 _ASCII_CASE = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _ALL = (1 << 64) - 1
@@ -638,8 +616,15 @@ class GuardIndex:
     def resolve(self, path):
         path = frozenset(path)
         if path not in self._paths:
-            region = self.root
-            for key, yes in sorted(path, key=lambda item: self.tests.get(item[0], (item[0],))[0]):
-                region = self.arm(region, key, yes)
+            ordered = sorted(path, key=lambda item: self.tests.get(item[0], (item[0],))[0])
+            # A nested statement usually extends an already resolved path.
+            # Only reuse its exact source-order prefix, including a dead one.
+            prefix = path.difference((ordered[-1],))
+            if prefix in self._paths:
+                region = self.arm(self._paths[prefix], *ordered[-1])
+            else:
+                region = self.root
+                for key, yes in ordered:
+                    region = self.arm(region, key, yes)
             self._paths[path] = region
         return self._paths[path]

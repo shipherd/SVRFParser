@@ -59,29 +59,6 @@ class DirectiveValidationMixin(LvsDirectiveValidationMixin):
         return True
 
 
-    def _validate_boolean_suffix_arguments(self, node, prefix, allowed_values, description):
-        normalized = self._normalized_argument_texts(node)
-        if normalized is None:
-            return
-        if len(normalized) < len(prefix):
-            return
-        if tuple(normalized[: len(prefix)]) != prefix:
-            return
-        if len(normalized) != len(prefix) + 1:
-            self.error(
-                "semantic.directive.argument_shape",
-                f"{description} expects exactly one trailing value",
-                node,
-            )
-            return
-        if normalized[-1] not in allowed_values:
-            allowed = ", ".join(sorted(allowed_values))
-            self.error(
-                "semantic.directive.invalid_value",
-                f"{description} expects one of: {allowed}",
-                node,
-            )
-
     def _validate_resistance_body(self, node, model):
         args = node.arguments
         device_seed = model == "DEVICE_SEED"

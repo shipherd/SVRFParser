@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.21)
+project(SVRF VERSION 2.0.0 LANGUAGES C)
+include(CTest)
+
+option(SVRF_REFERENCE_TESTS "Compare with the independent Python reference" ON)
+if(NOT SVRF_REFERENCE_TESTS)
+    set(SVRF_PYTHON_REFERENCE "")
+elseif(BUILD_TESTING AND NOT DEFINED SVRF_PYTHON_REFERENCE)
+    set(SVRF_PYTHON_REFERENCE "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+add_subdirectory(native)

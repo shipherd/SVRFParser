@@ -16,11 +16,10 @@ _MODE = {"ALL", "SKEW", "ORTHOGONAL", "ONLY"}
 _TEXT = {"PRIMARY", "CASE", "BY"}
 
 
-def shift(p, loc):
-    by = ("BY",)
-    layer = _argument(p, by, "SHIFT", "a layer", layer=True)
+def shift_steps(p, loc):
+    layer = yield from p._layer_argument_steps(_BY, "SHIFT", "a layer")
     i = p._next_non_newline_index()
-    if not _head(p, i, by):
+    if not _head(p, i, _BY):
         p._field_error("SHIFT requires BY", i)
     p.pos = i+1
     axes = []
@@ -28,7 +27,7 @@ def shift(p, loc):
         j = p._next_non_newline_index()
         if p.tokens[j].raw == "-":
             p._field_error("Negative SHIFT offsets require parentheses", j)
-        axes.append(_argument(p, by, "SHIFT BY", label, numeric=True))
+        axes.append(_argument(p, _BY, "SHIFT BY", label, numeric=True))
     option = p._finish_node(ast.GeometryOption("BY", axes), i)
     return ast.DRCOp("SHIFT", [layer], [], [option], **loc)
 
@@ -93,8 +92,6 @@ def _snap_grid(p, *, optional=False):
 
 
 def parse(p, op, loc):
-    if op == "SHIFT":
-        return shift(p, loc)
     if op == "EXPAND TEXT":
         return _expand_text(p, loc)
     if op in {"ROTATE", "MAGNIFY"}:
@@ -160,7 +157,8 @@ def validate(v, op, scope):
             elif op.op in {"DEANGLE", "MAGNIFY", "EXPAND TEXT"}:
                 if x <= 0:
                     v.error("semantic.drc.geometry_value", op.op+" requires a positive value", field)
-                elif op.op == "DEANGLE" and v.database_units and off_database_grid(x, v.database_units.at(guards.resolve(scope.branch_path))):
+                elif op.op == "DEANGLE" and v.database_units and off_database_grid(
+                        x, v.database_units.at(guards.resolve(scope.branch_path)), field):
                     v.error("semantic.deangle.precision", "Maximum deviation must be integral in database units", field)
 
 

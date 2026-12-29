@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from types import GeneratorType
+
 from . import ast, directional_sizing, extents, neighbor, offgrid, single_layer_selection, width_selection
 from .operation_sites import led_primary
 from .boolean_geometry import MODE_WORDS, later_and, mode_at, parse_and, standalone_inputs
 from .property_fields import OPENERS as PROPERTY_CONTROLS, property_atom, property_choice
-from .exceptions import ParseError
+from .exceptions import NestingLimitError, ParseError
+from .parser_steps import run_steps
 from . import dfm_edge_geometry, edge_selection, layout_extents, transforms
-from .measurement_fields import no_extra_field, reject_bracket_field
+from .measurement_fields import argument, keep_infix_line, no_extra_field, reject_bracket_field
 from .sizing import postfix_across_newline, reject_extra_by
 from . import dfm_size
 from . import push
@@ -23,6 +26,9 @@ from .svrf_spec import PARSER_SPEC
 from .tokens import TokenType
 
 TT = TokenType
+
+# The native default counts the enclosing statement and the root expression.
+_MAX_EXPRESSION_DEPTH = 256 - 1
 
 _MEASUREMENT_OPS = PARSER_SPEC.table("measurement_ops")
 _UNARY_OPS = PARSER_SPEC.table("unary_ops")
@@ -43,16 +49,42 @@ class ExpressionParserMixin:
     expression dispatch from statement-family parsing.
     """
 
+    _expression_depth = 0
+
     def _parse_expression(self, rbp=0, stop_tokens=None, stop_on_newline=True, *, context=None):
+        try:
+            return run_steps(self._expression_steps(rbp, stop_tokens, stop_on_newline, context=context))
+        except RecursionError:
+            # Specialized operation parsers can still call back into the Pratt parser.
+            raise NestingLimitError(self._cur()) from None
+
+    def _expression_steps(self, rbp=0, stop_tokens=None, stop_on_newline=True, *, context=None):
+        if self._expression_depth >= _MAX_EXPRESSION_DEPTH:
+            raise NestingLimitError(self._cur())
+        self._expression_depth += 1
         previous_context = self._expression_context
         previous_start, self._expression_start = self._expression_start, self.pos
         if context is not None:
             self._expression_context = context
         try:
-            return self._parse_pratt_expression(rbp, stop_tokens, stop_on_newline)
+            return (yield from self._parse_pratt_expression(rbp, stop_tokens, stop_on_newline))
         finally:
             self._expression_context = previous_context
             self._expression_start = previous_start
+            self._expression_depth -= 1
+
+    def _layer_argument_steps(self, fields, op, label, *, keep_next=False):
+        # As in SIZE, suspend for nested operations and groups. Leave ambiguous
+        # wrapped names and missing operands to the shared field reader.
+        i = self._next_non_newline_index()
+        t = self.tokens[i]
+        if t.raw == "(" or (i == self.pos and t.type == TT.IDENT and t.value not in fields
+                            and not self._field_definition(i)):
+            if keep_next:
+                keep_infix_line(self, i, op, label)
+            self.pos = i
+            return (yield self._expression_steps(50, context="layer"))
+        return argument(self, fields, op, label, layer=True, keep_next=keep_next)
 
     def _parse_pratt_expression(self, rbp, stop_tokens, stop_on_newline):
         start = self.pos
@@ -66,6 +98,8 @@ class ExpressionParserMixin:
               and self._cur().type == TT.IDENT and self._segmenter.starts_assignment_at(start)):
             self._field_error("Unexpected token '' in expression")
         left = self._nud(stop_tokens, stop_on_newline)
+        if isinstance(left, GeneratorType):
+            left = yield from left
         if rbp == 0 and self._expression_context == "layer" and isinstance(left, ast.UnaryOp) and left.op == "FLATTEN":
             no_extra_field(self, "FLATTEN")
         if rbp == 0 and isinstance(left, ast.DRCOp) and left.op == "DFM OR" and self._cur().raw == "[":
@@ -209,6 +243,8 @@ class ExpressionParserMixin:
                         continue
                 break
             left = self._led(left, lbp, stop_tokens, stop_on_newline)
+            if isinstance(left, GeneratorType):
+                left = yield from left
         return left
 
     def _postfix_copy(self):
@@ -270,21 +306,8 @@ class ExpressionParserMixin:
         if token.type == TT.SYMBOL and token.value == "[":
             return self._parse_bracket_nud(loc)
 
-        if token.type == TT.SYMBOL and token.value == "-":
-            return self._parse_signed_nud("-", loc, stop_tokens, stop_on_newline)
-
-        if token.type == TT.SYMBOL and token.value == "+":
-            return self._parse_signed_nud("+", loc, stop_tokens, stop_on_newline)
-
-        if token.type == TT.SYMBOL and token.value == "!":
-            self._advance()
-            operand = self._parse_expression(50, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
-            return ast.UnaryOp(op="!" if self._expression_context in {"scalar", "dfm_property"} else "NOT", operand=operand, **loc)
-
-        if token.type == TT.SYMBOL and token.value == "~":
-            self._advance()
-            operand = self._parse_expression(50, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
-            return ast.UnaryOp(op="~", operand=operand, **loc)
+        if token.type == TT.SYMBOL and token.value in {"-", "+", "!", "~"}:
+            return self._parse_unary_symbol_nud(token.value, loc, stop_tokens, stop_on_newline)
 
         if token.type == TT.SYMBOL and token.value == "$":
             self._advance()
@@ -307,12 +330,15 @@ class ExpressionParserMixin:
             if chain is not None:
                 return chain
         self._advance()
-        return self._parse_group_contents(")", loc)
+        return self._group_steps(")", loc)
 
     def _parse_group_contents(self, close, loc, *, directed=False):
+        return run_steps(self._group_steps(close, loc, directed=directed))
+
+    def _group_steps(self, close, loc, *, directed=False):
         start = self.pos
-        expr = self._parse_expression(0, stop_tokens={close}, stop_on_newline=False,
-                                      context="layer" if directed else None)
+        expr = yield self._expression_steps(0, stop_tokens={close}, stop_on_newline=False,
+                                           context="layer" if directed else None)
         closed = isinstance(expr, ast.DRCOp) and expr.op in single_layer_selection.OPS
         if not closed and self._cur().type == TT.IDENT and self._cur().value in (_MODIFIER_STARTERS | _DRC_MODIFIERS):
             modifiers = self._parse_operation_modifiers()
@@ -371,6 +397,9 @@ class ExpressionParserMixin:
         end = i + 1 + len(frames)
         if end > self.length or any(t.type != TT.SYMBOL or t.value != ")" for t in tokens[i+1:end]):
             return None
+        if self._expression_depth + len(frames) > _MAX_EXPRESSION_DEPTH:
+            raise NestingLimitError(self._cur())
+
         def ref(index):
             return self._finish_node(ast.LayerRef(name=tokens[index].raw.upper()), index, index+1)
 
@@ -385,7 +414,7 @@ class ExpressionParserMixin:
         self._advance()
         save = self.pos
         try:
-            expr = self._parse_expression(0, stop_tokens={"]"}, stop_on_newline=False)
+            expr = yield self._expression_steps(0, stop_tokens={"]"}, stop_on_newline=False)
             self._expect(TT.SYMBOL, "]")
             return expr
         except ParseError as exc:
@@ -442,13 +471,15 @@ class ExpressionParserMixin:
             elif token.raw == ")" and parens:
                 parens -= 1
 
-    def _parse_signed_nud(self, sign, loc, stop_tokens, stop_on_newline):
+    def _parse_unary_symbol_nud(self, sign, loc, stop_tokens, stop_on_newline):
         self._advance()
-        if self._at(TT.SYMBOL, "="):
+        if sign in {"!", "~"}:
+            if sign == "!" and self._expression_context not in {"scalar", "dfm_property"}:
+                sign = "NOT"
+        elif self._at(TT.SYMBOL, "="):
             self._advance()
-            operand = self._parse_expression(35, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
-            return ast.UnaryOp(op=f"{sign}=", operand=operand, **loc)
-        if self._cur().type == TT.NEWLINE:
+            sign += "="
+        elif self._cur().type == TT.NEWLINE:
             operand = self._next_non_newline_index()
             token = self.tokens[operand]
             if token.raw == "(" or token.type == TT.NUMBER and not self._field_definition(operand):
@@ -456,7 +487,7 @@ class ExpressionParserMixin:
         if sign == "-" and self._cur().type == TT.NUMBER:
             value_token = self._advance()
             return ast.NumberLiteral(value=-value_token.value, **loc)
-        operand = self._parse_expression(50, stop_tokens=stop_tokens, stop_on_newline=stop_on_newline)
+        operand = yield self._expression_steps(35 if sign in {"+=", "-="} else 50, stop_tokens, stop_on_newline)
         return ast.UnaryOp(op=sign, operand=operand, **loc)
 
     def _collect_prefix_expression_tags(self, token):

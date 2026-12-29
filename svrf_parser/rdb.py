@@ -141,7 +141,8 @@ class RdbParserMixin(RdbDefParserMixin):
         value = None if bare and self._rdb_key(i) else self._literal_field(path=True)
         if value is None and not binary:
             t = self.tokens[self.pos-1]
-            return ast.RdbDestination("INHERITED").set_span(t.end_line, t.end_col, t.end_line, t.end_col, t.end_offset, t.end_offset, "")
+            return ast.RdbDestination("INHERITED", filename=self.filename).set_span(
+                t.end_line, t.end_col, t.end_line, t.end_col, t.end_offset, t.end_offset, "")
         if not value:
             self._field_error("Expected an output filename in DFM RDB", i)
         words = value.split(None, 1)

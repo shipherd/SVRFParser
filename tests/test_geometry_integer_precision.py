@@ -111,3 +111,14 @@ class GeometryIntegerPrecision(CrossParserChecks):
                     ("semantic.error_node", "error", len(PREFIX), len(PREFIX) + len(broken)),
                 ]))
         check_matrix(self, cases)
+
+    def test_unclosed_count_points_to_opener_across_trivia(self):
+        for gap in (" // count\r\n\r\n", "\n/* count */\n  "):
+            broken = "X = OFFGRID M (+ 1"
+            src = PREFIX + broken + gap + "PRECISION 0"
+            pos = src.index("(")
+            check_matrix(self, [(src, [
+                ("parser.parse_error", "warning", pos, pos + 1),
+                ("semantic.directive.invalid_value", "error", src.index("PRECISION"), len(src)),
+                ("semantic.error_node", "error", len(PREFIX), len(PREFIX) + len(broken)),
+            ])])

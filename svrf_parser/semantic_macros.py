@@ -2,7 +2,25 @@
 
 from collections import defaultdict
 
+from . import ast
 from .symbol_availability import Availability
+
+
+def direct_macro(table, call):
+    """Only a single unconditional CMACRO signature permits direct binding."""
+    if not isinstance(call, ast.MacroCall) or call.kind != "CMACRO":
+        return None
+    definitions = table.macro_definitions.get(call.name.upper(), ())
+    if len(definitions) != 1:
+        return None
+    guard, macro = definitions[0]
+    if not guard and len(macro.params) == len(call.arguments):
+        return macro
+    return None
+
+
+def distinct_params(macro):
+    return len(set(macro.params)) == len(macro.params)
 
 
 def enable_fmacro(validator, node, path):

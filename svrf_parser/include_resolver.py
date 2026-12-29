@@ -33,12 +33,22 @@ from .validation_common import (
 from .diagnostics import SEVERITY_ERROR
 
 
+def _error_message(exc):
+    # Exception coordinates belong to the aggregate stream or an INCLUDE
+    # argument. Only the diagnostic's structured location is physical.
+    if isinstance(exc, LexerError):
+        return exc.message
+    if isinstance(exc, ParseError):
+        return str(exc).removeprefix(f"L{exc.line}:{exc.col}: ")
+    return str(exc)
+
+
 def _lexical_diagnostic(exc, text, filename):
     source = SourceFile(filename, text)
     start = min(len(text), source.line_starts[min(max(exc.line-1, 0), len(source.line_starts)-1)] + max(exc.col-1, 0))
     end = min(len(text), start + exc.width)
     end_line, end_col = source.position(end)
-    return make_diagnostic(SEVERITY_ERROR, "validation.lexer_error", f"Lexer error: {exc}", filename=filename,
+    return make_diagnostic(SEVERITY_ERROR, "validation.lexer_error", f"Lexer error: {_error_message(exc)}", filename=filename,
                            line=exc.line, col=exc.col, end_line=end_line, end_col=end_col,
                            start_offset=start, end_offset=end, snippet=text[start:end])
 
@@ -84,12 +94,19 @@ def parse_document(text, filename, strict=False):
     except LexerError as exc:
         return None, [_lexical_diagnostic(exc, text, filename)]
     except ParseError as exc:
+        from .exceptions import NestingLimitError
+
         token = exc.token
+        if isinstance(exc, NestingLimitError):
+            return None, [make_diagnostic(
+                SEVERITY_ERROR, exc.code, exc.message, filename=filename,
+                line=exc.line, col=exc.col, start_offset=token.offset, end_offset=token.offset,
+            )]
         return None, [
             make_diagnostic(
                 SEVERITY_ERROR,
                 "validation.parse_error",
-                f"Parse error: {exc}",
+                f"Parse error: {_error_message(exc)}",
                 filename=filename,
                 line=exc.line, col=exc.col,
                 end_line=token.end_line if token else exc.line,
@@ -421,15 +438,18 @@ class IncludeExpansion:
 
 def expand_includes(text, filename, *, run_directory=None, follow_includes=True, include_in_block_comments=True):
     """Insert standalone includes iteratively, including syntax fragments."""
-    run_directory = Path(run_directory).resolve() if run_directory is not None else Path.cwd()
     root = SourceFile(filename, text)
     sources = {filename: root}
     source_map = SourceMap()
     diagnostics = []
+    if not follow_includes or (not is_tvf_script(text) and not _INCLUDE_LINE.search(text)):
+        source_map.append(text, root, 0, (), 1)
+        source_map.finish()
+        return IncludeExpansion(source_map, sources, diagnostics)
+
+    run_directory = Path(run_directory).resolve() if run_directory is not None else Path.cwd()
     occurrence = 0
     environment = _IncludeEnvironment()
-    if follow_includes and not is_tvf_script(text) and not _INCLUDE_LINE.search(text):
-        follow_includes = False
 
     # Only ancestors are cycles. A later include of the same file still
     # expands in its own source and preprocessor context.
@@ -482,11 +502,10 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
                 proof_cursor = cursor
             return offset in offsets
 
-        current["events"] = iter(_include_events(source, environment, include_in_block_comments, commented, plain_here)
-                                 if follow_includes else ())
+        current["events"] = _include_events(source, environment, include_in_block_comments, commented, plain_here)
         return current
 
-    root_key = identity(Path(filename).resolve()) if follow_includes and is_pathlike_filename(filename) else None
+    root_key = identity(Path(filename).resolve()) if is_pathlike_filename(filename) else None
     pending = [frame(root, (), root_key)]
     while pending:
         current = pending[-1]
@@ -511,7 +530,7 @@ def expand_includes(text, filename, *, run_directory=None, follow_includes=True,
             line, col = source.position(start)
             end_line, end_col = source.position(match.end())
             diagnostics.append(make_diagnostic(
-                SEVERITY_ERROR, "validation.include.invalid_syntax", str(exc), filename=source.filename,
+                SEVERITY_ERROR, "validation.include.invalid_syntax", _error_message(exc), filename=source.filename,
                 line=line, col=col, end_line=end_line, end_col=end_col, start_offset=start, end_offset=match.end(),
                 snippet=match.group(), include_stack=current["include_stack"],
             ))

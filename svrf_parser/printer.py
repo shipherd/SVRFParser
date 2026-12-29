@@ -37,6 +37,18 @@ from .svrf_spec import PARSER_SPEC
 _ARITHMETIC = PARSER_SPEC.table("arithmetic_bp")
 
 
+def _size_with_distance(node):
+    if (not isinstance(node, ast.DRCOp) or node.op != "SIZE" or len(node.operands) != 1
+            or node.constraints or not node.modifiers):
+        return False
+    by = node.modifiers[0]
+    if not isinstance(by, tuple) or len(by) != 2 or by[0] != "BY":
+        return False
+    distance = by[1]
+    return isinstance(distance, ast.NumberLiteral) or (
+        isinstance(distance, ast.LayerRef) and distance.name != "POLYGON")
+
+
 class SvrfPrinter:
     """Emit SVRF text from AST nodes."""
 
@@ -866,6 +878,10 @@ class SvrfPrinter:
                 parts.append("INSIDE OF LAYER")
             if isinstance(op, str):
                 parts.append(op)
+            elif node.op == "SIZE" and _size_with_distance(node) and _size_with_distance(op):
+                # The next distance BY closes the inner SIZE, even after
+                # options. Grouping every level would double the parse depth.
+                parts.append(self.emit(op))
             elif node.op == "RECTANGLES" or (i == 2 and node.op == "DFM STRIPE"):
                 parts.append(self._scalar_field(op))
             elif node.op in {"PUSH","EXTENT DRAWN"}:

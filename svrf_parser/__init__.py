@@ -14,6 +14,7 @@ from .validation_pipeline import (
     validate_svrf_file,
 )
 from .visitor import AstVisitor
+from .incremental import IncrementalValidator
 
 
 def parse(text, filename="<input>", strict=False):
@@ -53,6 +54,7 @@ def parse_file_with_diagnostics(path, strict=False):
 
 __all__ = [
     "AstVisitor",
+    "IncrementalValidator",
     "ValidationResult",
     "ast",
     "is_valid_svrf",

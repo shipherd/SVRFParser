@@ -1,7 +1,7 @@
 """Claim a conditional as part of an operation only if every branch belongs to it."""
 
 from . import ast
-from .exceptions import ParseError
+from .exceptions import NestingLimitError, ParseError
 from .tokens import TokenType as T
 
 OPENERS = frozenset({"#IFDEF", "#IFNDEF", "#IFDEF_EXP"})
@@ -42,6 +42,8 @@ def field_choice(p, i, read_field, owns_error=None):
             else:
                 try:
                     m = read_field(p, i)
+                except NestingLimitError:
+                    raise
                 except ParseError as exc:
                     # Commit a malformed field only after the rest of the block
                     # is also known to belong to the same operation.
@@ -55,6 +57,8 @@ def field_choice(p, i, read_field, owns_error=None):
                     frames[-1][1].append(m)
                 owned = True
             i = p._next_non_newline_index()
+    except NestingLimitError:
+        raise
     except ParseError:
         pass
     if confirmed:

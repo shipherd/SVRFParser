@@ -37,6 +37,10 @@ class ValueValidationMixin:
                 node, scope = payload
                 self._validate_node(node, scope, pending)
                 continue
+            if task == "values":
+                values, scope = payload
+                self._validate_values(values, scope, pending)
+                continue
             if task == "merge_branches":
                 scope, branches = payload
                 scope.merge_branches(branches)
@@ -51,7 +55,10 @@ class ValueValidationMixin:
         self._run_tasks(pending)
 
     def _validate_value(self, value, scope, context="generic"):
-        pending = [(value, context)]
+        values = [(value, context)]
+        self._run_tasks([("values", (values, scope))])
+
+    def _validate_values(self, pending, scope, tasks):
         while pending:
             current, current_context = pending.pop()
             if isinstance(current, (NamedModifier, RawModifier)):
@@ -228,8 +235,11 @@ class ValueValidationMixin:
                         children.append((child, current_context))
                     pending.extend(reversed(children))
                     continue
-                self._run_tasks([("node", (current, scope))])
-                continue
+                # Resume siblings only after the nested operation and its fields.
+                if pending:
+                    tasks.append(("values", (pending, scope)))
+                tasks.append(("node", (current, scope)))
+                return
             if isinstance(current, list):
                 pending.extend((item, current_context) for item in reversed(current))
                 continue

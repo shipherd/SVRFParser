@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from . import ast, density, device_layers, dfm_fill, rule_groups, string_name_variables, text_selection, via_redundancy
+from .configuration_index import ConfigurationIndex
 from .database_units import DatabaseUnits
 from .layout_cell_lists import CellLists
 from .layout_edits import LayoutEdits
@@ -102,53 +103,50 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         )
 
     def validate(self, program):
+        statements = program.statements
         if self.symbol_table.guards is None:
-            self.symbol_table.guards = GuardIndex(program.statements)
-        if not self.expression_contexts or self.expression_contexts.has_lvs_devices:
-            self.comparison_rules = ComparisonRules(program.statements, self.symbol_table.guards)
-        if self.expression_contexts and self.expression_contexts.needs_database_units:
-            self.database_units = DatabaseUnits(program.statements, self.symbol_table.guards)
-        if self.expression_contexts and self.expression_contexts.has_preservation:
-            self.preservation = Declarations(program.statements, self.symbol_table.guards)
-        scope = ValidationScope.from_symbol_table(self.symbol_table)
-        self._validate_statement_list(program.statements, scope)
-        if self.preservation:
-            self.preservation.check_settings(self)
-        if self.comparison_rules is not None:
-            filter_context.check(self, program.statements)
-            lvs_pin_checks.check(self, program.statements)
-        if not self.expression_contexts or self.expression_contexts.has_lvs_pin_swaps:
-            lvs_pin_controls.check_swaps(self, program.statements)
-        if not self.expression_contexts or self.expression_contexts.has_hcells:
-            lvs_box.check_hcells(self, program.statements)
-        if self.expression_contexts and self.expression_contexts.has_result_controls:
-            result_configuration.finish(self, program.statements)
-        if self.expression_contexts:
-            names = self.expression_contexts.top_cell_names | self.expression_contexts.virtual_net_names
-            if names:
-                string_name_variables.validate(self, program.statements, names)
-        self._finish_directives(program.statements)
-        self.cell_lists.finish(self)
-        if self._layout_net_lists:
-            layout_net_list.finish(self)
-        self.layout_edits.finish(self)
-        device_layers.check_push(self)
-        rule_groups.finish(self, program.statements)
-        via_redundancy.finish(self)
-        dfm_fill.finish(self)
-        finish_thickness(self, program.statements)
-        check_original_layers(self, program.statements)
-        text_selection.finish(self, program.statements)
-        self._check_connectivity(program.statements, True)
-        check_fmacro_enablement(self)
-        self.litho.finish(self)
-        density.finish_macro_fields(self, program.statements)
-        check_macro_cycles(self)
+            self.symbol_table.guards = GuardIndex(statements)
+        with ConfigurationIndex(statements, self.symbol_table.guards) as configuration:
+            self._prepare_configuration(configuration)
+            scope = ValidationScope.from_symbol_table(self.symbol_table)
+            self._validate_statement_list(statements, scope)
+            self._check_configuration(configuration)
+            self._finish_directives(configuration)
+        self._finish_layout(statements)
+        self._finish_geometry(statements, closed=True)
+        self._finish_macros(statements)
         if self.numeric_calls:
-            self.numeric_calls.finish(self, program.statements)
+            self.numeric_calls.finish(self, statements)
         check_alias_cycles(self)
         self.assignment_cycles.finish(self)
         return self.diagnostics
+
+    def _prepare_configuration(self, statements):
+        """Collect settings needed while visiting individual statements."""
+        if not self.expression_contexts or self.expression_contexts.has_lvs_devices:
+            self.comparison_rules = ComparisonRules(statements, self.symbol_table.guards)
+        if self.expression_contexts and self.expression_contexts.needs_database_units:
+            self.database_units = DatabaseUnits(statements, self.symbol_table.guards)
+        if self.expression_contexts and self.expression_contexts.has_preservation:
+            self.preservation = Declarations(statements, self.symbol_table.guards)
+
+    def _check_configuration(self, statements):
+        """Check document-wide settings after recording scoped references."""
+        if self.preservation:
+            self.preservation.check_settings(self)
+        if self.comparison_rules is not None:
+            filter_context.check(self, statements)
+            lvs_pin_checks.check(self, statements)
+        if not self.expression_contexts or self.expression_contexts.has_lvs_pin_swaps:
+            lvs_pin_controls.check_swaps(self, statements)
+        if not self.expression_contexts or self.expression_contexts.has_hcells:
+            lvs_box.check_hcells(self, statements)
+        if self.expression_contexts and self.expression_contexts.has_result_controls:
+            result_configuration.finish(self, statements)
+        if self.expression_contexts:
+            names = self.expression_contexts.top_cell_names | self.expression_contexts.virtual_net_names
+            if names:
+                string_name_variables.validate(self, statements, names)
 
     def _finish_directives(self, statements):
         self._check_single_settings(statements)
@@ -156,6 +154,28 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         typed_directives.finish(self, statements)
         if self.has_perc_pattern:
             perc_pattern.finish(self, statements)
+
+    def _finish_layout(self, statements):
+        self.cell_lists.finish(self)
+        if self._layout_net_lists:
+            layout_net_list.finish(self)
+        self.layout_edits.finish(self)
+        device_layers.check_push(self)
+        rule_groups.finish(self, statements)
+
+    def _finish_geometry(self, statements, *, closed):
+        via_redundancy.finish(self)
+        dfm_fill.finish(self)
+        finish_thickness(self, statements)
+        check_original_layers(self, statements)
+        text_selection.finish(self, statements)
+        self._check_connectivity(statements, closed)
+
+    def _finish_macros(self, statements):
+        check_fmacro_enablement(self)
+        self.litho.finish(self)
+        density.finish_macro_fields(self, statements)
+        check_macro_cycles(self)
 
     def _check_single_settings(self, statements):
         if len(self.single_settings) < 2:
@@ -222,24 +242,18 @@ class SemanticValidator(DirectiveValidationMixin, ValueValidationMixin):
         nested = type(self)(self.filename, self.strict, table, annotate_expression_contexts(program))
         nested.database_units = self.database_units
         nested.preservation = self.preservation
-        if nested.expression_contexts.has_lvs_devices:
-            nested.comparison_rules = ComparisonRules(node.body, table.guards)
-        nested._validate_statement_list(node.body, scope)
-        nested._finish_directives(node.body)
+        with ConfigurationIndex(node.body, table.guards) as configuration:
+            if nested.expression_contexts.has_lvs_devices:
+                nested.comparison_rules = ComparisonRules(configuration, table.guards)
+            nested._validate_statement_list(node.body, scope)
+            nested._finish_directives(configuration)
+        # Local programs have their own layout and cycle diagnostic order.
         nested.layout_edits.finish(nested)
         if nested._layout_net_lists:
             layout_net_list.finish(nested)
         device_layers.check_push(nested)
-        via_redundancy.finish(nested)
-        dfm_fill.finish(nested)
-        finish_thickness(nested, node.body)
-        check_original_layers(nested, node.body)
-        text_selection.finish(nested, node.body)
-        nested._check_connectivity(node.body, False)
-        check_fmacro_enablement(nested)
-        nested.litho.finish(nested)
-        density.finish_macro_fields(nested, node.body)
-        check_macro_cycles(nested)
+        nested._finish_geometry(node.body, closed=False)
+        nested._finish_macros(node.body)
         nested.assignment_cycles.finish(nested)
         if nested.numeric_calls:
             nested.numeric_calls.finish(nested, node.body)
